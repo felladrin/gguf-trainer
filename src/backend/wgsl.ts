@@ -800,8 +800,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
  * at HD=32 that is 32 rows and 8.3 KiB, at HD=64 it is 16 rows and 8.1 KiB.
  * Tail threads (s >= T) still run the cooperative loads: barriers must stay
  * uniform.
+ *
+ * `kvShared` is for k and v being one tensor: WebGPU forbids binding its single
+ * gradient as both DK and DV, so DV is dropped and DK takes dK + dV.
  */
-export function srcAttnBwdDkv(a: AttnDims): string {
+export function srcAttnBwdDkv(a: AttnDims, kvShared = false): string {
   const L = attnLanes(a);
   // Two independent accumulation chains through the head dimension. Unlike the
   // forward and dQ kernels (where it measured neutral), this one reads both dot
@@ -838,7 +841,7 @@ ${bindLane(3, "GB", "read", L)}
 ${bindF32(4, "LSE", "read")}
 ${bindF32(5, "DB", "read")}
 ${bindLane(6, "DK", "read_write", L)}
-${bindLane(7, "DV", "read_write", L)}
+${kvShared ? "" : bindLane(7, "DV", "read_write", L)}
 ${attnConsts(a)}
 const BT: u32 = ${BT}u;
 var<workgroup> Qs: array<${L.ty}, ${BT * L.hdv}>;
@@ -910,8 +913,12 @@ ${dots}
   }
   if (live) {
     for (var d = 0u; d < HDV; d++) {
-      DK[s * KSV + kv * HDV + d] = DK[s * KSV + kv * HDV + d] + dk[d];
-      DV[s * KSV + kv * HDV + d] = DV[s * KSV + kv * HDV + d] + dv[d];
+${
+    kvShared
+      ? "      DK[s * KSV + kv * HDV + d] = DK[s * KSV + kv * HDV + d] + dk[d] + dv[d];"
+      : `      DK[s * KSV + kv * HDV + d] = DK[s * KSV + kv * HDV + d] + dk[d];
+      DV[s * KSV + kv * HDV + d] = DV[s * KSV + kv * HDV + d] + dv[d];`
+  }
     }
   }
 }`;

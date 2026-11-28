@@ -43,8 +43,13 @@ import { trainLM } from "../src/train/trainer.ts";
 import { wsdSchedule } from "../src/train/schedule.ts";
 import { qkLogitScale } from "../src/train/qk-clip.ts";
 import { AdamW } from "../src/train/adam.ts";
-import { initWebGPU, WebGPUBackend } from "../src/backend/webgpu.ts";
-import { MAX_WG } from "../src/backend/wgsl.ts";
+import {
+  initWebGPU,
+  UnparsedBindingError,
+  WebGPUBackend,
+  WritableBindingAliasError,
+} from "../src/backend/webgpu.ts";
+import { bindF32, MAX_WG, srcElementwise } from "../src/backend/wgsl.ts";
 import { MuonGpu, newtonSchulzGpu } from "../src/backend/muon-gpu.ts";
 import { AdamWGpu } from "../src/backend/adamw-gpu.ts";
 import { trainLMGpuResident } from "../src/backend/train-gpu.ts";
@@ -672,6 +677,7 @@ async function main() {
   }
   await gpuMatmulFdCheck(gpu);
   await profilerSmoke(gpu);
+  writableAliasGate(gpu);
   await aliasedBinaryOpParity(gpu);
   await targetRangeGate(gpu);
   await allIgnoredGate(gpu);
@@ -928,6 +934,34 @@ async function main() {
     );
     gpu.attnFlashMinT = 2048;
   }
+
+  //    (f) k and v as ONE tensor. The flash dK/dV kernel cannot bind that one
+  //        gradient as both DK and DV (WebGPU section 14.1, see
+  //        aliasedBinaryOpParity), so it takes the kvShared variant; the
+  //        materialized path writes dK and dV in separate dispatches.
+  const sharedKvCases: [number, number, number, number, string][] = [
+    [67, 4, 2, 6, "T=67, hd=6, group=2"],
+    [130, 4, 2, 64, "T=130, hd=64, group=2"],
+  ];
+  for (const [T, Hq, Hkv, hd, label] of sharedKvCases) {
+    const q = randTensor([T, Hq * hd], rng);
+    const k = randTensor([T, Hkv * hd], rng);
+    await opCase(
+      gpu,
+      `attention(q, k, k; ${label}) mat`,
+      [q, k],
+      () => attention(q, k, k, T, Hq, Hkv, hd),
+    );
+    gpu.attnFlashMinT = 1;
+    await opCase(
+      gpu,
+      `attention(q, k, k; ${label}) flash`,
+      [q, k],
+      () => attention(q, k, k, T, Hq, Hkv, hd),
+    );
+    gpu.attnFlashMinT = 2048;
+  }
+
   // hd=64 is the head size every published checkpoint trains at and had no
   // coverage at all. Note this pair checks that the kernels RUN at these shapes,
   // not that they respect the limits: Deno's wgpu does not enforce
@@ -2138,30 +2172,21 @@ async function loraModelParity(gpu: WebGPUBackend) {
 }
 
 /**
- * Element-wise ops given the SAME tensor twice.
+ * Element-wise ops given the SAME tensor twice, and two frozen tensors at once.
  *
- * Issue #48 predicted that `add(t, t)` loses one of its two gradient
- * accumulations on the GPU, because the backward binds one buffer to two
- * `read_write` slots and does two read-modify-writes. It does not, and both
- * halves of why are worth pinning rather than rediscovering.
+ * `add(t, t)` and `mul(t, t)` have one gradient accumulator for both operands.
+ * Their backward used to bind it to two `read_write` slots, which WebGPU
+ * forbids: "Encoder bind groups alias a writable resource" (section 14.1,
+ * https://www.w3.org/TR/webgpu/#abstract-opdef-encoder-bind-groups-alias-a-writable-resource)
+ * holds when any writable buffer binding range overlaps any other binding range
+ * of the same buffer, and the spec's note says this is what limits the usage
+ * scope storage exception. wgpu (Deno) does not enforce it; Dawn does, and this
+ * case failed there with "Writable storage buffer binding aliasing found".
+ * Read-only duplicates stay legal: `mul(t, t)` still binds its data twice.
  *
- * The binding is legal. WebGPU's compatible-usage-list rule grants an explicit
- * "usage scope storage exception": multiple `storage` usages of one buffer in a
- * usage scope are allowed *even though they are writable*. So this is not a
- * validation error waiting to fire on a stricter backend.
- *
- * The arithmetic is defined too. These kernels run one invocation per element,
- * so both writes come from the same thread to the same address in program
- * order. There is no cross-thread race for the exception to expose.
- *
- * What the exception does NOT cover is a mixed list. Binding one buffer as
- * `read` and as `read_write` in the same dispatch is neither all-read-only nor
- * all-`storage`, and would be a real validation error. Nothing in this tree does
- * that: `mul`'s backward aliases `AB`/`BB` (both `read`) and `DA`/`DB` (both
- * `storage`), never one of each.
- *
- * All of those are properties of the current kernels that a future change could
- * break, which is what this is here for.
+ * Two distinct frozen externals alias for a different reason: they share the
+ * one gradient stub, so a backward that wrote both would bind the stub twice.
+ * Neither has a gradient to take, so nothing may be written there at all.
  */
 async function aliasedBinaryOpParity(gpu: WebGPUBackend) {
   for (const n of [1, 6, 257, 5000]) {
@@ -2170,6 +2195,105 @@ async function aliasedBinaryOpParity(gpu: WebGPUBackend) {
     const u = randTensor([n], mulberry32(9));
     await opCase(gpu, `mul(t, t) [n=${n}]`, [u], () => mul(u, u));
   }
+
+  const n = 257;
+  const frozen = (seed: number) => {
+    const x = randTensor([n], mulberry32(seed));
+    x.requiresGrad = false;
+    return x;
+  };
+  const f = frozen(11), g = frozen(12);
+  const t = randTensor([n], mulberry32(13));
+  const stub = gpu.buffersFor(f).grad;
+  gpu.writeStateBuffer(stub, new Float32Array(64));
+  await opCase(gpu, `add(frozen, frozen) [n=${n}]`, [], () => add(f, g));
+  await opCase(gpu, `mul(frozen, frozen) [n=${n}]`, [], () => mul(f, g));
+  await opCase(gpu, `add(t, frozen) [n=${n}]`, [t], () => add(t, f));
+  await opCase(gpu, `mul(frozen, t) [n=${n}]`, [t], () => mul(f, t));
+  let dirty = 0;
+  for (const v of await gpu.readStateBuffer(stub, 64)) dirty = Math.max(dirty, Math.abs(v));
+  const shared = gpu.buffersFor(g).grad === stub;
+  const ok = shared && dirty === 0;
+  if (!ok) failures++;
+  console.log(
+    `  ${ok ? "ok " : "FAIL"} frozen operands share the stub and leave it clean ` +
+      `(shared=${shared}, stub max=${dirty})`,
+  );
+}
+
+/**
+ * The alias assertion throws on the host, before anything is recorded.
+ *
+ * wgpu accepts a writable binding that overlaps another binding of the same
+ * buffer, so on Deno this throw is the only thing that stops such a kernel
+ * before it fails on Dawn (see aliasedBinaryOpParity for the spec rule). Both
+ * forbidden shapes must throw; the read-only duplicate is the control, since
+ * the spec allows it and Muon's Newton-Schulz binds `ns.X` twice that way. A
+ * binding whose declaration the parser misses must be refused too, or the
+ * check would pass a writable alias it could not see.
+ */
+function writableAliasGate(gpu: WebGPUBackend) {
+  const n = 64;
+  const buf = gpu.buffersFor(randTensor([n], mulberry32(21))).data;
+  const other = gpu.buffersFor(randTensor([n], mulberry32(22))).data;
+  const throws = (
+    code: string,
+    buffers: typeof buf[],
+    want: typeof WritableBindingAliasError | typeof UnparsedBindingError =
+      WritableBindingAliasError,
+  ) => {
+    try {
+      gpu.prepareDispatch(code, buffers, 1, 1, "aliasGate");
+      return false;
+    } catch (e) {
+      if (e instanceof want) return true;
+      throw e;
+    }
+  };
+  const rwRw = throws(
+    srcElementwise(
+      [bindF32(0, "A", "read_write"), bindF32(1, "B", "read_write")],
+      n,
+      "A[i] = A[i] + 1.0; B[i] = B[i] + 1.0;",
+    ),
+    [buf, buf],
+  );
+  const rRw = throws(
+    srcElementwise(
+      [bindF32(0, "A", "read"), bindF32(1, "B", "read_write")],
+      n,
+      "B[i] = B[i] + A[i];",
+    ),
+    [buf, buf],
+  );
+  const rR = throws(
+    srcElementwise(
+      [bindF32(0, "A", "read"), bindF32(1, "B", "read"), bindF32(2, "C", "read_write")],
+      n,
+      "C[i] = A[i] + B[i];",
+    ),
+    [buf, buf, other],
+  );
+  // Fail closed: `@binding` before `@group` is valid WGSL the parser does not
+  // match, so binding 1's mode is unknown and the dispatch is refused even
+  // though nothing in it aliases.
+  const unparsed = throws(
+    `@group(0) @binding(0) var<storage, read> A: array<f32>;
+@binding(1) @group(0) var<storage, read_write> B: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x < ${n}u) { B[g.x] = A[g.x]; }
+}`,
+    [buf, other],
+    UnparsedBindingError,
+  );
+  const ok = rwRw && rRw && !rR && unparsed;
+  if (!ok) failures++;
+  console.log(
+    `  ${ok ? "ok " : "FAIL"} writable alias refused before dispatch ` +
+      `(rw+rw threw=${rwRw}, read+rw threw=${rRw}, read+read threw=${rR}, ` +
+      `unparsed binding threw=${unparsed})`,
+  );
 }
 
 /**

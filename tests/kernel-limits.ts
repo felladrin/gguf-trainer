@@ -113,6 +113,7 @@ for (const hd of [6, 12, 24, 32, 64, 128, 256]) {
     check(`srcAttnBwdD(${at})`, srcAttnBwdD(a));
     check(`srcAttnBwdDq(${at})`, srcAttnBwdDq(a));
     check(`srcAttnBwdDkv(${at})`, srcAttnBwdDkv(a));
+    check(`srcAttnBwdDkv(${at}, kvShared)`, srcAttnBwdDkv(a, true));
     // The materialized small-T path over the same shapes.
     check(`srcAttnProbs(${at})`, srcAttnProbs(a));
     check(`srcAttnOut(${at})`, srcAttnOut(a));

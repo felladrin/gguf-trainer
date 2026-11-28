@@ -137,6 +137,16 @@ the defects they cover leave every number correct:
   claimed otherwise was wrong, and the gate that checked it was asserting something else entirely
   until a backward was added to make the buffers actually overlap.
 - **An all-ignored batch runs through the device losses** without producing NaN.
+- **No dispatch binds one buffer twice when either binding is writable.** WebGPU forbids it
+  ([section 14.1](https://www.w3.org/TR/webgpu/#abstract-opdef-encoder-bind-groups-alias-a-writable-resource),
+  "Encoder bind groups alias a writable resource"); read-only duplicates stay legal. wgpu does not
+  enforce the rule and Dawn does, so `add(t, t)` and `mul(t, t)`, which bound their one gradient as
+  both `DA` and `DB`, passed every check on Deno and failed on the first run under Dawn. The backend
+  now parses each pipeline's access modes from its WGSL once and throws `WritableBindingAliasError`
+  on the host before recording the dispatch, which is what makes the rule hold on Deno too.
+  `writableAliasGate` proves the throw with a deliberately aliased dispatch, and a read-only
+  duplicate as the control. Two distinct frozen inputs alias the same way, through the shared
+  gradient stub, so backward skips a frozen side's write rather than binding the stub at all.
 
 ## Writing a large file
 
