@@ -20,6 +20,7 @@ import {
 } from "../app/src/bun/jobs.ts";
 import { loginShellPath } from "../app/src/bun/shell-path.ts";
 import { type JobState, newJob } from "../app/src/shared/jobs.ts";
+import { resumeArgv } from "../app/src/shared/runs.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
@@ -33,31 +34,30 @@ function check(what: string, ok: boolean, detail = ""): void {
 
 const SCHEMA = parseSchema(JSON.parse(JSON.stringify(schema(COMMANDS, "bun cli.ts"))));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-app-jobs-"));
-const enc = new TextEncoder();
-
+/** A child that writes to the files it was given, as a real one does. */
 class FakeChild implements Child {
-  readonly stdout: ReadableStream<Uint8Array>;
-  readonly stderr: ReadableStream<Uint8Array>;
   readonly exited: Promise<unknown>;
   exitCode: number | null = null;
   signalCode: string | number | null = null;
   readonly signals: Signal[] = [];
-  private out!: ReadableStreamDefaultController<Uint8Array>;
-  private err!: ReadableStreamDefaultController<Uint8Array>;
   private resolveExit!: () => void;
-  constructor(readonly pid: number, readonly argv: string[]) {
-    this.stdout = new ReadableStream({ start: (c) => void (this.out = c) });
-    this.stderr = new ReadableStream({ start: (c) => void (this.err = c) });
+  constructor(
+    readonly pid: number,
+    readonly argv: string[],
+    private out: string,
+    private err: string,
+  ) {
     this.exited = new Promise<void>((r) => (this.resolveExit = r));
   }
   print(line: string) {
-    this.out.enqueue(enc.encode(line + "\n"));
+    fs.appendFileSync(this.out, line + "\n");
+  }
+  printErr(line: string) {
+    fs.appendFileSync(this.err, line + "\n");
   }
   exit(code: number | null, signal: string | null = null) {
     this.exitCode = code;
     this.signalCode = signal;
-    this.out.close();
-    this.err.close();
     this.resolveExit();
   }
   kill(signal: Signal) {
@@ -87,9 +87,9 @@ function fakeRunner(name: string, o: FakeOpts = {}) {
     workspace: () => path.join(tmp, name, "workspace"),
     onUpdate: () => {},
     onLines: () => {},
-    spawn: (argv) => {
+    spawn: (argv, { out, err }) => {
       if (o.throwFor?.(argv)) throw new Error("spawn refused");
-      const c = new FakeChild(spawned.length + 1, argv);
+      const c = new FakeChild(spawned.length + 1, argv, out, err);
       spawned.push(c);
       return c;
     },
@@ -117,9 +117,10 @@ function fakeRunner(name: string, o: FakeOpts = {}) {
   return { runner, runsDir, spawned, kills, advance, job };
 }
 
-/** Let the stream pumps and exit handlers run. */
-async function settle(until: () => boolean = () => false) {
-  for (let i = 0; i < 200 && !until(); i++) await Bun.sleep(1);
+/** Let the file tails (read every 150 ms) and the exit handlers run. */
+async function settle(until: () => boolean = () => false, ms = 1000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !until()) await Bun.sleep(5);
 }
 
 const command = (c: FakeChild) => c.argv[3];
@@ -502,7 +503,13 @@ await Bun.sleep(60_000);
     fs.writeFileSync(
       savingCli,
       `console.log("ready");
-process.on("SIGINT", () => setTimeout(() => process.exit(2), 1500));
+process.on("SIGINT", () => {
+  console.log(${JSON.stringify(`${STOP_LINE}: finishing this step and saving a checkpoint.`)});
+  setTimeout(() => {
+    console.log(${JSON.stringify(ckpt(42))});
+    process.exit(2);
+  }, 1500);
+});
 setInterval(() => {}, 1000);
 `,
     );
@@ -554,7 +561,135 @@ setInterval(() => {}, 1000);
       get().status === "ended",
       `${get().status}: ${get().note}`,
     );
+    check(
+      "what it wrote while adopted is read, its last checkpoint and stop line included",
+      get().lastCkpt?.step === 42 && get().stopAcknowledged === true,
+      `last checkpoint ${get().lastCkpt?.step}, stop acknowledged ${get().stopAcknowledged}`,
+    );
     next.shutdown();
+  }
+
+  console.log("a run's last checkpoint line, written after the app quit, sets the resume step");
+  if (process.platform === "win32") {
+    console.log("  SKIP the stand-in is stopped with a POSIX signal");
+  } else {
+    // A stand-in for a training run: a checkpoint at step 100 while the app
+    // watches, then, after SIGINT, the stop line at once and the checkpoint at
+    // step 137 a moment later, long after the runner that started it is gone.
+    const lateCli = path.join(tmp, "late-cli.ts");
+    fs.writeFileSync(
+      lateCli,
+      `console.log(${JSON.stringify(formatStepLine(100, 3, 1, 1, 100))});
+console.log(${JSON.stringify(ckpt(100))});
+process.on("SIGINT", () => {
+  console.log(${JSON.stringify(`${STOP_LINE}: finishing this step and saving a checkpoint.`)});
+  setTimeout(() => {
+    console.log(${JSON.stringify(formatStepLine(137, 2.5, 1, 1, 100))});
+    console.log(${JSON.stringify(ckpt(137))});
+    console.error("a warning on stderr after the quit");
+    process.exit(2);
+  }, 800);
+});
+setInterval(() => {}, 1000);
+`,
+    );
+    const runsDir = path.join(tmp, "late", "runs");
+    const mk = () =>
+      new JobRunner({
+        runsDir,
+        cli: lateCli,
+        env: { PATH: "/usr/bin:/bin" },
+        schema: async () => SCHEMA,
+        workspace: () => path.join(tmp, "late", "workspace"),
+        onUpdate: () => {},
+        onLines: () => {},
+      });
+    const argv = [
+      "--data",
+      "a.tokens",
+      "--out",
+      path.join(tmp, "late", "m.gguf"),
+      "--steps",
+      "1000",
+    ];
+    // The first session runs in a process of its own that exits right after
+    // shutdown(), as the app does: in this process the runner would go on
+    // reading after shutdown and hide what a quit loses. Its argv: the runner
+    // module (another one can be passed to this test, to try an older runner)
+    // and the CLI schema.
+    const host = path.join(tmp, "late-host.ts");
+    const schemaFile = path.join(tmp, "late-schema.json");
+    fs.writeFileSync(schemaFile, JSON.stringify(SCHEMA));
+    fs.writeFileSync(
+      host,
+      `const { JobRunner } = await import(Bun.argv[2]);
+const schema = JSON.parse(await Bun.file(Bun.argv[3]).text());
+const runner = new JobRunner({
+  runsDir: ${JSON.stringify(runsDir)},
+  cli: ${JSON.stringify(lateCli)},
+  env: { PATH: "/usr/bin:/bin" },
+  schema: async () => schema,
+  workspace: () => ${JSON.stringify(path.join(tmp, "late", "workspace"))},
+  onUpdate: () => {},
+  onLines: () => {},
+});
+const j = await runner.start("pretrain", ${JSON.stringify(argv)});
+const seen = () => runner.list().find((x) => x.id === j.id);
+for (let i = 0; i < 400 && seen().lastCkpt?.step !== 100; i++) await Bun.sleep(25);
+runner.shutdown();
+console.log(JSON.stringify({ id: j.id, pid: seen().pid, step: seen().lastCkpt?.step ?? null }));
+process.exit(0);
+`,
+    );
+    const runnerModule = Bun.argv[2] ?? path.resolve(import.meta.dir, "../app/src/bun/jobs.ts");
+    const hosted = Bun.spawnSync([
+      process.execPath,
+      "--no-install",
+      host,
+      runnerModule,
+      schemaFile,
+    ]);
+    const quit = JSON.parse(hosted.stdout.toString()) as { id: string; pid: number; step: number };
+    const j = { id: quit.id };
+    check("the first session saw the checkpoint at step 100, then quit", quit.step === 100);
+    const pid = quit.pid;
+    for (let i = 0; i < 400; i++) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        break;
+      }
+      await Bun.sleep(25);
+    }
+    const next = mk();
+    const r = next.list().find((x) => x.id === j.id)!;
+    check(
+      "the next launch reads the checkpoint the job wrote after the quit",
+      r.lastCkpt?.step === 137 && r.stopAcknowledged === true,
+      `last checkpoint ${r.lastCkpt?.step}, stop acknowledged ${r.stopAcknowledged}`,
+    );
+    const plan = resumeArgv(r.command, r.argv, r.lastCkpt?.step ?? null);
+    check(
+      "so Resume starts at step 137, where the files are",
+      plan.ok && plan.argv.at(-1) === "137" && plan.argv.at(-2) === "--start-step",
+      plan.ok ? plan.argv.slice(-4).join(" ") : plan.reason,
+    );
+    const lines = next.log(j.id, 100).lines;
+    check(
+      "and its log has every line once, each tagged with its stream",
+      lines.length === 6 && lines.filter((l) => l.stream === "err").length === 1 &&
+        lines.at(-1)!.text === "a warning on stderr after the quit",
+      `${lines.length} lines: ${lines.map((l) => l.stream).join(",")}`,
+    );
+    next.shutdown();
+    const third = mk();
+    check(
+      "a later launch reads nothing twice",
+      third.log(j.id, 100).total === 6 &&
+        third.list().find((x) => x.id === j.id)!.checkpoints.length === 2,
+      `${third.log(j.id, 100).total} lines`,
+    );
+    third.shutdown();
   }
 
   console.log("the login-shell PATH lookup returns on time");

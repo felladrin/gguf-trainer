@@ -10,7 +10,7 @@ import { go, listen, rpc, state } from "../app.ts";
 import { LossChart } from "../chart.ts";
 import { badge, basename, button, el, kids, note, when } from "../dom.ts";
 
-/** Log lines kept in the DOM. Older lines stay in the run's log.txt. */
+/** Log lines kept in the DOM. Older lines stay in the run's record on disk (log.jsonl). */
 const LOG_LINES = 2000;
 const TRAINS = new Set(["pretrain", "finetune"]);
 
