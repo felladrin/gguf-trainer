@@ -12,6 +12,8 @@ I trained [Minueza-3-95M-Base](https://huggingface.co/Felladrin/Minueza-3-95M-Ba
 
 Bun (CI uses 1.4.5), and one install step: `bun install`. Bun has no WebGPU of its own, so that step fetches it as a native addon: dawn.node, from the [`webgpu`](https://github.com/dawn-gpu/node-webgpu) npm package, built by the Dawn team. On Linux, dawn.node also needs the Vulkan loader. There's no build step.
 
+Looking for the version that runs on Deno? It's [v1.0.0](https://github.com/felladrin/gguf-trainer/releases/tag/v1.0.0), the code that trained Minueza-3.
+
 **A GPU adapter.** Every command that computes needs one, and there's no CPU fallback. If a CPU is all you have, check [If you only have a CPU](#if-you-only-have-a-cpu) below.
 
 Memory scales with `seq-len x batch`, which at real shapes means tens of GB. Three flags change that trade, all measured on Deno (wgpu) before the move to Bun, in [docs/performance.md](docs/performance.md):
