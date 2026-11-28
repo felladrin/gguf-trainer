@@ -8,7 +8,9 @@
 // the GGUF and the sidecar it leaves both load, and the sidecar holds the
 // optimizer state of step N, as a scheduled checkpoint's does; `--resume` from
 // that pair reads the sidecar and stops the same way; a LoRA run stops the
-// same way without a sidecar; a second SIGINT exits at once.
+// same way without a sidecar; a second SIGINT exits at once; and a stop that
+// lands on the last step finishes the run as usual and exits 0, since there is
+// nothing left to resume.
 //
 // Without an adapter it prints SKIP; GGUF_TRAINER_REQUIRE_GPU=1 makes that a FAIL.
 //
@@ -212,6 +214,45 @@ try {
   check(!/test hold expired/.test(d.stderr), "the test hold did not expire", d.stderr.trim());
   check(rd.code === 2, "exits 2", `code ${rd.code}, signal ${rd.signal}`);
   check(/again/.test(d.stderr), "stderr says it exits at once", d.stderr.trim().split("\n").at(-1));
+
+  console.log("a stop on the last step finishes the run: sample, final export, exit 0");
+  // Deterministic: the test-only start hold waits for the SIGINT before the
+  // first step, so the request is in place when the only step, the last one, ends.
+  const e = cli(
+    [
+      "pretrain",
+      "--data",
+      "data.tokens",
+      "--out",
+      "e.gguf",
+      ...SHAPE,
+      "--batch",
+      "2",
+      "--steps",
+      "1",
+    ],
+    { GGUF_TRAINER_TEST_HOLD_START: "1" },
+  );
+  await e.waitFor((l) => l.startsWith("test hold: waiting for SIGINT"), "the start hold");
+  e.signal("SIGINT");
+  const re = await e.done;
+  const tail = `stdout: ${e.lines.slice(-3).join(" | ")}; stderr: ${e.stderr.trim()}`;
+  check(!re.timedOut, "the child ended before the test's timeout");
+  check(!/test hold expired/.test(e.stderr), "the test hold did not expire", e.stderr.trim());
+  check(e.lines.some(isStopLine), "the stop was acknowledged");
+  check(re.code === 0, "exits 0", `code ${re.code}, signal ${re.signal}; ${tail}`);
+  check(
+    e.lines.some((l) => /already reached its last step/.test(l)),
+    "says the run had already reached its last step",
+    e.lines.find((l) => /last step/.test(l)),
+  );
+  check(e.lines.includes("Sample:"), "prints the sample");
+  check(
+    e.lines.some((l) => l.startsWith("Wrote e.gguf ")),
+    "writes the final export",
+    e.lines.find((l) => l.startsWith("Wrote ")),
+  );
+  check(fs.existsSync(path.join(dir, "e.gguf")), "the GGUF is on disk");
   console.log("=== pretrain SIGINT checks passed ===");
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });

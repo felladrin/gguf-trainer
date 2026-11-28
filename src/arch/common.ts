@@ -109,14 +109,23 @@ export function startGGUF(arch: string, tok: TokenizerData, opts: ExportOpts): G
 
 /** Read a numeric metadata key, failing with the key name rather than undefined. */
 export function metaNum(g: Pick<GGUFInfo, "metadata">, key: string): number {
-  const v = g.metadata.get(key);
+  const v = notTooLarge(g, key);
   if (typeof v !== "number") throw new Error(`GGUF missing numeric metadata "${key}"`);
+  return v;
+}
+
+/** A 64-bit value no number holds exactly arrives as a bigint, not rounded: refuse it. */
+function notTooLarge(g: Pick<GGUFInfo, "metadata">, key: string): unknown {
+  const v = g.metadata.get(key);
+  if (typeof v === "bigint") {
+    throw new Error(`GGUF metadata "${key}" is ${v}, too large for a number to hold exactly`);
+  }
   return v;
 }
 
 /** Read a numeric metadata key, or fall back when the writer omitted it. */
 export function metaNumOr(g: Pick<GGUFInfo, "metadata">, key: string, fallback: number): number {
-  const v = g.metadata.get(key);
+  const v = notTooLarge(g, key);
   return typeof v === "number" ? v : fallback;
 }
 

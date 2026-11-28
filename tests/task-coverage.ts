@@ -107,6 +107,21 @@ for (
   );
 }
 
+// The desktop app is built in CI on all three systems, and the build is
+// checked by running the bundled engine, not only by the build exiting 0.
+for (
+  const [what, re] of [
+    ["the app build", /run:\s+bunx electrobun build --env=stable\s*$/m],
+    ["the bundled-engine check", /run:\s+bun scripts\/check-bundle\.ts\s*$/m],
+    [
+      "the three systems",
+      /os: \[ubuntu-latest, macos-latest, windows-latest\][\s\S]*electrobun build/,
+    ],
+  ] as [string, RegExp][]
+) {
+  ok(re.test(workflow), `.github/workflows/test.yml has no step for ${what} (${re})`);
+}
+
 console.log(
   `task-coverage: ${onDisk.length} test files, all run by \`bun run test\` with --no-install ✓`,
 );

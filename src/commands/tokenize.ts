@@ -27,8 +27,8 @@
 
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
-import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
-import { diskTokenSource, stampTokenFile, tokenBytes, tokenIdPath } from "../data/tokens.ts";
+import { readFileText, writeFileBytes } from "../io.ts";
+import { diskTokenSource, openTokenFile, stampTokenFile, tokenBytes } from "../data/tokens.ts";
 import { CURRICULUM_SPECIALS } from "../data/chat.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
@@ -110,11 +110,9 @@ async function run(v: Values) {
   // 2. Encode part by part, appending each part's tokens to the output as we go
   //    so peak memory stays O(one part) however large the whole corpus is.
   const tokensPath = `${outPrefix}.tokens`;
-  // This writer opens the fd itself rather than going through writeTokenFile,
-  // so it drops any stale stamp the same way: a stamp must never describe a file
-  // it did not see, including a run that dies before reaching the stamp below.
-  await removeIfPresent(tokenIdPath(tokensPath));
-  const fd = fs.openSync(tokensPath, "w");
+  // openTokenFile drops any stale stamp first: a stamp must never describe a
+  // file it did not see, including a run that dies before reaching the stamp below.
+  const out = await openTokenFile(tokensPath, bpt);
   let totalTokens = 0, totalChars = 0, totalDocs = 0;
   const probes: { offset: number; ids: number[] }[] = [];
   try {
@@ -130,13 +128,7 @@ async function run(v: Values) {
       const tEnc = Date.now();
       const ids = encodeDocs(tok, docs);
       probes.push({ offset: totalTokens, ids: Array.from(ids.subarray(0, 32)) });
-      const bytes = new Uint8Array(ids.length * bpt);
-      const dv = new DataView(bytes.buffer);
-      for (let i = 0; i < ids.length; i++) {
-        if (bpt === 2) dv.setUint16(i * 2, ids[i], true);
-        else dv.setUint32(i * 4, ids[i], true);
-      }
-      fs.writeSync(fd, bytes);
+      out.write(ids);
       totalTokens += ids.length;
       totalChars += docs.reduce((s, d) => s + d.length, 0);
       totalDocs += docs.length;
@@ -146,7 +138,7 @@ async function run(v: Values) {
       );
     }
   } finally {
-    fs.closeSync(fd);
+    out.close();
   }
 
   console.log(

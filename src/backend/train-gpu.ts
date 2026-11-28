@@ -116,6 +116,8 @@ export interface TrainGpuResidentOpts {
    * true the loop logs that step, writes a checkpoint through `onCheckpoint`
    * (whether or not one was due) and returns, leaving the remaining steps
    * undone. This is how a stop request (SIGINT) ends a run on a resumable pair.
+   * Not acted on at the last step, where nothing is left undone: the loop ends
+   * as it would have, and what follows a run's end (the final export) still runs.
    */
   shouldStop?: () => boolean;
   /**
@@ -237,7 +239,7 @@ export async function trainLMGpuResident(
       }
       opts.onStepTime?.(t1 - t0, performance.now() - t1, readback);
 
-      const stop = opts.shouldStop?.() ?? false;
+      const stop = step < opts.steps - 1 && (opts.shouldStop?.() ?? false);
       let lossSum = 0;
       for (const l of losses) lossSum += l.data[0];
       const avg = lossSum / opts.batchPerStep;

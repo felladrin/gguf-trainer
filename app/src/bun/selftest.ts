@@ -1,0 +1,403 @@
+// The self-test: the app drives its own window through the real UI, the way a
+// person would, and writes what it saw to a results file. Inert unless
+// GGUF_TRAINER_APP_SELFTEST names that file. app/scripts/selftest.ts runs it.
+//
+// The main process cannot read the page, and executeJavascript returns nothing,
+// so the driver below is sent into the window as source and reports each step
+// back over the app's own RPC (the selftest* messages). It clicks the buttons a
+// person clicks and types where a person types; nothing calls the view code.
+
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SelftestStep } from "../shared/rpc.ts";
+
+export interface Selftest {
+  /** The results file: one JSON object per line. */
+  results: string;
+  /** A fresh folder for the app's own data (runs, recipes, settings). */
+  userData: string;
+  /** A fresh workspace folder, never the owner's Documents. */
+  workspace: string;
+  /** The small .txt the scratch guide trains on, written into the workspace. */
+  corpus: string;
+}
+
+/** The self-test's folders and its corpus, or null when the app runs normally. */
+export function selftestSetup(results: string | undefined): Selftest | null {
+  if (!results) return null;
+  const base = mkdtempSync(join(tmpdir(), "gguf-trainer-selftest-"));
+  const userData = join(base, "userdata");
+  const workspace = join(base, "workspace");
+  mkdirSync(userData, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  // Plain words in varied order: enough for a vocabulary and a few hundred
+  // training windows, small enough that every step takes seconds.
+  const words =
+    "the cat sat on a mat while the dog ran far over red hills and blue seas to find a small ball"
+      .split(" ");
+  let seed = 7;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const corpus = join(workspace, "selftest-corpus.txt");
+  writeFileSync(
+    corpus,
+    Array.from({ length: 60_000 }, () => words[Math.floor(next() * words.length)]).join(" "),
+  );
+  writeFileSync(results, "");
+  return { results, userData, workspace, corpus };
+}
+
+/** Append one record to the results file. */
+export function record(t: Selftest, entry: Record<string, unknown>) {
+  appendFileSync(t.results, JSON.stringify({ at: new Date().toISOString(), ...entry }) + "\n");
+}
+
+/** How often the main process advances the driver's clock. */
+export const TICK_MS = 100;
+/** Sent every TICK_MS while the driver runs. */
+export const TICK_JS = "window.__ggufSelftestTick?.()";
+
+/** The JavaScript that runs the driver in the window. */
+export function driverSource(cfg: DriverConfig): string {
+  return `(${driver.toString()})(${JSON.stringify(cfg)});`;
+}
+
+export interface DriverConfig {
+  corpus: string;
+  /** Every command `help --json` lists, for the all-commands check. */
+  commands: string[];
+}
+
+/**
+ * Runs inside the window. Self-contained, since it is sent as source: it uses
+ * nothing from outside its own body but the DOM and the hook the window
+ * installs in self-test mode (index.ts).
+ */
+async function driver(cfg: DriverConfig): Promise<void> {
+  const hook = (window as unknown as {
+    __ggufSelftest: { step(s: SelftestStep): void; done(): void };
+  }).__ggufSelftest;
+  // The driver's clock is the main process, not setTimeout: WKWebView throttles
+  // a covered or hidden window's timers until a 60 s wait never ends (measured:
+  // 3 minutes with no timeout firing), while the main process's ticks
+  // (TICK_JS, every TICK_MS) arrive whatever the window's state.
+  const waiting: (() => void)[] = [];
+  (window as unknown as { __ggufSelftestTick: () => void }).__ggufSelftestTick = () => {
+    for (const resolve of waiting.splice(0)) resolve();
+  };
+  const sleep = () => new Promise<void>((resolve) => waiting.push(resolve));
+  const text = (e: Element | null | undefined) =>
+    (e?.textContent ?? "").replace(/\s+/g, " ").trim();
+  const main = () => document.getElementById("main")!;
+  const until = async <T>(
+    what: string,
+    get: () => T | null | undefined | false,
+    ms = 60_000,
+  ): Promise<T> => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = get();
+      if (v) return v;
+      if (Date.now() > end) {
+        throw new Error(
+          `timed out after ${ms / 1000}s waiting for ${what}. The page says: ${
+            text(main()).slice(0, 400)
+          }`,
+        );
+      }
+      await sleep();
+    }
+  };
+  const buttonNamed = (name: string, root: ParentNode = document) =>
+    [...root.querySelectorAll("button")].find((b) => text(b) === name && !b.disabled);
+  const click = async (what: string, find: () => Element | null | undefined, ms?: number) => {
+    const target = await until(what, find, ms);
+    (target as HTMLElement).click();
+    return target;
+  };
+  const fill = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const heading = () => text(main().querySelector("h1"));
+  const status = () => text(main().querySelector(".page-head .badge"));
+  const logLines = () => [...main().querySelectorAll(".log > div")].map((d) => d.textContent ?? "");
+  const stepOf = (line: string) => {
+    const m = /^\s*step\s+(\d+)\s/.exec(line);
+    return m ? Number(m[1]) : null;
+  };
+  const panelTitle = () => text(main().querySelector(".step-panel h2"));
+  const ACTIVE = new Set(["running", "queued", "waiting for the GPU"]);
+  /** Wait for the open run view's job to end; how many step lines arrived while it ran. */
+  const followRun = async (command: string, ms: number) => {
+    await until(`the ${command} run view`, () => heading() === command);
+    let live = 0;
+    const end = await until(`${command} to end`, () => {
+      const s = status();
+      if (s === "running") {
+        live = Math.max(
+          live,
+          logLines().filter((l) => stepOf(l) !== null).length,
+        );
+      }
+      return s && !ACTIVE.has(s) ? s : null;
+    }, ms);
+    return { end, live };
+  };
+  /** Wait for the guide's current job step to succeed and the guide to move to `next`. */
+  const stepDone = (command: string, next: string, ms: number) =>
+    until(`${command} to finish and the guide to move on`, () => {
+      if (panelTitle().startsWith(next)) return true;
+      const s = text(main().querySelector(".run-box .badge"));
+      if (/failed|cancelled|ended/.test(s)) throw new Error(`${command} ${s}`);
+      return null;
+    }, ms);
+  /** The chart's text alternative: "...: N points ..., K checkpoints". */
+  const chartCounts = () => {
+    const label = main().querySelector(".chart-canvas")?.getAttribute("aria-label") ?? "";
+    const points = Number(/(\d+) points?/.exec(label)?.[1] ?? 0);
+    const ckpts = Number(/(\d+) checkpoints?/.exec(label)?.[1] ?? 0);
+    return { label, points, ckpts };
+  };
+
+  const steps: [string, string, () => Promise<{ pass: boolean | null; evidence: string }>][] = [
+    ["a", "Home renders the six guide cards and the empty state", async () => {
+      const cards = await until("the guide cards", () => {
+        const c = [...main().querySelectorAll(".cards .card")];
+        return c.length ? c : null;
+      });
+      const empty = text(main().querySelector(".empty-state"));
+      const titles = cards.map((c) => text(c.querySelector(".card-title")));
+      return {
+        pass: cards.length === 6 && /No runs yet/.test(empty) &&
+          !!buttonNamed("Check my setup", main()),
+        evidence: `${cards.length} cards: ${titles.join(" | ")}. Empty state: "${empty}"`,
+      };
+    }],
+
+    ["b", "Check my setup runs a real demo job, live, to succeeded", async () => {
+      await click(
+        "Check my setup",
+        () => buttonNamed("Check my setup", main().querySelector(".empty-state") ?? main()),
+      );
+      await click("Run this step", () => buttonNamed("Run this step", main()));
+      await click("Open the run", () => buttonNamed("Open the run", main()));
+      const { end, live } = await followRun("demo", 300_000);
+      const steps = logLines().filter((l) => stepOf(l) !== null).map((l) => l.trim());
+      return {
+        pass: end === "succeeded" && live > 0,
+        evidence: `ended "${end}"; ${live} step line(s) on screen while it ran; step lines: ${
+          steps.join(" / ")
+        }; last line: "${logLines().at(-1)?.trim()}"`,
+      };
+    }],
+
+    ["c", "Advanced: all commands has a form for every command", async () => {
+      const details = document.querySelector("details.advanced") as HTMLDetailsElement;
+      (details.querySelector("summary") as HTMLElement).click();
+      await until("the command list to open", () => details.open);
+      const navs = [...details.querySelectorAll("#commands .nav-item")] as HTMLElement[];
+      const missing: string[] = [];
+      const noForm: string[] = [];
+      for (const name of cfg.commands) {
+        const b = navs.find((x) => text(x) === name);
+        if (!b) {
+          missing.push(name);
+          continue;
+        }
+        b.click();
+        const ok = await until(
+          `the ${name} form`,
+          () => !!main().querySelector("form.page") && !!buttonNamed(`Run ${name}`, main()),
+          5000,
+        ).catch(() => false);
+        if (!ok) noForm.push(name);
+      }
+      return {
+        pass: missing.length === 0 && noForm.length === 0 && navs.length === cfg.commands.length,
+        evidence: `${cfg.commands.length} commands in help --json, ${navs.length} in the list, ` +
+          `${cfg.commands.length - missing.length - noForm.length} forms with a Run button` +
+          (missing.length ? `; not listed: ${missing.join(", ")}` : "") +
+          (noForm.length ? `; no form: ${noForm.join(", ")}` : ""),
+      };
+    }],
+
+    ["d", "Train a new model from scratch: own .txt, tokenize, Tiny, train", async () => {
+      await click("Home", () => buttonNamed("Home", document.getElementById("top-nav")!));
+      await click(
+        "the scratch guide card",
+        () =>
+          [...main().querySelectorAll(".card")].find((c) =>
+            text(c.querySelector(".card-title")) === "Train a new model from scratch"
+          ),
+      );
+      fill(
+        await until(
+          "the project name",
+          () => document.getElementById("project"),
+        ) as HTMLInputElement,
+        "selftest",
+      );
+      await click("Start", () => buttonNamed("Start", main()));
+      await click("Use my own .txt file", () => document.getElementById("mode-alt"));
+      const txt = await until(
+        "the .txt field",
+        () =>
+          [...main().querySelectorAll(".field")]
+            .find((f) => text(f.querySelector("label")).startsWith("Text file"))
+            ?.querySelector("input"),
+      );
+      fill(txt, cfg.corpus);
+      await click("Run this step (text)", () => buttonNamed("Run this step", main()));
+      await until("the tokenize step", () => panelTitle().startsWith("2."));
+      await click("Run this step (tokenize)", () => buttonNamed("Run this step", main()));
+      await stepDone("tokenize", "3.", 300_000);
+      await click("the Tiny size", () => document.getElementById("size-tiny"));
+      await click("Continue", () => buttonNamed("Continue", main()));
+      await until("the train step", () => panelTitle() === "4. Train");
+      const command = text(main().querySelector(".step-panel .command-line"));
+      await click("Run this step (train)", () => buttonNamed("Run this step", main()));
+      await click("Open the run", () => buttonNamed("Open the run", main()));
+      const { end, live } = await followRun("pretrain", 600_000);
+      const chart = await until("the chart to show its points", () => {
+        const c = chartCounts();
+        return c.points > 0 ? c : null;
+      }, 10_000).catch(() => chartCounts());
+      const rows = main().querySelectorAll(".section table tbody tr").length;
+      return {
+        pass: end === "succeeded" && chart.points > 0 && chart.ckpts > 0 && rows > 0,
+        evidence: `command: ${command}; ended "${end}"; ${live} step line(s) seen live; ` +
+          `chart: "${chart.label}"; ${rows} checkpoint row(s)`,
+      };
+    }],
+
+    ["e", "The model page shows the inspect fields, and Chat generates", async () => {
+      await click("Open the model", () => buttonNamed("Open the model", main()));
+      const facts = await until("the model facts", () => {
+        const s = [...main().querySelectorAll(".stats.facts .stat")];
+        return s.length ? s : null;
+      });
+      const shown = facts.map((f) =>
+        `${text(f.querySelector(".stat-label"))}: ${text(f.querySelector(".stat-value"))}`
+      );
+      await click("Chat", () => buttonNamed("Chat", main()));
+      const prompt = await until("the prompt box", () => document.getElementById("chat-prompt"));
+      fill(prompt as HTMLTextAreaElement, "the cat");
+      await click("Generate", () => buttonNamed("Generate", main()));
+      const out = await until("the generated text", () => {
+        const err = main().querySelector(".turn-error");
+        if (err) throw new Error(text(err));
+        const o = main().querySelector(".turn-output:not(.pending)");
+        return o ? { text: text(o) } : null;
+      }, 300_000);
+      return {
+        pass: shown.some((f) => f.startsWith("Architecture: gemma3")) &&
+          shown.some((f) => /^Parameters: \d/.test(f)) && out.text.length > 0,
+        evidence: `${shown.join("; ")}. Generated: "${out.text.slice(0, 200)}"`,
+      };
+    }],
+
+    ["f", "Cancel saves a checkpoint, and Resume continues from it", async () => {
+      // A longer run from the trained one: its run page, Edit and run, more steps.
+      const runs = [...document.querySelectorAll("#runs .nav-item")] as HTMLElement[];
+      await click("the pretrain run", () => runs.find((b) => text(b).startsWith("pretrain")));
+      await click("Edit and run", () => buttonNamed("Edit and run", main()));
+      const input = (flag: string) =>
+        main().querySelector(`input[id^="f-${flag}-"]`) as HTMLInputElement | null;
+      // Big enough that saving takes a moment, as it does for a real model: at
+      // the Tiny shape the save and the exit beat the window's next render.
+      fill(await until("the --steps field", () => input("steps")), "300");
+      fill(await until("the --hidden field", () => input("hidden")), "768");
+      fill(await until("the --layers field", () => input("layers")), "8");
+      fill(await until("the --head-dim field", () => input("head-dim")), "64");
+      fill(await until("the --out field", () => input("out")), "selftest/models/long.gguf");
+      await click("Run pretrain", () => buttonNamed("Run pretrain", main()));
+      await until(
+        "the long run view",
+        () => heading() === "pretrain" && status() === "running",
+        120_000,
+      );
+      await until(
+        "three step lines",
+        () => logLines().filter((l) => stepOf(l) !== null).length >= 3,
+        300_000,
+      );
+      // Caught as it renders: the state lasts only as long as the save does.
+      let saving = "";
+      const seen = new MutationObserver(() => {
+        const t = text(main().querySelector(".cancel-row span"));
+        if (!saving && /Saving a checkpoint/.test(t)) saving = t;
+      });
+      seen.observe(main(), { childList: true, subtree: true, characterData: true });
+      await click(
+        "Cancel",
+        () => buttonNamed("Cancel", main().querySelector(".cancel-row") ?? main()),
+      );
+      const end = await until("the cancelled run to end", () => {
+        const s = status();
+        return s && !ACTIVE.has(s) ? s : null;
+      }, 300_000);
+      seen.disconnect();
+      const ckpt = logLines().map((l) => /\[ckpt @ (\d+)\]/.exec(l)).filter((m) => m).at(-1);
+      const n = ckpt ? Number(ckpt[1]) : null;
+      await click(
+        "Resume from the last checkpoint",
+        () => buttonNamed("Resume from the last checkpoint", main()),
+      );
+      await until("the resumed run view", () => {
+        const cmd = text(main().querySelector(".command-line"));
+        return heading() === "pretrain" && cmd.includes("--start-step") && ACTIVE.has(status());
+      }, 60_000);
+      const resumedCmd = text(main().querySelector(".command-line"));
+      const first = await until("the resumed run's first step line", () => {
+        const l = logLines().find((x) => stepOf(x) !== null);
+        return l ? stepOf(l)! + 1 : null; // + 1: step 0 is a real step, and 0 is falsy
+      }, 300_000) - 1;
+      // Stopped again so nothing is left running when the app quits.
+      await click(
+        "Cancel (resumed)",
+        () => buttonNamed("Cancel", main().querySelector(".cancel-row") ?? main()),
+      );
+      const end2 = await until("the resumed run to end", () => {
+        const s = status();
+        return s && !ACTIVE.has(s) ? s : null;
+      }, 300_000);
+      return {
+        pass: saving !== "" && end === "cancelled" && n !== null && first === n &&
+          resumedCmd.includes(`--start-step ${n}`),
+        evidence: `while stopping: "${saving}"; ended "${end}" with [ckpt @ ${n}]; resumed as: ` +
+          `${resumedCmd}; its first step line is step ${first}; then cancelled: "${end2}"`,
+      };
+    }],
+
+    ["g", "Colors as the system theme sets them (reported, not asserted)", async () => {
+      const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const side = getComputedStyle(document.querySelector(".sidebar")!).backgroundColor;
+      // How late a 50 ms timer fires in this window now, for the throttling note above.
+      const t0 = Date.now();
+      let fired: number | null = null;
+      setTimeout(() => (fired = Date.now() - t0), 50);
+      await until("a 50 ms timer", () => fired !== null || Date.now() - t0 > 10_000, 20_000);
+      return {
+        pass: null,
+        evidence: `prefers-color-scheme: ${dark ? "dark" : "light"}; body background ${bg}; ` +
+          `sidebar background ${side}; a 50 ms setTimeout fired after ${
+            fired === null ? "more than 10 s" : `${fired} ms`
+          }`,
+      };
+    }],
+  ];
+
+  for (const [id, name, run] of steps) {
+    const page = () =>
+      ` [page ${document.visibilityState}${document.hasFocus() ? ", focused" : ", not focused"}]`;
+    try {
+      const r = await run();
+      hook.step({ id, name, pass: r.pass, evidence: r.evidence + page() });
+    } catch (e) {
+      hook.step({ id, name, pass: false, evidence: (e as Error).message + page() });
+    }
+  }
+  hook.done();
+}

@@ -9,8 +9,10 @@ import { type CliSchema, parseSchema } from "../shared/schema.ts";
 import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
+import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
-const userData = Utils.paths.userData;
+const selftest = selftestSetup(Bun.env.GGUF_TRAINER_APP_SELFTEST);
+const userData = selftest?.userData ?? Utils.paths.userData;
 const runsDir = join(userData, "runs");
 const settingsPath = join(userData, "settings.json");
 const recipesDir = join(userData, "recipes");
@@ -25,6 +27,7 @@ console.log(
 );
 
 function loadWorkspace(): string {
+  if (selftest) return selftest.workspace;
   try {
     const s = JSON.parse(readFileSync(settingsPath, "utf8"));
     if (typeof s.workspace === "string" && s.workspace) return s.workspace;
@@ -66,6 +69,7 @@ async function info(): Promise<AppInfo> {
     engineDir: engine.dir,
     engineSource: engine.source,
     pathSource: (await shellPath).source,
+    selftest: selftest !== null,
   };
 }
 
@@ -161,7 +165,28 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         return { ok: true };
       },
     },
-    messages: {},
+    messages: {
+      // Self-test only: ignored unless GGUF_TRAINER_APP_SELFTEST is set.
+      selftestReady: async () => {
+        if (!selftest) return;
+        const s = await schema;
+        record(selftest, {
+          start: { engine: engine.dir, engineSource: engine.source, bun: Bun.version, ...selftest },
+        });
+        win.webview.executeJavascript(
+          driverSource({ corpus: selftest.corpus, commands: s.commands.map((c) => c.name) }),
+        );
+        setInterval(() => win.webview.executeJavascript(TICK_JS), TICK_MS);
+      },
+      selftestStep: (step) => {
+        if (selftest) record(selftest, { step });
+      },
+      selftestDone: () => {
+        if (!selftest) return;
+        record(selftest, { done: true });
+        Utils.quit();
+      },
+    },
   },
 });
 
@@ -179,12 +204,20 @@ const runner = env.then((e) =>
   })
 );
 
-new BrowserWindow({
+const win = new BrowserWindow({
   title: "GGUF Trainer",
   url: "views://mainview/index.html",
   frame: { width: 1280, height: 800, x: 120, y: 80 },
   rpc,
 });
+
+// A self-test that stalls still ends: it records why and quits.
+if (selftest) {
+  setTimeout(() => {
+    record(selftest, { done: false, error: "the self-test did not finish in 30 minutes" });
+    Utils.quit();
+  }, 30 * 60_000);
+}
 
 // before-quit does not wait for a promise, so this has to finish synchronously.
 Electrobun.events.on("before-quit", () => runnerNow?.shutdown());

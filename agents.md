@@ -58,7 +58,8 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **SIGINT stops a training run cleanly.** On the first Ctrl+C, `pretrain` and `finetune` print a
   line that starts with `Stop requested`, finish the current step, write a checkpoint, print its
   `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N` and the same
-  `--steps`. A second Ctrl+C exits at once and keeps the last checkpoint that was fully written.
+  `--steps`. A stop that lands on the last step, or after it, finishes the run as usual
+  (sample, final export, exit 0): nothing is left to resume. A second Ctrl+C exits at once and keeps the last checkpoint that was fully written.
   The desktop app's Cancel sends the first SIGINT, and Stop now sends the second. Quitting the
   app also sends the first, and the next launch adopts a run that is still saving. The app
   signals each job's whole process group; on Windows, which has no process groups, it signals
@@ -284,6 +285,11 @@ bunx electrobun build --env=stable   # the packaged app, in app/build/stable-mac
 Run `bun install` at the repository root first: the build copies the engine and its runtime packages
 into the app (`app/scripts/stage-engine.ts`). A dev build runs the checkout's `cli.ts`; the packaged
 app runs the copy inside its bundle.
+
+`bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
+it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
+page and Chat, Cancel and Resume), clicking what a person clicks, in a temporary workspace, then
+quits and prints each step's result. It needs a GPU and a display.
 
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the

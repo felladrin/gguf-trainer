@@ -17,6 +17,16 @@ export interface AppInfo {
   engineSource: "bundle" | "repo";
   /** Where the children's PATH came from: the login shell, or the app's own environment. */
   pathSource: string;
+  /** The app runs its self-test (GGUF_TRAINER_APP_SELFTEST): the window reports to it. */
+  selftest: boolean;
+}
+
+/** One self-test step's outcome, with the text it read off the page. `pass` null: reported only. */
+export interface SelftestStep {
+  id: string;
+  name: string;
+  pass: boolean | null;
+  evidence: string;
 }
 
 export type AppRPC = {
@@ -48,7 +58,12 @@ export type AppRPC = {
       saveRecipe: { params: { state: RecipeState }; response: { ok: boolean } };
       deleteRecipe: { params: { id: string }; response: { ok: boolean } };
     };
-    messages: {};
+    messages: {
+      /** Self-test only: the window has loaded and can be driven. */
+      selftestReady: {};
+      selftestStep: SelftestStep;
+      selftestDone: {};
+    };
   }>;
   webview: RPCSchema<{
     requests: {};

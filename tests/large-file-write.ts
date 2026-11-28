@@ -16,9 +16,10 @@
 //     also the part an edit is likely to break.
 //   - the genuine large writes, only under GGUF_TRAINER_BIG_IO=1, because they
 //     need ~10 GB of RAM and ~4.6 GB of disk and CI runners should not pay for
-//     it: a 4.4 GB file with one 3 GiB piece, then an optimizer sidecar and an
-//     f32 GGUF each past 2^32 bytes, Bun's typed-array ceiling, round-tripped
-//     through the streaming reader and writer every command uses
+//     it: a 4.4 GB file with one 3 GiB piece, then an optimizer sidecar, an
+//     f32 GGUF and a token file each past 2^32 bytes, Bun's typed-array
+//     ceiling, round-tripped through the streaming reader and writer every
+//     command uses
 //
 // A regression in the first of those does NOT surface as a clean assertion
 // failure: the write runs away. So each runs in a child process under
@@ -43,6 +44,7 @@ import { loadModelFromGGUFFile } from "../src/export/load-gguf.ts";
 import { llama } from "../src/arch/llama.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
+import { diskTokenSource, openTokenFile, tokenIdPath } from "../src/data/tokens.ts";
 
 const fs = await import("node:fs");
 const os = await import("node:os");
@@ -164,6 +166,37 @@ for (
     );
   } finally {
     fs.rmSync(path, { force: true });
+  }
+}
+
+// The token-file writer flushes a fixed number of ids at a time, so a corpus is
+// written as it arrives. A chunk of 3 makes every flush boundary reachable with a
+// handful of ids; the bytes must be what a whole-buffer write made, in both widths.
+for (const bpt of [2, 4] as const) {
+  const path = tmpPath();
+  const ids = [0, 1, 0xfff0, 7, 65535, 3, 9, 12, 70000, 0xfffffff0, 5].filter((x) =>
+    bpt === 4 || x < 0x10000
+  );
+  try {
+    fs.writeFileSync(tokenIdPath(path), "{}");
+    const w = await openTokenFile(path, bpt, 3);
+    const stampGone = !fs.existsSync(tokenIdPath(path));
+    // Uneven pieces, including an empty one and one longer than the chunk.
+    for (const piece of [ids.slice(0, 1), [], ids.slice(1, 5), ids.slice(5)]) w.write(piece);
+    w.close();
+    const want = new Uint8Array(ids.length * bpt);
+    const dv = new DataView(want.buffer);
+    ids.forEach((x, i) => bpt === 2 ? dv.setUint16(i * 2, x, true) : dv.setUint32(i * 4, x, true));
+    const got = await readFileBytes(path);
+    check(
+      `token file, ${bpt} bytes per token, in uneven pieces across flushes, is byte-exact`,
+      stampGone && w.tokens === ids.length && got.length === want.length &&
+        got.every((b, i) => b === want[i]),
+      `${w.tokens} tokens, ${got.length} bytes, stale stamp ${stampGone ? "dropped" : "KEPT"}`,
+    );
+  } finally {
+    fs.rmSync(path, { force: true });
+    fs.rmSync(tokenIdPath(path), { force: true });
   }
 }
 
@@ -324,10 +357,63 @@ async function bigGGUF(): Promise<void> {
   }
 }
 
+/**
+ * A token file past 2^32 bytes, through the writer chat-corpus, tokenize and
+ * pretrain use, read back through diskTokenSource as training reads it. A u32
+ * file of 2^30 + 2^24 ids: 4,362,076,160 bytes. The ids arrive in 16M pieces, as
+ * a corpus does conversation by conversation, and no piece is ever all of them.
+ */
+async function bigTokens(): Promise<void> {
+  const path = tmpPath();
+  const total = 2 ** 30 + 2 ** 24;
+  const piece = 2 ** 24;
+  // Every id distinct within 2^32, so a shifted or repeated span cannot pass.
+  const id = (i: number) => Math.imul(i, 2654435761) >>> 0;
+  try {
+    let t0 = Date.now();
+    const w = await openTokenFile(path, 4);
+    try {
+      const buf = new Uint32Array(piece);
+      for (let start = 0; start < total; start += piece) {
+        const n = Math.min(piece, total - start);
+        for (let k = 0; k < n; k++) buf[k] = id(start + k);
+        w.write(n === piece ? buf : buf.subarray(0, n));
+      }
+    } finally {
+      w.close();
+    }
+    const size = fs.statSync(path).size;
+    check(
+      `a ${(size / 2 ** 30).toFixed(2)} GiB u32 token file streams out`,
+      w.tokens === total && size === total * 4 && size > 2 ** 32,
+      `${size} bytes in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
+    );
+    t0 = Date.now();
+    const src = await diskTokenSource(path, 4);
+    let ok = src.length === total;
+    const where: string[] = [];
+    for (const at of [0, Math.floor(total / 2) - 3, 2 ** 30 - 2, total - 8]) {
+      const got = src.window(at, 8);
+      const same = got.every((x, k) => x === id(at + k));
+      ok &&= same;
+      where.push(`${at}${same ? "" : " WRONG"}`);
+    }
+    src.close();
+    check(
+      "and diskTokenSource reads its start, middle, the 2^32-byte boundary and its end",
+      ok,
+      `${src.length} tokens; windows at ${where.join(", ")}`,
+    );
+  } finally {
+    fs.rmSync(path, { force: true });
+  }
+}
+
 const BIG_CASES: Record<string, () => Promise<void>> = {
   write: bigWrite,
   optstate: bigOptState,
   gguf: bigGGUF,
+  tokens: bigTokens,
 };
 const childAt = process.argv.indexOf("--big-child");
 if (childAt >= 0) {

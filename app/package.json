@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "electrobun dev",
     "build": "electrobun build --env=stable",
-    "check": "tsc --noEmit -p ."
+    "check": "tsc --noEmit -p .",
+    "selftest": "bun scripts/selftest.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

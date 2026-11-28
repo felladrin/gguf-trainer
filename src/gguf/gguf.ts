@@ -33,7 +33,6 @@ export const MetaType = {
   INT64: 11,
   FLOAT64: 12,
 } as const;
-type MetaTypeId = (typeof MetaType)[keyof typeof MetaType];
 
 // A growable little-endian byte writer.
 class ByteWriter {
@@ -382,6 +381,22 @@ class GGUFOffsetError extends Error {
   override name = "GGUFOffsetError";
 }
 
+/**
+ * A 64-bit count, length, dimension or offset past 2^53 - 1, the largest
+ * integer a JS number holds exactly. Rounded, it would read the rest of the
+ * header from the wrong place.
+ */
+export class GGUFRangeError extends Error {
+  override name = "GGUFRangeError";
+}
+
+/** A metadata value the GGUF spec calls invalid: an unknown type, or a BOOL that is not 0 or 1. */
+export class GGUFValueError extends Error {
+  override name = "GGUFValueError";
+}
+
+const MAX_EXACT = BigInt(Number.MAX_SAFE_INTEGER);
+
 class ByteReader {
   private dv: DataView;
   private buf: Uint8Array;
@@ -408,6 +423,12 @@ class ByteReader {
   i8() {
     return this.dv.getInt8(this.take(1));
   }
+  u16() {
+    return this.dv.getUint16(this.take(2), true);
+  }
+  i16() {
+    return this.dv.getInt16(this.take(2), true);
+  }
   u32() {
     return this.dv.getUint32(this.take(4), true);
   }
@@ -420,11 +441,27 @@ class ByteReader {
   f64() {
     return this.dv.getFloat64(this.take(8), true);
   }
+  /** A count, length, dimension or offset: refused where a number would round it. */
   u64() {
-    return Number(this.dv.getBigUint64(this.take(8), true));
+    const at = this.take(8);
+    const v = this.dv.getBigUint64(at, true);
+    if (v > MAX_EXACT) {
+      throw new GGUFRangeError(
+        `GGUF field at byte ${at} is ${v}, past ${MAX_EXACT}, the largest integer a number ` +
+          `holds exactly`,
+      );
+    }
+    return Number(v);
   }
-  i64() {
-    return Number(this.dv.getBigInt64(this.take(8), true));
+  /** A UINT64 metadata value: a number when it holds the value exactly, else a bigint. */
+  u64Value(): number | bigint {
+    const v = this.dv.getBigUint64(this.take(8), true);
+    return v <= MAX_EXACT ? Number(v) : v;
+  }
+  /** An INT64 metadata value: a number when it holds the value exactly, else a bigint. */
+  i64Value(): number | bigint {
+    const v = this.dv.getBigInt64(this.take(8), true);
+    return v <= MAX_EXACT && v >= -MAX_EXACT ? Number(v) : v;
   }
   str() {
     const len = this.u64();
@@ -433,59 +470,66 @@ class ByteReader {
   }
 }
 
+const META_TYPES = new Set<number>(Object.values(MetaType));
+
+/**
+ * One metadata value, as the GGUF spec (ggml docs/gguf.md,
+ * gguf_metadata_value_type) lays it out: the type id, then the value.
+ */
 function readMetaValue(r: ByteReader): unknown {
-  const type = r.u32() as MetaTypeId;
+  return readTyped(r, r.u32());
+}
+
+/**
+ * A value of a known type. An array's elements are values of its element
+ * type, read by the same rules, so every type works in an array, arrays
+ * included: the spec allows nesting. 64-bit integers come back as numbers when
+ * a number holds them exactly and as bigints when it does not, never rounded.
+ */
+function readTyped(r: ByteReader, type: number): unknown {
   switch (type) {
     case MetaType.UINT8:
       return r.u8();
     case MetaType.INT8:
       return r.i8();
     case MetaType.UINT16:
-      return r.u32(); // not used by us
+      return r.u16();
     case MetaType.INT16:
-      return r.i32();
+      return r.i16();
     case MetaType.UINT32:
       return r.u32();
     case MetaType.INT32:
       return r.i32();
     case MetaType.FLOAT32:
       return r.f32();
-    case MetaType.BOOL:
-      return r.u8() !== 0;
+    case MetaType.BOOL: {
+      const b = r.u8();
+      // The spec: "Anything else is invalid, and should be treated as either
+      // the model being invalid or the reader being buggy."
+      if (b > 1) throw new GGUFValueError(`GGUF BOOL holds ${b}; the spec allows only 0 and 1`);
+      return b === 1;
+    }
     case MetaType.STRING:
       return r.str();
     case MetaType.UINT64:
-      return r.u64();
+      return r.u64Value();
     case MetaType.INT64:
-      return r.i64();
+      return r.i64Value();
     case MetaType.FLOAT64:
       return r.f64();
     case MetaType.ARRAY: {
-      const elemType = r.u32() as MetaTypeId;
+      const elemType = r.u32();
+      // Checked before the count, so an empty array of an unknown type is refused too.
+      if (!META_TYPES.has(elemType)) {
+        throw new GGUFValueError(`Unsupported array elem type ${elemType}`);
+      }
       const n = r.u64();
       const arr: unknown[] = [];
-      for (let i = 0; i < n; i++) {
-        switch (elemType) {
-          case MetaType.STRING:
-            arr.push(r.str());
-            break;
-          case MetaType.INT32:
-            arr.push(r.i32());
-            break;
-          case MetaType.UINT32:
-            arr.push(r.u32());
-            break;
-          case MetaType.FLOAT32:
-            arr.push(r.f32());
-            break;
-          default:
-            throw new Error(`Unsupported array elem type ${elemType}`);
-        }
-      }
+      for (let i = 0; i < n; i++) arr.push(readTyped(r, elemType));
       return arr;
     }
     default:
-      throw new Error(`Unsupported metadata type ${type}`);
+      throw new GGUFValueError(`Unsupported metadata type ${type}`);
   }
 }
 

@@ -74,14 +74,44 @@ export async function writeFilePieces(
   pieces: Iterable<Uint8Array>,
   chunk: number = WRITE_CHUNK_BYTES,
 ): Promise<number> {
+  const w = await openWriter(path, chunk);
+  try {
+    for (const data of pieces) w.write(data);
+  } finally {
+    w.close();
+  }
+  return w.bytes;
+}
+
+/** A file being written front to back, one piece at a time. Call close() when done. */
+export interface FileWriter {
+  /** Bytes written so far. */
+  readonly bytes: number;
+  write(data: Uint8Array): void;
+  close(): void;
+}
+
+/**
+ * Open `path` for writing, truncating it, for a writer that produces the file
+ * as it goes rather than holding it whole: the form writeFilePieces takes when
+ * the pieces come from async work. Each write goes through the same spans, so
+ * no single write call is longer than `chunk`.
+ */
+export async function openWriter(
+  path: string,
+  chunk: number = WRITE_CHUNK_BYTES,
+): Promise<FileWriter> {
   const fs = await import("node:fs");
   // Validated first: openSync(path, "w") truncates, and an invalid chunk should
   // not cost an existing file before it throws.
   chunkSpans(0, chunk);
   const fd = fs.openSync(path, "w");
   let total = 0;
-  try {
-    for (const data of pieces) {
+  return {
+    get bytes() {
+      return total;
+    },
+    write(data: Uint8Array) {
       for (const { off, len } of chunkSpans(data.length, chunk)) {
         // writeSync may satisfy only part of a request, so drain each span. A
         // non-positive return would otherwise spin here forever, silently.
@@ -95,11 +125,11 @@ export async function writeFilePieces(
         }
       }
       total += data.length;
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return total;
+    },
+    close() {
+      fs.closeSync(fd);
+    },
+  };
 }
 
 /**

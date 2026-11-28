@@ -1,5 +1,6 @@
 // The window: the sidebar and the router. Each view lives in views/.
 
+import type { SelftestStep } from "../shared/rpc.ts";
 import { groupCommands } from "../shared/schema.ts";
 import {
   advanceRecipes,
@@ -168,6 +169,14 @@ async function start() {
     listen({ jobUpdate: () => renderSidebar(), recipes: () => renderSidebar() });
     go({ kind: "home" });
     void advanceRecipes(null);
+    if (info.selftest) {
+      // The self-test driver (src/bun/selftest.ts) reports through this.
+      (window as unknown as { __ggufSelftest: unknown }).__ggufSelftest = {
+        step: (s: SelftestStep) => rpc.send.selftestStep(s),
+        done: () => rpc.send.selftestDone({}),
+      };
+      rpc.send.selftestReady({});
+    }
   } catch (e) {
     $("main").replaceChildren(
       el(

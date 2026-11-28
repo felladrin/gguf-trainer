@@ -17,8 +17,10 @@ import {
   chunkSpans,
   fileSize,
   openReader,
+  openWriter,
   readFileTextIfPresent,
   removeIfPresent,
+  WRITE_CHUNK_BYTES,
   writeFileBytes,
 } from "../io.ts";
 
@@ -130,12 +132,41 @@ export async function writeTokenFile(
   tokens: ArrayLike<number>,
   bytesPerToken: 2 | 4,
 ): Promise<void> {
-  const bytes = new Uint8Array(tokens.length * bytesPerToken);
-  const dv = new DataView(bytes.buffer);
-  for (let i = 0; i < tokens.length; i++) {
-    if (bytesPerToken === 2) dv.setUint16(i * 2, tokens[i], true);
-    else dv.setUint32(i * 4, tokens[i], true);
+  const w = await openTokenFile(path, bytesPerToken);
+  try {
+    w.write(tokens);
+  } finally {
+    w.close();
   }
+}
+
+/** Tokens serialized per write call: 4 MiB of u32. */
+const TOKEN_CHUNK = 1 << 20;
+
+/** A token file being written front to back. Call close() when done. */
+export interface TokenFileWriter {
+  /** Tokens written so far. */
+  readonly tokens: number;
+  /** Append `ids` to the file. */
+  write(ids: ArrayLike<number>): void;
+  close(): void;
+}
+
+/**
+ * Open a token file to be written as the ids arrive, for a corpus that must
+ * never exist as one buffer: Bun's typed arrays stop at 2^32 bytes, which a
+ * u32 file reaches at 1.07B tokens, and Deno wrote such files whole. The ids
+ * are serialized `chunk` at a time into one reused buffer, so the file is
+ * byte-identical to a whole-buffer write of the same ids.
+ *
+ * `chunk` exists so a test can cross the flush boundary with a few ids.
+ */
+export async function openTokenFile(
+  path: string,
+  bytesPerToken: 2 | 4,
+  chunk: number = TOKEN_CHUNK,
+): Promise<TokenFileWriter> {
+  chunkSpans(0, chunk);
   // Any stamp beside this path described the file being overwritten, not this
   // one. Dropping it makes the invariant unconditional: a stamp never describes
   // a file it did not see, whatever the new length turns out to be, and a crash
@@ -147,7 +178,35 @@ export async function writeTokenFile(
   // which is the direction this whole rule runs in; dropping afterwards instead
   // would put the same-length false ok back.
   await removeIfPresent(tokenIdPath(path));
-  await writeFileBytes(path, bytes);
+  const file = await openWriter(path, WRITE_CHUNK_BYTES);
+  const buf = new Uint8Array(chunk * bytesPerToken);
+  const dv = new DataView(buf.buffer);
+  let used = 0;
+  const flush = () => {
+    if (used > 0) file.write(buf.subarray(0, used * bytesPerToken));
+    used = 0;
+  };
+  let count = 0;
+  return {
+    get tokens() {
+      return count;
+    },
+    write(ids) {
+      for (let i = 0; i < ids.length; i++) {
+        if (bytesPerToken === 2) dv.setUint16(used * 2, ids[i], true);
+        else dv.setUint32(used * 4, ids[i], true);
+        if (++used === chunk) flush();
+      }
+      count += ids.length;
+    },
+    close() {
+      try {
+        flush();
+      } finally {
+        file.close();
+      }
+    },
+  };
 }
 
 /**
@@ -339,7 +398,8 @@ export async function checkTokenFileWidth(
   if (typeof id !== "object" || id === null) return bad(unreadable);
   if (id.bytesPerToken !== 2 && id.bytesPerToken !== 4) return bad(unreadable);
   // Free here too, and no tokenizer needed. Nothing in the tree appends to a
-  // .tokens (writeTokenFile always writes whole), so it cannot false-refuse.
+  // finished .tokens (openTokenFile truncates and writes front to back, before
+  // the stamp), so it cannot false-refuse.
   const bytes = await fileSize(tokensPath);
   if (id.bytes !== bytes) {
     return bad(

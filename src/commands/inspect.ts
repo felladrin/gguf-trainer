@@ -123,7 +123,9 @@ async function run(v: Values) {
         dumpTokenizer: dumped,
         resume,
       },
-      null,
+      // A 64-bit metadata value no number holds exactly is a bigint, which
+      // JSON cannot carry: it goes out as its exact decimal string.
+      (_, x) => typeof x === "bigint" ? x.toString() : x,
       2,
     ));
     return;

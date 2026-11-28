@@ -68,18 +68,39 @@ export class LossChart {
   set(series: Series, checkpoints: number[]) {
     this.series = series;
     this.ckpts = checkpoints;
-    this.schedule();
+    this.changed();
   }
 
   add(step: number, loss: number) {
     if (!Number.isFinite(loss)) return;
     this.series.steps.push(step);
     this.series.losses.push(loss);
-    this.schedule();
+    this.changed();
   }
 
   addCheckpoint(step: number) {
     this.ckpts.push(step);
+    this.changed();
+  }
+
+  /**
+   * The canvas's text alternative follows the data, not the drawing: a frame
+   * is not drawn while the window is hidden, and a screen reader (or the
+   * self-test) reads this instead.
+   */
+  private changed() {
+    const { steps, losses } = this.series;
+    const n = steps.length;
+    this.canvas.setAttribute(
+      "aria-label",
+      n === 0
+        ? "Training loss by step: no points yet"
+        : `Training loss by step: ${n} point${n === 1 ? "" : "s"}, step ${steps[0]} to ${
+          steps[n - 1]
+        }, last loss ${losses[n - 1].toFixed(4)}, ${this.ckpts.length} checkpoint${
+          this.ckpts.length === 1 ? "" : "s"
+        }`,
+    );
     this.schedule();
   }
 

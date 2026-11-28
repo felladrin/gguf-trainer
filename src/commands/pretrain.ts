@@ -684,6 +684,18 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   let lastLoss = 0;
   const t0 = Date.now();
   const stop = watchStopRequests();
+  // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_START=1 to
+  // have a stop request in place before the first step, which a one-step run
+  // then meets on its last step. Bounded, so a regression fails the test instead
+  // of hanging it. Inert without the variable; nothing else sets it.
+  if (process.env.GGUF_TRAINER_TEST_HOLD_START === "1") {
+    console.log("test hold: waiting for SIGINT before the first step");
+    const until = Date.now() + 60_000;
+    while (!stop.requested) {
+      if (Date.now() > until) throw new Error("test hold expired: no SIGINT arrived");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
   await trainLMGpuResident(model, gpu, {
     tokens: src,
     supervised,
@@ -757,6 +769,15 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     );
     throw new Error(
       `stopped on request after step ${stop.savedAt} of ${steps}; its checkpoint is saved`,
+    );
+  }
+  if (stop.requested) {
+    // Asked to stop on the last step, or after it: there is nothing left to
+    // resume, so the run ends as usual rather than on a checkpoint that would
+    // have a resume retrain its last step and skip the sample and the export.
+    console.log(
+      `The run had already reached its last step (${steps - 1}), so it finishes as usual: ` +
+        `the sample and the final export, then exit 0. Press Ctrl+C again to exit at once.`,
     );
   }
   stop.trainingDone = true;
@@ -1030,8 +1051,10 @@ const INJECT_FLAGS: Flag[] = [
 
 const STOP_DETAILS = `Ctrl+C (SIGINT) stops the run cleanly: it finishes the current step, writes a
 checkpoint the same way a scheduled one is written, prints its [ckpt @ N] line and exits
-with code 2. Resume with --resume <out> --start-step N and the same --steps. A second
-Ctrl+C exits at once and keeps the last checkpoint that was fully written.`;
+with code 2. Resume with --resume <out> --start-step N and the same --steps. A stop that
+lands on the last step, or after it, finishes the run as usual (sample, final export,
+exit 0), since nothing is left to resume. A second Ctrl+C exits at once and keeps the last
+checkpoint that was fully written.`;
 
 export const pretrainCommand: Command = {
   name: "pretrain",
