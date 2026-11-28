@@ -12,6 +12,8 @@ from everything here.
 
 All unlabelled numbers are from a Strix Halo APU (AMD Radeon, RADV GFX1151, 128 GB unified),
 training a 94.7M-param `gemma3` at seq 2048, batch 8, after the 2026-08-18 kernel rewrite.
+Every number in this file was measured on Deno (wgpu), before the move to Bun with Dawn. The first
+Dawn numbers are in [agents.md](../agents.md), "Hardware reality".
 
 | Metric                  | Value                     | How measured                                   |
 | :---------------------- | :------------------------ | :--------------------------------------------- |
@@ -131,7 +133,8 @@ the vocab N columns at a time, so no buffer scales with context and vocab togeth
 saves is real but secondary; what it unlocks is that a 151936-vocab model at seq 4096 needs a
 2374 MiB logits buffer against a 2048 MiB device limit, so it did not train at any amount of free
 memory. With the flag it trains at 74 tok/s. Costing nothing measurable in throughput is again the
-host-bound step: the extra readout matmul lands in a gap the GPU was already idle for.
+host-bound step: the extra readout matmul lands in a gap the GPU was already idle for. The 2048 MiB
+is what wgpu granted on the Strix Halo; Dawn grants 4294967292 bytes there.
 
 Context is capped by the logits buffer (`seq-len x vocab x 4` bytes), not by attention: attention
 takes a flash path from seq 2048 up and allocates no `[heads, T, T]` buffer there. At vocab 32768,
@@ -175,6 +178,8 @@ because a GPU test would pass on the one runtime it ran on while the shape still
 on a stack that validates.
 
 ## Ruled out (measured, do not re-tread)
+
+These were measured on Deno (wgpu), and none of them has been measured again on Dawn.
 
 | Idea                                  | Outcome                                                                                                       |
 | :------------------------------------ | :------------------------------------------------------------------------------------------------------------ |

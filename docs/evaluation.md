@@ -19,7 +19,7 @@ literature argues on:
 
 20 tokens per parameter is Chinchilla-optimal, and therefore optimal for nothing this project wants:
 Chinchilla minimizes loss for a fixed training budget, not quality per parameter at a fixed model
-size. At 1588 tok/s, which is 137M tokens/day, reaching 100 tokens/param on one box is about two
+size. At 1588 tok/s on Deno (wgpu), or 137M tokens/day, 100 tokens/param on one box is about two
 months and is the only rung on that ladder actually available. Minueza-2's 1,927 tokens/param is
 3.7 years and SmolLM2's ~14,800 is decades.
 

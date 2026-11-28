@@ -4,6 +4,8 @@ Why the engine is shaped the way it is: the decisions that are hard to reverse, 
 reasoning or the measurement behind it. If something here contradicts the code, the code is right
 and this is a bug.
 
+The throughput numbers here were measured on Deno (wgpu), before the move to Bun with Dawn.
+
 ## Why the "train directly in Q4_0" idea doesn't hold
 
 Q4_0 rounding is non-differentiable and a gradient step is typically far smaller than a 4-bit
@@ -180,19 +182,22 @@ ran green before the backend was swapped in. [correctness.md](correctness.md) ha
 
 A recurring question: is training capped at 4 GB of VRAM? No. The 4 GiB figure is a _per-tensor
 binding_ cap, not a total-memory budget. Three different limits are in play, measured here on an M1
-Max with 32 GB unified memory:
+Max with 32 GB unified memory, on Deno (wgpu) and on Bun (Dawn):
 
-| Limit                         | M1 Max value                 | What it bounds                                          |
-| ----------------------------- | ---------------------------- | ------------------------------------------------------- |
-| `maxStorageBufferBindingSize` | 4.00 GiB (4,294,967,292 B)   | the largest _single_ storage buffer one kernel can bind |
-| `maxBufferSize`               | 18.72 GiB (20,100,448,256 B) | the largest _single_ allocation                         |
-| unified memory pool           | 32 GB                        | the sum of everything resident                          |
+| Limit                         | M1 Max, wgpu                 | M1 Max, Dawn | What it bounds                                          |
+| ----------------------------- | ---------------------------- | ------------ | ------------------------------------------------------- |
+| `maxStorageBufferBindingSize` | 4.00 GiB (4,294,967,292 B)   | 4096 MiB     | the largest _single_ storage buffer one kernel can bind |
+| `maxBufferSize`               | 18.72 GiB (20,100,448,256 B) | 4096 MiB     | the largest _single_ allocation                         |
+| unified memory pool           | 32 GB                        | 32 GB        | the sum of everything resident                          |
+
+The Dawn values are what the device banner prints, rounded to whole MiB. So under Dawn one
+allocation is also capped at about 4 GiB, not 18.72 GiB.
 
 `initWebGPU()` already requests the adapter's full limits (with a graceful fallback), so all three
 apply. The 4 GiB bound is per _binding_: no one tensor (a weight matrix, a gradient, a logit buffer)
 may exceed it, but a model is thousands of tensors and the total is bounded by the 32 GB pool, not
-by 4 GiB. Probed directly on this machine: allocating 8 GiB of concurrent `STORAGE` buffers succeeds
-with no OOM.
+by 4 GiB. Probed on this machine with wgpu: allocating 8 GiB of concurrent `STORAGE` buffers
+succeeds with no OOM.
 
 **Training-state footprint.** With both optimizer groups device-resident, resident state is roughly
 **20 bytes per parameter**: Muon on the 2-D hidden matmuls keeps weight + grad + momentum +
