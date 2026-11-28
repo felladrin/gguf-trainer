@@ -283,7 +283,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const resumeFlag = v.opt("resume");
   // A checkpoint knows its own architecture, so --resume decides and --arch only
   // has to agree. Without a checkpoint, --arch decides.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   let arch: Architecture<any>;
   if (resumeFlag) {
     // The header alone: only the architecture is needed here, and the weights

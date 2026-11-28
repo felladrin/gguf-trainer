@@ -64,7 +64,7 @@ interface Task {
 /** ARC choices arrive as a { text: [...], label: [...] } struct; answerKey is a label. */
 function arcItem(row: Row): MCItem | null {
   const q = row["question"];
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const ch = row["choices"] as any;
   const key = row["answerKey"];
   if (typeof q !== "string" || !ch || typeof key !== "string") return null;
@@ -97,7 +97,7 @@ export function hellaswagItem(row: Row): MCItem | null {
   const label = row["activity_label"];
   const ctxA = row["ctx_a"] ?? row["ctx"];
   const ctxB = row["ctx_b"] ?? "";
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const endings = row["endings"] as any;
   const gold = typeof row["label"] === "number" ? row["label"] : parseInt(String(row["label"]), 10);
   if (typeof label !== "string" || typeof ctxA !== "string" || typeof ctxB !== "string") {

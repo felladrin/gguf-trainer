@@ -1412,13 +1412,14 @@ async function main() {
   // u16 and u32 widths. Round-trips through writeTokenFile -> diskTokenSource.
   {
     const os = await import("node:os");
+    const { join } = await import("node:path");
     const fs = await import("node:fs");
     let ok = true;
     for (const [vocab, bpt] of [[300, 2], [70000, 4]] as const) {
       if (tokenBytes(vocab) !== bpt) ok = false;
       const rngT = mulberry32(vocab);
       const toks = Array.from({ length: 500 }, () => Math.floor(rngT() * vocab));
-      const path = `${os.tmpdir()}/gguf-trainer-tokens-${bpt}.bin`;
+      const path = join(os.tmpdir(), `gguf-trainer-tokens-${bpt}.bin`);
       await writeTokenFile(path, toks, bpt);
       const disk = await diskTokenSource(path, bpt);
       const mem = memTokenSource(toks);

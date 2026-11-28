@@ -13,7 +13,12 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      # One OS failing says nothing about the others; see all three.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       # Pinned rather than `latest`: Bun has no LTS line, so `latest` would turn
@@ -22,18 +27,37 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.5"
-      # Deno stays only for the formatter and the linter until those move too.
-      - uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Check formatting
-        run: deno fmt --check
+        run: bun run fmt:check
       - name: Lint
-        run: deno lint
-      # The GPU suites print SKIP where no adapter is available, which is every
-      # CI runner; the gradient checks are the real coverage here. The
-      # type-check is the first step of the script.
+        run: bun run lint
+      # The type-check is the first step of the script. bash only for the tee,
+      # which keeps the output for the check below; the script itself needs no
+      # shell (Git Bash is on the Windows runners). GitHub runs `shell: bash` with
+      # pipefail, so a failing suite still fails this step.
       - name: Tests
-        run: bun run test
+        shell: bash
+        run: bun run test 2>&1 | tee "$RUNNER_TEMP/test-output.log"
+      # Hosted runners have no GPU, so the GPU suites print SKIP and the gradient
+      # checks are the real coverage. That SKIP must be the no-adapter one: a
+      # dawn.node that cannot load (a missing Vulkan loader, an unsupported
+      # platform) is a broken install, which the suite reports as a FAIL. This
+      # step says which of the two happened, in words, instead of a bare red X.
+      # Runs after a failed Tests step too, since that is when it is needed.
+      - name: dawn.node loaded and the GPU suite skipped for lack of an adapter
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/test-output.log"
+          if grep -q "could not load the WebGPU runtime" "$log"; then
+            echo "::error::dawn.node did not load on this runner, so no GPU test ran:"
+            grep "could not load the WebGPU runtime" "$log"
+            exit 1
+          fi
+          if ! grep -q "^SKIP: no GPU adapter found" "$log"; then
+            echo "::error::gpu-parity printed no 'SKIP: no GPU adapter found' line. Either the suite stopped before it, or this runner exposed an adapter and the suite ran instead of skipping."
+            exit 1
+          fi
+          echo "dawn.node loaded, found no adapter, and gpu-parity skipped."

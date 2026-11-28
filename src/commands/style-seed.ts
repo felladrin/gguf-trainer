@@ -96,7 +96,7 @@ async function sampleConfig(config: string, quota: number, seed: number): Promis
   const rejects = new Map<Reject, number>();
   const seenFirstUser = new Set<string>();
   let dupes = 0;
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   let mapping: any = null;
 
   for (const url of urls) {

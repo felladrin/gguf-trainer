@@ -592,7 +592,7 @@ async function reclaimTransientsParity(gpu: WebGPUBackend) {
  * device/validation error and finite, non-zero outputs and input gradients.
  */
 async function specDefaultLimitsCheck(T: number, hd: number, why: string) {
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const nav: any = (globalThis as any).navigator;
   const adapter = await nav?.gpu?.requestAdapter?.();
   if (!adapter) {
@@ -1350,7 +1350,7 @@ async function qkClipTrajectoryParity(gpu: WebGPUBackend) {
 async function recomputeModelParity(gpu: WebGPUBackend) {
   for (const name of ["gemma3", "llama", "qwen3"]) {
     const arch = getArch(name)!;
-    // deno-lint-ignore no-explicit-any
+    // oxlint-disable-next-line typescript/no-explicit-any
     const cfg = arch.tinyConfig(23) as any;
     const ids = [3, 9, 1, 14, 7, 2], targets = [9, 1, 14, 7, 2, 5];
 
@@ -2088,7 +2088,7 @@ async function clearRearmPredicateGate() {
 async function loraModelParity(gpu: WebGPUBackend) {
   for (const name of ["gemma3", "llama", "qwen3"]) {
     const arch = getArch(name)!;
-    // deno-lint-ignore no-explicit-any
+    // oxlint-disable-next-line typescript/no-explicit-any
     const cfg = arch.tinyConfig(23) as any;
     const ids = [3, 9, 1, 14, 7, 2], targets = [9, 1, 14, 7, 2, 5];
 

@@ -1,5 +1,5 @@
 // Every test file on disk is run by `bun run test` (package.json's `test`
-// script), and CI runs that script.
+// script), and CI runs that script, the formatter check and the linter.
 //
 // tests/generate-penalty.ts is what this is for: nothing ever blocked it from
 // running, it was simply never added to the task, and it sat in tests/ unrun
@@ -89,12 +89,23 @@ ok(
     `./tests/, or passed as an argument rather than as the entry point`,
 );
 
+// The same holds for the formatter and the linter: a script nobody runs in CI
+// lets the tree drift until the next person to run it reformats everything.
+// `bun run test` may be piped (CI keeps its output for the GPU-skip check).
 const workflow = fs.readFileSync(path.join(root, ".github/workflows/test.yml"), "utf8");
-ok(
-  /run:\s+bun run test\s*$/m.test(workflow),
-  ".github/workflows/test.yml has no `run: bun run test` step, so the suite is checked only " +
-    "by whoever runs it by hand. That is what #89 and #97 were",
-);
+for (
+  const [script, re] of [
+    ["test", /run:\s+bun run test(\s|$)/m],
+    ["fmt:check", /run:\s+bun run fmt:check\s*$/m],
+    ["lint", /run:\s+bun run lint\s*$/m],
+  ] as [string, RegExp][]
+) {
+  ok(
+    re.test(workflow),
+    `.github/workflows/test.yml has no \`run: bun run ${script}\` step, so it is checked only ` +
+      "by whoever runs it by hand. That is what #89 and #97 were",
+  );
+}
 
 console.log(
   `task-coverage: ${onDisk.length} test files, all run by \`bun run test\` with --no-install ✓`,

@@ -126,7 +126,7 @@ async function run(v: Values) {
  */
 export function resumeFlags(g: GGUFFile): string {
   const arch = archFromGGUF(g);
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const cfg = arch.configFromGGUF(g) as any;
   const parts = [`--arch ${arch.name}`, `--hidden ${cfg.hiddenSize}`, `--layers ${cfg.nLayers}`];
   const optional: [string, string][] = [

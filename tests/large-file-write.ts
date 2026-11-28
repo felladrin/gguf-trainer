@@ -46,12 +46,13 @@ import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 
 const fs = await import("node:fs");
 const os = await import("node:os");
+const { join } = await import("node:path");
 // A private directory, not counter-named files in a shared /tmp: those collide
 // between concurrent runs, and a prefix sweep would try to delete other users'
 // leftovers and die on EPERM.
-const tmpDir = fs.mkdtempSync(`${os.tmpdir()}/gguf-trainer-io-`);
+const tmpDir = fs.mkdtempSync(join(os.tmpdir(), "gguf-trainer-io-"));
 let tmpSeq = 0;
-const tmpPath = () => `${tmpDir}/${tmpSeq++}.bin`;
+const tmpPath = () => join(tmpDir, `${tmpSeq++}.bin`);
 const envVar = (k: string): string | undefined => process.env[k];
 
 let failures = 0;

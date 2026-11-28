@@ -1944,13 +1944,13 @@ export async function requireGPU(purpose: string): Promise<WebGPUBackend> {
  * which skips rather than fails where there is no device.
  */
 export async function initWebGPU(): Promise<WebGPUBackend | null> {
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const nav: any = (globalThis as any).navigator;
   // try/catch rather than `.catch`: a partial navigator.gpu polyfill can reject,
   // throw synchronously, be absent, or return a non-promise, and only the first
   // of those is a rejection. All four have to reach the "no adapter" message
   // rather than a stack trace.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   let adapter: any = null;
   try {
     adapter = await nav.gpu.requestAdapter();
@@ -1989,7 +1989,7 @@ export async function initWebGPU(): Promise<WebGPUBackend | null> {
   // Capture the GRANTED limits (device.limits), falling back to the adapter's
   // reported maxima, we request exactly those, so they normally coincide. Both
   // are read untyped: the structural GpuDevice type declares only one limit.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const dl: any = (device as any).limits ?? {};
   const al = adapter.limits ?? {};
   const num = (k: string) => Number(dl[k] ?? al[k] ?? 0);

@@ -309,16 +309,23 @@ export function serializeOptState(s: OptState): Uint8Array {
   const bytes = new Uint8Array(headerU32 * 4 + totalF32 * 4);
   const dv = new DataView(bytes.buffer);
   let o = 0;
-  dv.setUint32(o, OPT_MAGIC, true), o += 4;
-  dv.setUint32(o, s.adamT, true), o += 4;
+  dv.setUint32(o, OPT_MAGIC, true);
+  o += 4;
+  dv.setUint32(o, s.adamT, true);
+  o += 4;
   for (const g of lens) {
-    dv.setUint32(o, g.length, true), o += 4;
-    for (const L of g) dv.setUint32(o, L, true), o += 4;
+    dv.setUint32(o, g.length, true);
+    o += 4;
+    for (const L of g) {
+      dv.setUint32(o, L, true);
+      o += 4;
+    }
   }
   const f32 = new Float32Array(bytes.buffer, o);
   let fo = 0;
   for (const arr of [...s.muonMomentum, ...s.adamM, ...s.adamV]) {
-    f32.set(arr, fo), fo += arr.length;
+    f32.set(arr, fo);
+    fo += arr.length;
   }
   return bytes;
 }
@@ -336,7 +343,8 @@ export function deserializeOptState(bytes: Uint8Array): OptState {
     o += 4;
     const out: number[] = [];
     for (let i = 0; i < count; i++) {
-      out.push(dv.getUint32(o, true)), o += 4;
+      out.push(dv.getUint32(o, true));
+      o += 4;
     }
     return out;
   };
