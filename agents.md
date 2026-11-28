@@ -258,6 +258,23 @@ bun cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4
 `--copy-optstate` puts the optimizer state beside the F32 file as `My-Model-95M.F32.gguf.optstate`,
 so others can continue training from the release.
 
+### Run the desktop app
+
+```
+cd app
+bun install                          # the app's own dev dependencies, Electrobun and its types
+bunx electrobun dev                  # builds the app and opens its window
+bunx electrobun build --env=stable   # the packaged app, in app/build/stable-macos-arm64/
+```
+
+Run `bun install` at the repository root first: the build copies the engine and its runtime packages
+into the app (`app/scripts/stage-engine.ts`). A dev build runs the checkout's `cli.ts`; the packaged
+app runs the copy inside its bundle.
+
+The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
+child process, so every invariant in this file applies to what it runs, and its guides follow the
+recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
+
 ## Architectures
 
 `archs` lists what this build can train. Three today:
@@ -362,6 +379,18 @@ the GPU during both pairs, so these numbers are contaminated:
 The loss was the same to four decimals at all 60 steps, in both pairs. The sustained gain on an
 idle Strix GPU is not measured yet.
 
+On the M1 Max (32 GB): 94.7M at batch 8 x seq 2048, 25 steps, one pair of arms, on an idle GPU (no
+other GPU process). Each rate is from the run's own `Training: ... tok/s` summary line:
+
+| Runtime     | Throughput | Peak GPU |
+| ----------- | ---------- | -------- |
+| Deno (wgpu) | 192 tok/s  | 39278 MB |
+| Bun (Dawn)  | 181 tok/s  | 39278 MB |
+
+The peak is more than the machine's 32 GB in both arms, so both were memory-bound, and this is not
+a kernel comparison. The loss at step 0 was the same in both (10.4074), and the largest difference
+over the 25 steps was 0.0002.
+
 Per kernel, `bench` wall time, Bun with Dawn against Deno with wgpu (above 1.00x, Bun is faster).
 The M1 Max column is the minimum over two alternating runs. The Strix Halo column was measured on a
 GPU shared with other processes, so it is contaminated too:
@@ -387,6 +416,7 @@ development ([deno.com](https://deno.com/blog/cloudflare)), so the repo moved.
 
 ```
 cli.ts              the only entry point
+app/                the desktop app (Electrobun): a window that runs the CLI, one child per job
 src/cli/            flag parsing, help, the command registry, the dawn.node loader
 src/commands/       one module per subcommand; the CLI is the only caller
 src/model/          autograd, the architecture contract, the registry

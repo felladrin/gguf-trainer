@@ -40,6 +40,23 @@ bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
   --hidden 640 --layers 12 --steps 5000 --seq-len 2048 --batch 8
 ```
 
+## Desktop app
+
+A window over the same CLI, with step-by-step guides for the common workflows (the recipes in [agents.md](agents.md)): check your setup, train a new model, continue training, fine-tune for chat, evaluate, and publish. Every step shows the exact command line it runs, and an "Advanced" list has a form for every command.
+
+To run it from a checkout, after the `bun install` above:
+
+```sh
+cd app
+bun install                          # the app's own dev dependencies, Electrobun and its types
+bunx electrobun dev                  # builds the app and opens its window
+bunx electrobun build --env=stable   # the packaged app, in app/build/stable-macos-arm64/
+```
+
+The first `bunx electrobun` downloads Electrobun's toolchain into `~/.hutch`. The build also writes a `.dmg` to `app/artifacts/`.
+
+Its limits, for now. It is verified on macOS arm64 only: the Linux and Windows builds are not verified yet. The packaged app is not signed with a Developer ID and not notarized; it has an ad-hoc signature only. The app does not train in its own process: each job is a CLI child process (`bun --no-install cli.ts <command> <flags>`), so a crash or an out-of-memory error ends that job and nothing else, and only one job that needs the GPU runs at a time.
+
 ## Base models to fine-tune
 
 Any published checkpoint works as a starting point if it clears two gates.
@@ -121,7 +138,7 @@ At 94.7M parameters on one consumer APU, the cohort above it on that board is tr
 ## Honest limits
 
 - **A model this size is a demonstration, not a product.** At 94.7M and 20.6 tokens per parameter it produces locally fluent text and can't hold a conversation: it doesn't carry facts across turns, and it will confabulate an answer to anything factual. The index above measures the trainer working, not a model you'd deploy.
-- **Single-digit to low-hundreds of millions of parameters.** At 94.7M on one APU it did 1588 tokens/s on Deno (wgpu), so the published model's 1.95B tokens is about 14 days. The sustained rate on Bun with Dawn is not measured yet on an idle GPU. A CUDA cluster is still a different league, and no flag here changes that.
+- **Single-digit to low-hundreds of millions of parameters.** At 94.7M on one APU it did 1588 tokens/s on Deno (wgpu), so the published model's 1.95B tokens is about 14 days. On the Strix Halo, the sustained rate on Bun with Dawn is not measured yet on an idle GPU. On an M1 Max (32 GB) with an idle GPU, the same shape ran 25 steps at 192 tokens/s on Deno (wgpu) and 181 on Bun (Dawn), but it needed 39278 MB of GPU memory, more than the machine has, so both runs were memory-bound and this is not a kernel comparison. A CUDA cluster is still a different league, and no flag here changes that.
 - **Training keeps float master weights and quantizes at export**, so you can't really train in Q4_0.
 - **Context hits a WebGPU buffer limit before compute becomes the problem**, and the buffer that binds is the logits tensor (`seq-len x vocab x 4` bytes), not attention. At a 32768 vocab, 8192 needs 1 GiB and works on an adapter that grants its full buffer size; one that falls back to the WebGPU default of 128 MiB stops at 1024. `--loss-chunk N` lifts that cap by streaming the readout and the loss in vocab chunks. Training and both eval commands take it.
 - **The GGUF output is structurally verified here**, but check it against `llama-cli` before trusting a specific build.
