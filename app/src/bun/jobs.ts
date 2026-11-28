@@ -443,8 +443,8 @@ export class JobRunner {
 
   /**
    * Stop reading a job's files once nothing can write to them any more: when
-   * its process group is empty, since a child it started (`pi` under
-   * style-restyle) shares the files and can outlive it. Until then the flush
+   * its process group is empty, since a child it started with inherited stdio
+   * shares the files and can outlive it. Until then the flush
    * timer keeps reading them. Without a group (Windows), at once.
    */
   private closeTails(id: string, pgid: number | null) {
