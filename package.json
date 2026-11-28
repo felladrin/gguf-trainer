@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@huggingface/jinja": "0.5.13",
-    "hyparquet": "1.33.1",
+    "hyparquet": "1.33.2",
     "webgpu": "0.6.2"
   },
   "devDependencies": {
