@@ -113,7 +113,12 @@ export function reduceJob(s: JobState, e: JobEvent): JobState {
       const ckpt = parseCkptLine(e.text);
       if (ckpt) {
         const entry = { step: ckpt.step, sizeMB: ckpt.sizeMB, loss: ckpt.loss, at: e.at };
-        return { ...s, lastCkpt: ckpt, checkpoints: [...(s.checkpoints ?? []), entry] };
+        const list = s.checkpoints ?? [];
+        // A run writes one checkpoint line per step, so a step already listed
+        // is the same line read again: a crash between saving meta.json and
+        // appending to the run's record makes the next launch reread it.
+        if (list.some((c) => c.step === ckpt.step)) return { ...s, lastCkpt: ckpt };
+        return { ...s, lastCkpt: ckpt, checkpoints: [...list, entry] };
       }
       return s;
     }
@@ -168,11 +173,12 @@ const SAVES_ON_SIGINT = new Set(["pretrain", "finetune"]);
 
 /**
  * Whether a stop request reached a job that is now saving a checkpoint and will
- * exit by itself. Seen in its output for a job this session started. A run
- * adopted from an earlier session has no output to read (its pipes died with
- * that session), so a training run is taken at its word: once its training
- * loop runs it always acknowledges SIGINT, and before that SIGINT ends it at
- * once with nothing to save.
+ * exit by itself, as its stop line in its output says. A run adopted from an
+ * earlier session counts as acknowledged when it is a training run: the stop
+ * line for a Stop pressed now can arrive only after the signal, and until it
+ * does the timed escalation must not start, because once its training loop
+ * runs a training run always acknowledges SIGINT, and before that SIGINT ends
+ * it at once with nothing to save.
  */
 export function stopAcknowledged(s: JobState): boolean {
   return s.stopAcknowledged === true || (s.adopted === true && SAVES_ON_SIGINT.has(s.command));

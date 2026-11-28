@@ -51,6 +51,8 @@ import type { CliSchema } from "../shared/schema.ts";
 export const CANCEL_GRACE_MS = 120_000;
 /** How long after SIGTERM before SIGKILL. */
 export const KILL_GRACE_MS = 10_000;
+/** How often an exited job's process group is checked for children still writing. */
+const GROUP_POLL_MS = 1000;
 /** How often a run adopted from an earlier session is checked for having ended. */
 export const ADOPTED_POLL_MS = 3000;
 const FLUSH_MS = 150;
@@ -89,6 +91,11 @@ interface Options {
    * run's process. Defaults to a check of the live process; see jobAlive.
    */
   alive?: (job: JobState) => boolean;
+  /**
+   * Whether process group `pgid` still has members. Defaults to a signal-0
+   * probe. A job's own children can outlive it and still write to its files.
+   */
+  groupAlive?: (pgid: number) => boolean;
   now?: () => number;
   /** Run `fn` after `ms`. Defaults to setTimeout. */
   after?: (ms: number, fn: () => void) => void;
@@ -135,15 +142,27 @@ function killGroup(pid: number, pgid: number | null, signal: Signal) {
  * the process must still be this job's CLI: after a reboot a pid can belong to
  * anything, and Stop must never signal a process group this app did not start.
  */
-function jobAlive(cli: string, job: JobState): boolean {
-  if (!job.pid) return false;
+function groupHasMembers(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function jobAlive(cli: string, job: JobState, platform = process.platform): boolean {
+  // Never on Windows: it reuses pids, there is no `ps` here to check what a
+  // pid runs now, and a live pid alone could be any program after a reboot,
+  // which Stop would then kill and the GPU queue would wait on. Such a run
+  // reloads as one the app closed on, as it did before adoption existed.
+  if (platform === "win32" || !job.pid) return false;
   try {
     process.kill(job.pgid ? -job.pgid : job.pid, 0);
   } catch {
     // ESRCH: gone. EPERM: it exists but belongs to someone else, so not this job.
     return false;
   }
-  if (process.platform === "win32") return true;
   const ps = Bun.spawnSync(["ps", "-o", "command=", "-p", String(job.pid)]);
   const command = ps.stdout.toString();
   return command.includes(cli) && new RegExp(`\\s${job.command}(\\s|$)`).test(command);
@@ -169,8 +188,9 @@ class Tail {
         const size = fstatSync(fd).size;
         if (size > this.pos) {
           const buf = new Uint8Array(size - this.pos);
-          this.pos += readSync(fd, buf, 0, buf.length, this.pos);
-          text += this.decoder.decode(buf, { stream: true });
+          const n = readSync(fd, buf, 0, buf.length, this.pos);
+          this.pos += n;
+          text += this.decoder.decode(buf.subarray(0, n), { stream: true });
         }
       } finally {
         closeSync(fd);
@@ -210,6 +230,7 @@ export class JobRunner {
   private spawnChild: NonNullable<Options["spawn"]>;
   private killPid: NonNullable<Options["kill"]>;
   private alive: NonNullable<Options["alive"]>;
+  private groupAlive: NonNullable<Options["groupAlive"]>;
   private now: () => number;
   private after: NonNullable<Options["after"]>;
 
@@ -217,6 +238,7 @@ export class JobRunner {
     this.spawnChild = opts.spawn ?? bunSpawn;
     this.killPid = opts.kill ?? killGroup;
     this.alive = opts.alive ?? ((job) => jobAlive(opts.cli, job));
+    this.groupAlive = opts.groupAlive ?? groupHasMembers;
     this.now = opts.now ?? Date.now;
     this.after = opts.after ?? ((ms, fn) => void setTimeout(fn, ms));
     mkdirSync(opts.runsDir, { recursive: true });
@@ -407,15 +429,32 @@ export class JobRunner {
     this.tails.set(id, this.tailsFor(id));
     void proc.exited
       .then(() => {
-        // Written to files rather than pipes, so every line is on disk by now.
-        this.drain(id, this.now(), true);
-        this.tails.delete(id);
+        // Written to files rather than pipes, so all of the job's own lines are
+        // on disk by now. Its children may still be writing: see closeTails.
+        this.drain(id, this.now());
         this.procs.delete(id);
         this.flush();
         const signal = proc.signalCode === null ? null : String(proc.signalCode);
         this.apply(id, { type: "exited", code: proc.exitCode, signal, at: this.now() });
         this.schedule();
+        this.closeTails(id, pgid);
       });
+  }
+
+  /**
+   * Stop reading a job's files once nothing can write to them any more: when
+   * its process group is empty, since a child it started (`pi` under
+   * style-restyle) shares the files and can outlive it. Until then the flush
+   * timer keeps reading them. Without a group (Windows), at once.
+   */
+  private closeTails(id: string, pgid: number | null) {
+    if (pgid !== null && this.groupAlive(pgid)) {
+      this.after(GROUP_POLL_MS, () => this.closeTails(id, pgid));
+      return;
+    }
+    this.drain(id, this.now(), true);
+    this.tails.delete(id);
+    this.flush();
   }
 
   /** Lines go to disk and to the window in batches, so a chatty job cannot flood either. */
@@ -487,6 +526,9 @@ export class JobRunner {
 
   private signal(id: string, signal: Signal) {
     const s = this.jobs.get(id)!;
+    // An adopted run's pid was checked when it was adopted and at each poll,
+    // and can have been freed and reused since: check it is still the run.
+    if (s.adopted && !this.alive(s)) return;
     if (s.pid) this.killPid(s.pid, s.pgid ?? null, signal);
   }
 

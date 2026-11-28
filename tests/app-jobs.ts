@@ -14,6 +14,7 @@ import {
   ADOPTED_POLL_MS,
   CANCEL_GRACE_MS,
   type Child,
+  jobAlive,
   JobRunner,
   KILL_GRACE_MS,
   type Signal,
@@ -70,6 +71,8 @@ interface FakeOpts {
   throwFor?: (argv: string[]) => boolean;
   /** Which runs recorded by an earlier session are still alive. Default: none. */
   alive?: (job: JobState) => boolean;
+  /** Whether a process group still has members. Default: none has. */
+  groupAlive?: (pgid: number) => boolean;
 }
 
 function fakeRunner(name: string, o: FakeOpts = {}) {
@@ -98,6 +101,7 @@ function fakeRunner(name: string, o: FakeOpts = {}) {
       spawned.find((c) => c.pid === pid)?.kill(signal);
     },
     alive: o.alive ?? (() => false),
+    groupAlive: o.groupAlive ?? (() => false),
     now: () => clock,
     after: (ms, fn) => void timers.push({ at: clock + ms, fn }),
   });
@@ -438,6 +442,64 @@ try {
     gone.runner.shutdown();
   }
 
+  console.log("Windows never adopts: a pid there can belong to anything after a reboot");
+  {
+    // This process is alive, so a liveness probe alone would call it the job.
+    const self: JobState = {
+      ...newJob({
+        id: "w",
+        command: "pretrain",
+        argv: [],
+        gpu: true,
+        cwd: tmp,
+        paths: [],
+        queuedAt: 1,
+      }),
+      status: "running",
+      pid: process.pid,
+      pgid: null,
+    };
+    check("a live pid on Windows is not adopted", jobAlive("cli.ts", self, "win32") === false);
+  }
+
+  console.log("a checkpoint read twice after a crash is listed once");
+  {
+    // The crash window: meta.json already lists the checkpoint, the record does not.
+    const { runner, runsDir, spawned, job } = fakeRunner("crash");
+    const a = await runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    spawned[0].print(ckpt(4));
+    await settle(() => job(a.id).checkpoints.length === 1);
+    runner.shutdown();
+    fs.writeFileSync(path.join(runsDir, a.id, "log.jsonl"), "");
+    const again = fakeRunner("crash");
+    const reloaded = again.job(a.id);
+    check(
+      "the line is read again, and the checkpoint stays one entry",
+      reloaded.lastCkpt?.step === 4 && reloaded.checkpoints.length === 1,
+      `${reloaded.checkpoints.length} entries`,
+    );
+    again.runner.shutdown();
+  }
+
+  console.log("Stop checks an adopted run is still that run right before it signals");
+  {
+    const first = fakeRunner("restop");
+    const a = await first.runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    const pid = first.spawned[0].pid;
+    first.runner.shutdown();
+    let running = true;
+    const next = fakeRunner("restop", { alive: (j) => j.pid === pid && running });
+    check("it was adopted", next.job(a.id).adopted === true);
+    running = false; // gone, and its pid free for anything else, before the poll noticed
+    next.runner.cancel(a.id);
+    check(
+      "no signal goes to a pid that is no longer the run",
+      next.kills.length === 0,
+      next.kills.map((k) => `${k.pid}:${k.signal}`).join(),
+    );
+    next.runner.shutdown();
+  }
+
   console.log("a real cancel reaches the job's own children (process group)");
   if (process.platform === "win32") {
     console.log("  SKIP no process groups on Windows");
@@ -491,6 +553,44 @@ await Bun.sleep(60_000);
       get().status === "cancelled" && get().exitCode === 2,
     );
     check("its child is gone too", !alive);
+    runner.shutdown();
+  }
+
+  console.log("output from the job's own children after it exits is still read");
+  if (process.platform === "win32") {
+    console.log("  SKIP no process groups on Windows");
+  } else {
+    // A stand-in whose child (as `pi` is under style-restyle) shares its output
+    // files and writes after the stand-in itself has exited.
+    const parentCli = path.join(tmp, "parent-cli.ts");
+    fs.writeFileSync(
+      parentCli,
+      `Bun.spawn([process.execPath, "-e", "await Bun.sleep(600); console.log('from the grandchild')"], { stdout: "inherit", stderr: "inherit" });
+console.log("from the job");
+process.exit(0);
+`,
+    );
+    const runner = new JobRunner({
+      runsDir: path.join(tmp, "grand", "runs"),
+      cli: parentCli,
+      env: { PATH: "/usr/bin:/bin" },
+      schema: async () => SCHEMA,
+      workspace: () => path.join(tmp, "grand", "workspace"),
+      onUpdate: () => {},
+      onLines: () => {},
+    });
+    const j = await runner.start("tokenize", ["--text", "a.txt", "--out", "a"]);
+    const texts = () => runner.log(j.id, 10).lines.map((l) => l.text);
+    await settle(() => texts().includes("from the grandchild"), 5000);
+    check(
+      "the line its child wrote after it exited is in its log",
+      texts().includes("from the job") && texts().includes("from the grandchild"),
+      texts().join(" | "),
+    );
+    check(
+      "and the job itself ended with its own exit code",
+      runner.list().find((x) => x.id === j.id)!.status === "succeeded",
+    );
     runner.shutdown();
   }
 

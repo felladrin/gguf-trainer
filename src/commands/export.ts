@@ -142,7 +142,9 @@ shipping.
 The optimizer sidecar is copied only with --copy-optstate, to <release>.F32.gguf.optstate
 beside the f32 file. Only the f32 export can continue training, so the flag needs f32 in
 --quants. Without the flag, a sidecar an earlier export left beside the f32 file is removed,
-since it no longer belongs to the weights there.`,
+since it no longer belongs to the weights there. The one exception is an export in place,
+where the f32 file IS the --model file (the default --quants and --out-dir do that for a
+release named as it already is): its sidecar is the source's own, and it is kept.`,
   examples: [
     "export --model out/run.gguf --name My-Model-95M",
     "export --model run.gguf --name My-Model --quants f32,q8_0 --out-dir release/",

@@ -197,6 +197,27 @@ const job = (id: string, gpu: boolean, queuedAt: number): JobState =>
     "each checkpoint is kept with the time its line arrived",
     s.checkpoints.length === 1 && s.checkpoints[0].step === 110 && s.checkpoints[0].at === 15,
   );
+  // A crash between saving meta.json and appending the line to the run's
+  // record makes the next launch read that line again.
+  const again = reduceJob(s, {
+    type: "line",
+    text: formatCkptLine({
+      step: 110,
+      file: "m.gguf",
+      bytes: 1e6,
+      optBytes: 1e6,
+      loss: 3.4,
+      rate: 0.2,
+      etaSec: 500,
+      mem,
+    }),
+    at: 99,
+  });
+  check(
+    "a checkpoint line read twice keeps one entry, with its first time",
+    again.checkpoints.length === 1 && again.checkpoints[0].at === 15,
+    `${again.checkpoints.length} entries`,
+  );
   s = reduceJob(s, { type: "cancel-requested", at: 20 });
   check("a cancel request alone does not end a running job", s.status === "running");
   s = reduceJob(s, { type: "exited", code: null, signal: "SIGINT", at: 30 });
