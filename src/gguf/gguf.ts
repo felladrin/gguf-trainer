@@ -377,6 +377,11 @@ class GGUFTruncatedError extends Error {
   override name = "GGUFTruncatedError";
 }
 
+/** A tensor whose offset does not follow the one before it, or lies past the end of the file. */
+class GGUFOffsetError extends Error {
+  override name = "GGUFOffsetError";
+}
+
 class ByteReader {
   private dv: DataView;
   private buf: Uint8Array;
@@ -484,6 +489,13 @@ function readMetaValue(r: ByteReader): unknown {
   }
 }
 
+/**
+ * What a reader of the shape needs: metadata and tensor infos. Both a header
+ * read and a full read satisfy it, so a config can be built from the header
+ * alone, without reading the weights.
+ */
+export type GGUFInfo = Pick<GGUFHeader, "metadata" | "tensors">;
+
 /** A GGUF's metadata and tensor infos, without the tensor data. */
 export interface GGUFHeader {
   version: number;
@@ -532,9 +544,24 @@ function parseHeader(buf: Uint8Array): GGUFHeader {
  * byte-for-byte comparison relies on the padding being part of the slice.
  */
 function tensorSpan(h: GGUFHeader, i: number, fileSize: number): [number, number] {
-  const start = h.dataStart + h.tensors[i].offset;
-  const end = i + 1 < h.tensors.length ? h.dataStart + h.tensors[i + 1].offset : fileSize;
-  return [start, end];
+  const t = h.tensors[i];
+  const start = h.dataStart + t.offset;
+  const next = h.tensors[i + 1];
+  // A span is only defined when the offsets ascend: out of order, the end
+  // would come before the start, and the in-memory reader returned an empty
+  // tensor for it while the disk reader threw a bare RangeError.
+  if (next && next.offset <= t.offset) {
+    throw new GGUFOffsetError(
+      `tensor "${next.name}" starts at data offset ${next.offset}, not after "${t.name}" at ` +
+        `${t.offset}: tensor offsets must ascend`,
+    );
+  }
+  if (start > fileSize) {
+    throw new GGUFOffsetError(
+      `tensor "${t.name}" starts at byte ${start}, past the end of the ${fileSize}-byte file`,
+    );
+  }
+  return [start, next ? h.dataStart + next.offset : fileSize];
 }
 
 /** Parse a GGUF held in memory. Tensor data are views into `buf`. Small files only. */
@@ -550,16 +577,25 @@ export function readGGUF(buf: Uint8Array): GGUFFile {
 /** First header window. Doubles until the header fits: tokenizer metadata alone
  * is several MB for a 150k vocab, so no fixed prefix is safe. */
 const HEADER_WINDOW = 1 << 20;
+/** Where the doubling stops. A real header is tens of MB at most; past this, a
+ * corrupt length field would make the window follow the file to its end, and
+ * past 4 GiB fail to allocate rather than say what is wrong. */
+const HEADER_MAX = 256 << 20;
 
 function readHeaderFrom(
   reader: { size: number; readAt(offset: number, length: number): Uint8Array },
 ): GGUFHeader {
   for (let window = HEADER_WINDOW;; window *= 2) {
-    const n = Math.min(window, reader.size);
+    const n = Math.min(window, reader.size, HEADER_MAX);
     try {
       return parseHeader(reader.readAt(0, n));
     } catch (e) {
       if (!(e instanceof GGUFTruncatedError) || n === reader.size) throw e;
+      if (n === HEADER_MAX) {
+        throw new Error(
+          `GGUF header larger than ${HEADER_MAX >> 20} MiB or truncated (${e.message})`,
+        );
+      }
     }
   }
 }

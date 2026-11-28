@@ -5,8 +5,8 @@
 // and what does it think its EOS token is. --json exists because the usual
 // caller is a script or an agent, not a person squinting at a table.
 
-import { readGGUFFile } from "../gguf/gguf.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
+import { readGGUFFileHeader } from "../gguf/gguf.ts";
+import type { GGUFInfo } from "../gguf/gguf.ts";
 import { fileSize, writeFileBytes } from "../io.ts";
 import { tokenizerFromGGUF } from "../export/load-gguf.ts";
 import { CHATML_SPECIALS } from "../data/chat.ts";
@@ -20,7 +20,10 @@ const BULKY = /^tokenizer\.ggml\.(tokens|merges|token_type|scores)$/;
 
 async function run(v: Values) {
   const path = v.str("model");
-  const g = await readGGUFFile(path).catch(unreadable(`cannot read ${path}`));
+  // The header alone: everything printed here is metadata, tensor names, dims
+  // and types. The desktop app runs this on every model page view, and a full
+  // read of a multi-GB checkpoint would load every weight to print none of them.
+  const g = await readGGUFFileHeader(path).catch(unreadable(`cannot read ${path}`));
   const size = await fileSize(path);
 
   // The corpus commands reuse the base model's vocab verbatim (a new one would not
@@ -151,7 +154,7 @@ async function run(v: Values) {
  * The exact flags that rebuild this checkpoint's shape, derived from its own
  * config so a new architecture gets this for free.
  */
-export function resumeFlags(g: GGUFFile): string {
+export function resumeFlags(g: GGUFInfo): string {
   const arch = archFromGGUF(g);
   // oxlint-disable-next-line typescript/no-explicit-any
   const cfg = arch.configFromGGUF(g) as any;

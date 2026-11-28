@@ -8,7 +8,7 @@
 import type { Architecture, ModelConfig } from "./arch.ts";
 import type { Flag, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
+import type { GGUFFile, GGUFInfo } from "../gguf/gguf.ts";
 import { gemma3 } from "../arch/gemma3.ts";
 import { llama } from "../arch/llama.ts";
 import { qwen3 } from "../arch/qwen3.ts";
@@ -50,7 +50,7 @@ export function archFromGGUF(g: Pick<GGUFFile, "metadata">): Architecture<any> {
 }
 
 /** Read a checkpoint's config without building the model. */
-export function configFromGGUF(g: GGUFFile): ModelConfig {
+export function configFromGGUF(g: GGUFInfo): ModelConfig {
   return archFromGGUF(g).configFromGGUF(g);
 }
 

@@ -5,7 +5,7 @@
 // the shared part probably belongs here.
 
 import { GGUFWriter } from "../gguf/gguf.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
+import type { GGUFFile, GGUFInfo } from "../gguf/gguf.ts";
 import { dequantize, serialize } from "../gguf/quantize.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { assertRank, Tensor } from "../model/autograd.ts";
@@ -108,14 +108,14 @@ export function startGGUF(arch: string, tok: TokenizerData, opts: ExportOpts): G
 }
 
 /** Read a numeric metadata key, failing with the key name rather than undefined. */
-export function metaNum(g: GGUFFile, key: string): number {
+export function metaNum(g: Pick<GGUFInfo, "metadata">, key: string): number {
   const v = g.metadata.get(key);
   if (typeof v !== "number") throw new Error(`GGUF missing numeric metadata "${key}"`);
   return v;
 }
 
 /** Read a numeric metadata key, or fall back when the writer omitted it. */
-export function metaNumOr(g: GGUFFile, key: string, fallback: number): number {
+export function metaNumOr(g: Pick<GGUFInfo, "metadata">, key: string, fallback: number): number {
   const v = g.metadata.get(key);
   return typeof v === "number" ? v : fallback;
 }

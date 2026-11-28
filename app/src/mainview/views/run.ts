@@ -95,15 +95,20 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       "button danger",
     );
     cancel.disabled = r.cancelRequested;
-    const riskText = r.cancelRequested
+    // A run that prints step lines is a training run, and it answers Cancel
+    // (SIGINT) by saving a checkpoint at the current step. Steps are only lost
+    // when it did not stop in time and the cancel fell back to SIGTERM.
+    const riskText = risk === null
       ? ""
-      : risk === null
-      ? ""
-      : risk === 0
-      ? "Nothing to lose: the latest step is saved."
-      : `Cancel now and ${risk} step${risk === 1 ? "" : "s"} since ${
-        r.lastCkpt ? `the checkpoint at step ${r.lastCkpt.step}` : "the start"
-      } are lost.`;
+      : r.escalated
+      ? `It did not stop in time and was ended with ${r.escalated}: ${risk} step${
+        risk === 1 ? "" : "s"
+      } since ${r.lastCkpt ? `the checkpoint at step ${r.lastCkpt.step}` : "the start"} ${
+        risk === 1 ? "is" : "are"
+      } lost.`
+      : r.cancelRequested
+      ? "Stopping: finishing this step and saving a checkpoint."
+      : "Cancel saves a checkpoint at the current step before it stops.";
     head.replaceChildren(...kids(
       el(
         "div",

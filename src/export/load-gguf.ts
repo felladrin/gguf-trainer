@@ -18,7 +18,7 @@ const TOKEN_TYPE_CONTROL = 3;
 const TOKEN_TYPE_USER_DEFINED = 4;
 
 /** Reconstruct the tokenizer from the GGUF's tokenizer.ggml.* metadata. */
-export function tokenizerFromGGUF(g: GGUFFile): TokenizerData {
+export function tokenizerFromGGUF(g: Pick<GGUFFile, "metadata">): TokenizerData {
   const tokens = g.metadata.get("tokenizer.ggml.tokens");
   const merges = g.metadata.get("tokenizer.ggml.merges");
   if (!Array.isArray(tokens) || !Array.isArray(merges)) {

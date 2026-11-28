@@ -4,6 +4,9 @@
 // bundled Bun. The app never trains in its own process: a crash, an OOM or a
 // device loss in a job ends that job and nothing else, and the stdout contract
 // the CLI already keeps for agents is all the app needs to follow a run.
+//
+// This file imports nothing from Electrobun, so tests/app-jobs.ts can drive it
+// with a fake spawn and a fake clock, and the root type-check covers it.
 
 import {
   appendFileSync,
@@ -11,19 +14,44 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import type { Subprocess } from "bun";
 import { resolveArgvPaths } from "../shared/argv.ts";
-import { type JobEvent, type JobState, jobsToStart, newJob, reduceJob } from "../shared/jobs.ts";
-import type { LogLine } from "../shared/rpc.ts";
+import {
+  type JobEvent,
+  type JobState,
+  jobsToStart,
+  type LogLine,
+  newJob,
+  reduceJob,
+} from "../shared/jobs.ts";
 import { checkpointsFromLog, seriesFromLines } from "../shared/runs.ts";
 import type { CliSchema } from "../shared/schema.ts";
 
-/** How long a cancelled job gets after SIGINT before SIGTERM. */
-const CANCEL_GRACE_MS = 5000;
+/**
+ * How long a cancelled job gets after SIGINT before SIGTERM. A training run
+ * answers SIGINT by finishing its step and writing a checkpoint, which takes a
+ * while on a big model, and cutting it short is what loses work.
+ */
+export const CANCEL_GRACE_MS = 120_000;
+/** How long after SIGTERM before SIGKILL. */
+export const KILL_GRACE_MS = 10_000;
 const FLUSH_MS = 150;
+
+/** What the runner needs from a child process: the part of Bun's Subprocess it uses. */
+export interface Child {
+  readonly pid: number;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<unknown>;
+  readonly exitCode: number | null;
+  readonly signalCode: string | number | null;
+  kill(signal: Signal): void;
+}
+
+export type Signal = "SIGINT" | "SIGTERM" | "SIGKILL";
 
 interface Options {
   runsDir: string;
@@ -33,6 +61,13 @@ interface Options {
   workspace: () => string;
   onUpdate: (job: JobState) => void;
   onLines: (id: string, from: number, lines: LogLine[]) => void;
+  /** Start a child. Defaults to Bun.spawn, detached, so the job leads its own process group. */
+  spawn?: (argv: string[], opts: { cwd: string; env: Record<string, string | undefined> }) => Child;
+  /** Signal a child and everything it started. Defaults to a process-group kill. */
+  kill?: (child: Child, signal: Signal) => void;
+  now?: () => number;
+  /** Run `fn` after `ms`. Defaults to setTimeout. */
+  after?: (ms: number, fn: () => void) => void;
 }
 
 /** Sortable by start time, and safe as a folder name on every OS. */
@@ -41,14 +76,59 @@ function newId(): string {
   return `${t}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function bunSpawn(argv: string[], opts: { cwd: string; env: Record<string, string | undefined> }) {
+  return Bun.spawn(argv, {
+    cwd: opts.cwd,
+    env: opts.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    // Its own process group, so a cancel reaches what the job started too (the
+    // `pi` processes under style-restyle); a signal to the child alone does not.
+    detached: true,
+  });
+}
+
+function killGroup(child: Child, signal: Signal) {
+  if (process.platform === "win32") {
+    // No process groups to signal on Windows: the child alone.
+    child.kill(signal);
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch (e) {
+    // ESRCH: the group is already gone, which is what the signal was for.
+    if ((e as { code?: string }).code !== "ESRCH") throw e;
+  }
+}
+
+/** Write a file the app rewrites so that a crash mid-write leaves the old copy, never half of one. */
+export function writeJson(path: string, value: unknown) {
+  writeFileSync(`${path}.tmp`, JSON.stringify(value, null, 2));
+  renameSync(`${path}.tmp`, path);
+}
+
 export class JobRunner {
   private jobs = new Map<string, JobState>();
-  private procs = new Map<string, Subprocess>();
+  private procs = new Map<string, Child>();
   private pending = new Map<string, LogLine[]>();
   private lineCount = new Map<string, number>();
   private timer: ReturnType<typeof setInterval>;
+  /** Set by shutdown(): from then on nothing new starts. */
+  private closing = false;
+  private scheduling = false;
+  private rescheduled = false;
+  private spawnChild: NonNullable<Options["spawn"]>;
+  private kill: NonNullable<Options["kill"]>;
+  private now: () => number;
+  private after: NonNullable<Options["after"]>;
 
   constructor(private opts: Options) {
+    this.spawnChild = opts.spawn ?? bunSpawn;
+    this.kill = opts.kill ?? killGroup;
+    this.now = opts.now ?? Date.now;
+    this.after = opts.after ?? ((ms, fn) => void setTimeout(fn, ms));
     mkdirSync(opts.runsDir, { recursive: true });
     this.load();
     this.timer = setInterval(() => this.flush(), FLUSH_MS);
@@ -66,12 +146,9 @@ export class JobRunner {
     const { command, argv, gpu, cwd, paths, ...meta } = s;
     const dir = this.dir(s.id);
     if (!existsSync(join(dir, "argv.json"))) {
-      writeFileSync(
-        join(dir, "argv.json"),
-        JSON.stringify({ command, argv, gpu, cwd, paths }, null, 2),
-      );
+      writeJson(join(dir, "argv.json"), { command, argv, gpu, cwd, paths });
     }
-    writeFileSync(join(dir, "meta.json"), JSON.stringify(meta, null, 2));
+    writeJson(join(dir, "meta.json"), meta);
   }
 
   /** Runs from earlier sessions. One still queued or running died with the app. */
@@ -86,7 +163,7 @@ export class JobRunner {
           s = reduceJob(s, {
             type: "interrupted",
             note: "the app closed before this run finished",
-            at: Date.now(),
+            at: this.now(),
           });
           this.save(s);
         }
@@ -108,10 +185,13 @@ export class JobRunner {
     if (after.status !== before.status || e.type !== "line" || after.lastCkpt !== before.lastCkpt) {
       this.save(after);
     }
-    if (notify && after.status !== before.status) this.opts.onUpdate(after);
+    if (notify && (after.status !== before.status || e.type === "cancel-escalated")) {
+      this.opts.onUpdate(after);
+    }
   }
 
   async start(command: string, formArgv: string[]): Promise<JobState> {
+    if (this.closing) throw new Error("the app is quitting: no new jobs");
     const cmd = (await this.opts.schema()).commands.find((c) => c.name === command);
     if (!cmd) throw new Error(`unknown command "${command}"`);
     const id = newId();
@@ -132,7 +212,7 @@ export class JobRunner {
         mkdirSync(dirname(p.value), { recursive: true });
       }
     }
-    const s = newJob({ id, command, argv, gpu: cmd.gpu, cwd, paths, queuedAt: Date.now() });
+    const s = newJob({ id, command, argv, gpu: cmd.gpu, cwd, paths, queuedAt: this.now() });
     this.jobs.set(id, s);
     this.lineCount.set(id, 0);
     this.save(s);
@@ -141,28 +221,44 @@ export class JobRunner {
     return this.jobs.get(id)!;
   }
 
+  /**
+   * Start what may start. Not reentrant: a spawn that fails calls back in here,
+   * and a nested pass would read the job list the outer pass is still walking,
+   * so it sets a flag and the outer pass runs once more instead.
+   */
   private schedule() {
-    for (const id of jobsToStart(this.list())) this.spawn(id);
+    if (this.closing) return;
+    if (this.scheduling) {
+      this.rescheduled = true;
+      return;
+    }
+    this.scheduling = true;
+    try {
+      do {
+        this.rescheduled = false;
+        for (const id of jobsToStart(this.list())) this.spawn(id);
+      } while (this.rescheduled && !this.closing);
+    } finally {
+      this.scheduling = false;
+    }
   }
 
   private spawn(id: string) {
     const s = this.jobs.get(id)!;
-    let proc: Subprocess<"ignore", "pipe", "pipe">;
+    if (s.status !== "queued" || this.closing) return;
+    let proc: Child;
     try {
-      proc = Bun.spawn([process.execPath, "--no-install", this.opts.cli, s.command, ...s.argv], {
-        cwd: s.cwd,
-        env: this.opts.env,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
+      proc = this.spawnChild(
+        [process.execPath, "--no-install", this.opts.cli, s.command, ...s.argv],
+        { cwd: s.cwd, env: this.opts.env },
+      );
     } catch (e) {
-      this.apply(id, { type: "spawn-failed", message: (e as Error).message, at: Date.now() });
+      this.apply(id, { type: "spawn-failed", message: (e as Error).message, at: this.now() });
       this.schedule();
       return;
     }
     this.procs.set(id, proc);
-    this.apply(id, { type: "started", at: Date.now() });
+    this.apply(id, { type: "started", at: this.now() });
     void Promise.all([
       this.pump(id, proc.stdout, "out"),
       this.pump(id, proc.stderr, "err"),
@@ -172,7 +268,7 @@ export class JobRunner {
         this.procs.delete(id);
         this.flush();
         const signal = proc.signalCode === null ? null : String(proc.signalCode);
-        this.apply(id, { type: "exited", code: proc.exitCode, signal, at: Date.now() });
+        this.apply(id, { type: "exited", code: proc.exitCode, signal, at: this.now() });
         this.schedule();
       });
   }
@@ -184,7 +280,7 @@ export class JobRunner {
       const q = this.pending.get(id) ?? [];
       q.push({ stream: kind, text });
       this.pending.set(id, q);
-      this.apply(id, { type: "line", text, at: Date.now() }, false);
+      this.apply(id, { type: "line", text, at: this.now() }, false);
     };
     for await (const chunk of stream) {
       const parts = (rest + decoder.decode(chunk, { stream: true })).split(/\r?\n/);
@@ -208,20 +304,33 @@ export class JobRunner {
     }
   }
 
-  /** SIGINT first, so a trainer can stop between steps; SIGTERM if it has not exited by then. */
+  /**
+   * SIGINT first: a training run then finishes its step, writes a checkpoint and
+   * exits by itself. SIGTERM if it has not exited after CANCEL_GRACE_MS, SIGKILL
+   * after KILL_GRACE_MS more. Each signal goes to the job's whole process group.
+   */
   cancel(id: string): boolean {
     const s = this.jobs.get(id);
     if (!s) return false;
-    this.apply(id, { type: "cancel-requested", at: Date.now() });
+    // A second SIGINT makes the CLI exit at once, so a repeated cancel must not send one.
+    if (s.cancelRequested) return true;
+    this.apply(id, { type: "cancel-requested", at: this.now() });
     const proc = this.procs.get(id);
-    if (proc) {
-      proc.kill("SIGINT");
-      setTimeout(() => {
-        if (this.procs.get(id) === proc) proc.kill("SIGTERM");
-      }, CANCEL_GRACE_MS);
-    } else {
+    if (!proc) {
       this.schedule();
+      return true;
     }
+    this.kill(proc, "SIGINT");
+    this.after(CANCEL_GRACE_MS, () => {
+      if (this.procs.get(id) !== proc) return;
+      this.apply(id, { type: "cancel-escalated", signal: "SIGTERM", at: this.now() });
+      this.kill(proc, "SIGTERM");
+      this.after(KILL_GRACE_MS, () => {
+        if (this.procs.get(id) !== proc) return;
+        this.apply(id, { type: "cancel-escalated", signal: "SIGKILL", at: this.now() });
+        this.kill(proc, "SIGKILL");
+      });
+    });
     return true;
   }
 
@@ -247,18 +356,32 @@ export class JobRunner {
     return { lines: all.slice(-tail), total: all.length };
   }
 
-  /** Quitting the app stops its jobs: a child left running would hold the GPU with no window to stop it. */
+  /**
+   * Quitting the app stops its jobs: a child left running would hold the GPU
+   * with no window to stop it. Nothing starts after this, including the next
+   * queued job when a running one exits, and the queued ones are cancelled.
+   */
   shutdown() {
+    this.closing = true;
     clearInterval(this.timer);
     this.flush();
-    for (const [id, proc] of this.procs) {
-      proc.kill("SIGTERM");
-      this.apply(id, { type: "cancel-requested", at: Date.now() }, false);
-      this.apply(id, { type: "exited", code: null, signal: "SIGTERM", at: Date.now() }, false);
-      const s = { ...this.jobs.get(id)!, note: "the app quit while it ran" };
-      this.jobs.set(id, s);
-      this.save(s);
+    for (const s of this.list()) {
+      if (s.status !== "queued") continue;
+      this.apply(s.id, { type: "cancel-requested", at: this.now() }, false);
+      this.note(s.id, "the app quit before it started");
     }
+    for (const [id, proc] of this.procs) {
+      this.kill(proc, "SIGTERM");
+      this.apply(id, { type: "cancel-requested", at: this.now() }, false);
+      this.apply(id, { type: "exited", code: null, signal: "SIGTERM", at: this.now() }, false);
+      this.note(id, "the app quit while it ran");
+    }
+  }
+
+  private note(id: string, note: string) {
+    const s = { ...this.jobs.get(id)!, note };
+    this.jobs.set(id, s);
+    this.save(s);
   }
 }
 

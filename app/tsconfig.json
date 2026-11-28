@@ -12,6 +12,9 @@
       "esnext",
       "dom"
     ],
+    "types": [
+      "bun"
+    ],
     "skipLibCheck": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true

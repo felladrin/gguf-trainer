@@ -12,6 +12,10 @@
 // The in-memory GGUF and optstate forms have no allowlist: no command needs
 // them for a model, and tests are where they belong.
 //
+// A command that only prints what a file is (HEADER_ONLY) must not read its
+// weights at all: readGGUFFileHeader is enough, and the full read of a big
+// checkpoint is the cost (446 MB peak for a 380 MB file, measured).
+//
 // Run:  bun tests/stream-guard.ts
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -19,6 +23,11 @@ import { fileURLToPath } from "node:url";
 
 const READ_ALLOWED: Record<string, string> = {
   "chat-corpus.ts": "reads a local dataset shard, not a model file",
+};
+
+const HEADER_ONLY: Record<string, string> = {
+  "inspect.ts":
+    "prints metadata and tensor shapes; the desktop app runs it on every model page view",
 };
 
 const FORBIDDEN: [RegExp, string][] = [
@@ -46,6 +55,11 @@ function scan(file: string, source: string) {
     for (const [re, fix] of FORBIDDEN) {
       if (re.test(line)) problems.push(`${at} matches ${re}: ${WHY}; ${fix}`);
     }
+    if (file in HEADER_ONLY && /\b(readGGUFFile|loadModelFromGGUFFile)\(/.test(line)) {
+      problems.push(
+        `${at} reads the tensor data, but it ${HEADER_ONLY[file]}: use readGGUFFileHeader`,
+      );
+    }
   });
 }
 
@@ -55,10 +69,14 @@ for (
     "const b = await readFileBytes(p);",
     "opt.importState(deserializeOptState(x));",
     "const w = arch.exportGGUF(m, t, c, o).build();",
+    "HEADER_ONLY:const g = await readGGUFFile(path);",
   ]
 ) {
   const before = problems.length;
-  scan("control.ts", line);
+  const [file, text] = line.startsWith("HEADER_ONLY:")
+    ? [Object.keys(HEADER_ONLY)[0], line.slice("HEADER_ONLY:".length)]
+    : ["control.ts", line];
+  scan(file, text);
   if (problems.length === before) throw new Error(`the guard does not catch: ${line}`);
 }
 problems.length = 0;
@@ -66,9 +84,9 @@ problems.length = 0;
 for (const file of fs.readdirSync(commands).filter((f) => f.endsWith(".ts")).sort()) {
   scan(file, fs.readFileSync(path.join(commands, file), "utf8"));
 }
-for (const file of Object.keys(READ_ALLOWED)) {
+for (const file of [...Object.keys(READ_ALLOWED), ...Object.keys(HEADER_ONLY)]) {
   if (!fs.existsSync(path.join(commands, file))) {
-    problems.push(`READ_ALLOWED names src/commands/${file}, which is not on disk`);
+    problems.push(`an allowlist names src/commands/${file}, which is not on disk`);
   }
 }
 

@@ -112,6 +112,13 @@ export interface TrainGpuResidentOpts {
   checkpointEveryMs?: number;
   onCheckpoint?: (step: number) => void | Promise<void>;
   /**
+   * Polled once per step, after the optimizer step is flushed. When it returns
+   * true the loop logs that step, writes a checkpoint through `onCheckpoint`
+   * (whether or not one was due) and returns, leaving the remaining steps
+   * undone. This is how a stop request (SIGINT) ends a run on a resumable pair.
+   */
+  shouldStop?: () => boolean;
+  /**
    * WSD decay-phase data injection (MiniCPM / Xmodel-2 trick): from `injectFromStep`
    * on, each micro-batch draws from `injectSource` instead of the main tokens with
    * probability `injectFrac`. Used to fold a little instruct/ChatML data into the
@@ -230,10 +237,11 @@ export async function trainLMGpuResident(
       }
       opts.onStepTime?.(t1 - t0, performance.now() - t1, readback);
 
+      const stop = opts.shouldStop?.() ?? false;
       let lossSum = 0;
       for (const l of losses) lossSum += l.data[0];
       const avg = lossSum / opts.batchPerStep;
-      if (step % logEvery === 0 || step === opts.steps - 1) {
+      if (step % logEvery === 0 || step === opts.steps - 1 || stop) {
         history.push({ step, loss: avg });
         opts.onLog?.(step, avg);
       }
@@ -241,11 +249,12 @@ export async function trainLMGpuResident(
       const dueByStep = !!opts.checkpointEvery && step % opts.checkpointEvery === 0;
       const dueByTime = !!opts.checkpointEveryMs &&
         performance.now() - lastCheckpointAt >= opts.checkpointEveryMs;
-      if (opts.onCheckpoint && step > 0 && (dueByStep || dueByTime)) {
+      if (opts.onCheckpoint && (stop || (step > 0 && (dueByStep || dueByTime)))) {
         await opt.syncWeightsToHost(); // pull device-resident weights before export
         await opts.onCheckpoint(step);
         lastCheckpointAt = performance.now();
       }
+      if (stop) break;
     }
   } finally {
     gpu.uninstall();

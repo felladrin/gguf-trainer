@@ -21,6 +21,17 @@
     "cli.ts",
     "src",
     "tests",
-    "scripts"
+    "scripts",
+    "app/src/shared/argv.ts",
+    "app/src/shared/form.ts",
+    "app/src/shared/jobs.ts",
+    "app/src/shared/recipes.ts",
+    "app/src/shared/runs.ts",
+    "app/src/shared/schema.ts",
+    "app/src/bun/jobs.ts",
+    "app/src/bun/shell-path.ts",
+    "app/src/mainview/chart.ts",
+    "app/src/mainview/dom.ts",
+    "app/scripts"
   ]
 }

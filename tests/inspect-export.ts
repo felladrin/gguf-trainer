@@ -165,6 +165,16 @@ try {
       r.code === 0 && !fs.existsSync(path.join(out, "NoCopy.F32.gguf.optstate")),
     );
   }
+  {
+    // Rel.F32.gguf.optstate is still there from the --copy-optstate export above.
+    const r = cli("export", "--model", chat, "--name", "Rel", "--quants", "f32", "--out-dir", out);
+    check(
+      "re-exporting the F32 without the flag removes the sidecar an earlier export left",
+      r.code === 0 && !fs.existsSync(path.join(out, "Rel.F32.gguf.optstate")),
+      r.err.trim(),
+    );
+    check("and says so", r.out.includes("Removed Rel.F32.gguf.optstate"), r.out.trim());
+  }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

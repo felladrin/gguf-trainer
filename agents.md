@@ -12,7 +12,8 @@ so a checkpoint is already a file llama.cpp can load.
 Training runs on **WebGPU** (WGSL compute shaders, forward and backward). There is no CPU
 execution path: every command that computes needs a GPU adapter.
 
-Everything is one CLI. There is no web UI, no notebook, no library-only workflow.
+Every workflow is a CLI command. The desktop app in `app/` only runs those commands; it adds no
+workflow of its own. There is no web UI, no notebook, no library-only workflow.
 
 ```
 bun install                  # once: the dependencies, including the native WebGPU addon
@@ -47,8 +48,13 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file.
-- **Checkpoints are atomic.** Written to a temp file and renamed, so an interrupted run always
-  leaves a loadable GGUF plus its `.optstate` sidecar.
+- **Checkpoints are atomic.** Both files are written to temp files first and then renamed
+  together, so an interrupted run always leaves a loadable GGUF plus the `.optstate` sidecar of
+  the same step.
+- **SIGINT stops a training run cleanly.** On the first Ctrl+C, `pretrain` and `finetune` finish
+  the current step, write a checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with
+  `--resume <out> --start-step N` and the same `--steps`. A second Ctrl+C exits at once and keeps
+  the last checkpoint that was fully written. The desktop app's Cancel sends the first one.
 
 ## Invariants
 

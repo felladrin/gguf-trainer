@@ -55,6 +55,12 @@ export function resumeArgv(
     };
   }
   if (lastCkptStep === null) {
+    // A run that was itself a resume and stopped before its own first
+    // checkpoint left its parent's checkpoint in place, and its argv already
+    // names that file and step, so the same argv resumes it.
+    if (flagValue(argv, "resume") !== null && flagValue(argv, "start-step") !== null) {
+      return { ok: true, argv };
+    }
     return {
       ok: false,
       reason:

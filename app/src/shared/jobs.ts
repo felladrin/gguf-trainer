@@ -10,6 +10,12 @@ import {
 } from "../../../src/train/progress.ts";
 import type { ResolvedPath } from "./argv.ts";
 
+/** One line of a job's output, as the window shows it. */
+export interface LogLine {
+  stream: "out" | "err";
+  text: string;
+}
+
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 export interface JobState {
@@ -28,6 +34,11 @@ export interface JobState {
   startedAt: number | null;
   endedAt: number | null;
   cancelRequested: boolean;
+  /**
+   * The signal a cancel had to fall back to when SIGINT did not end the job in
+   * time, or null. Optional because runs saved before it existed lack it.
+   */
+  escalated?: "SIGTERM" | "SIGKILL" | null;
   firstStep: number | null;
   lastStep: StepLine | null;
   lastCkpt: CkptLine | null;
@@ -41,6 +52,7 @@ export type JobEvent =
   | { type: "started"; at: number }
   | { type: "line"; text: string; at: number }
   | { type: "cancel-requested"; at: number }
+  | { type: "cancel-escalated"; signal: "SIGTERM" | "SIGKILL"; at: number }
   | { type: "exited"; code: number | null; signal: string | null; at: number }
   | { type: "spawn-failed"; message: string; at: number }
   | { type: "interrupted"; note: string; at: number };
@@ -56,6 +68,7 @@ export function newJob(
     startedAt: null,
     endedAt: null,
     cancelRequested: false,
+    escalated: null,
     firstStep: null,
     lastStep: null,
     lastCkpt: null,
@@ -89,6 +102,9 @@ export function reduceJob(s: JobState, e: JobEvent): JobState {
         return { ...s, status: "cancelled", cancelRequested: true, endedAt: e.at };
       }
       return { ...s, cancelRequested: true };
+    case "cancel-escalated":
+      if (ended(s)) return s;
+      return { ...s, escalated: e.signal };
     case "exited": {
       if (ended(s)) return s;
       const status = e.code === 0 ? "succeeded" : s.cancelRequested ? "cancelled" : "failed";

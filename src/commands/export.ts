@@ -16,8 +16,8 @@
 // training.
 
 import { readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
-import { copyFileSync, existsSync, renameSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { copyFileSync, existsSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { withTrailingSep } from "../io.ts";
 import { modelFromGGUF } from "../export/load-gguf.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
@@ -83,21 +83,34 @@ async function run(v: Values) {
       console.log(
         `  ${path} (${(written / 1e6).toFixed(0)} MB, ${quant}) tensor bytes identical`,
       );
+      settleSidecar(`${path}.optstate`);
     } else {
       console.log(`  ${path} (${(written / 1e6).toFixed(0)} MB, ${quant})`);
     }
   }
 
-  if (v.bool("copy-optstate")) {
-    const target = `${outDir}${name}.F32.gguf.optstate`;
-    // Temp then rename, like every checkpoint write: an interrupted copy must
-    // not leave a truncated sidecar that a resume would accept.
-    copyFileSync(sidecar, `${target}.tmp`);
-    renameSync(`${target}.tmp`, target);
-    console.log(
-      `  ${target} (${(statSync(target).size / 1e6).toFixed(0)} MB, optimizer state copied from ` +
-        `${sidecar}, so others can continue training)`,
-    );
+  /**
+   * Make the sidecar beside the new F32 file match it, right after that file is
+   * written: the moment the F32 changes is the moment any older sidecar there
+   * stops describing it (agents.md, invariant 2b). Done here rather than after
+   * the other quants, so an export that dies in between leaves no mismatch.
+   */
+  function settleSidecar(target: string) {
+    if (v.bool("copy-optstate")) {
+      // Temp then rename, like every checkpoint write: an interrupted copy must
+      // not leave a truncated sidecar that a resume would accept.
+      copyFileSync(sidecar, `${target}.tmp`);
+      renameSync(`${target}.tmp`, target);
+      console.log(
+        `  ${target} (${(statSync(target).size / 1e6).toFixed(0)} MB, optimizer state copied ` +
+          `from ${sidecar}, so others can continue training)`,
+      );
+    } else if (existsSync(target)) {
+      // An earlier export with --copy-optstate left it: a resume from the new
+      // F32 would load another checkpoint's optimizer state without a word.
+      rmSync(target);
+      console.log(`  Removed ${basename(target)} (stale: it belonged to an earlier export)`);
+    }
   }
 }
 
@@ -117,7 +130,8 @@ shipping.
 
 The optimizer sidecar is copied only with --copy-optstate, to <release>.F32.gguf.optstate
 beside the f32 file. Only the f32 export can continue training, so the flag needs f32 in
---quants.`,
+--quants. Without the flag, a sidecar an earlier export left beside the f32 file is removed,
+since it no longer belongs to the weights there.`,
   examples: [
     "export --model out/run.gguf --name My-Model-95M",
     "export --model run.gguf --name My-Model --quants f32,q8_0 --out-dir release/",

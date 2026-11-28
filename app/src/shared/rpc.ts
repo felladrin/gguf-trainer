@@ -2,10 +2,12 @@
 // import it, and it emits no code.
 
 import type { RPCSchema } from "electrobun/view";
-import type { JobState } from "./jobs.ts";
+import type { JobState, LogLine } from "./jobs.ts";
 import type { RecipeState } from "./recipes.ts";
 import type { Checkpoint, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
+
+export type { LogLine };
 
 export interface AppInfo {
   workspace: string;
@@ -15,11 +17,6 @@ export interface AppInfo {
   engineSource: "bundle" | "repo";
   /** Where the children's PATH came from: the login shell, or the app's own environment. */
   pathSource: string;
-}
-
-export interface LogLine {
-  stream: "out" | "err";
-  text: string;
 }
 
 export type AppRPC = {

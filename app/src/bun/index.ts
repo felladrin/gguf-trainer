@@ -1,13 +1,14 @@
 // The main process: one window, the job runner, and the RPC between them.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import Electrobun, { BrowserView, BrowserWindow, Utils } from "electrobun/main";
 import type { RecipeState } from "../shared/recipes.ts";
 import type { AppInfo, AppRPC } from "../shared/rpc.ts";
 import { type CliSchema, parseSchema } from "../shared/schema.ts";
-import { locateEngine, loginShellPath } from "./engine.ts";
-import { JobRunner } from "./jobs.ts";
+import { locateEngine } from "./engine.ts";
+import { loginShellPath } from "./shell-path.ts";
+import { JobRunner, writeJson } from "./jobs.ts";
 
 const userData = Utils.paths.userData;
 const runsDir = join(userData, "runs");
@@ -83,7 +84,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         });
         if (picked) {
           workspace = picked;
-          writeFileSync(settingsPath, JSON.stringify({ workspace }, null, 2));
+          writeJson(settingsPath, { workspace });
         }
         return info();
       },
@@ -151,7 +152,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       saveRecipe: ({ state }) => {
         if (!/^[\w-]+$/.test(state.id)) throw new Error(`bad recipe id "${state.id}"`);
         mkdirSync(recipesDir, { recursive: true });
-        writeFileSync(join(recipesDir, `${state.id}.json`), JSON.stringify(state, null, 2));
+        writeJson(join(recipesDir, `${state.id}.json`), state);
         return { ok: true };
       },
       deleteRecipe: ({ id }) => {

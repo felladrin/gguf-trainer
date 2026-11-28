@@ -189,6 +189,87 @@ try {
     check("a file cut inside a tensor is refused", dataErr.includes("short read"), dataErr);
   }
 
+  // Crafted headers: little-endian GGUF v3 fields, written by hand so each one
+  // can break exactly one rule.
+  const le = (bits: 32 | 64, n: number) => {
+    const b = new Uint8Array(bits / 8);
+    const dv = new DataView(b.buffer);
+    if (bits === 32) dv.setUint32(0, n, true);
+    else dv.setBigUint64(0, BigInt(n), true);
+    return b;
+  };
+  const str = (t: string) => {
+    const b = new TextEncoder().encode(t);
+    return [le(64, b.length), b];
+  };
+  const bytes = (parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+    let o = 0;
+    for (const p of parts) out.set(p, (o += p.length) - p.length);
+    return out;
+  };
+  {
+    // A metadata string that claims 1 GiB, in a 300 MiB file: the header can
+    // never fit, and the window must stop growing at its cap rather than
+    // follow the file (or, past 4 GiB, fail to allocate).
+    const p = tmp();
+    fs.writeFileSync(
+      p,
+      bytes([
+        le(32, 0x46554747),
+        le(32, 3),
+        le(64, 0),
+        le(64, 1),
+        ...str("general.name"),
+        le(32, 8),
+        le(64, 1 << 30),
+      ]),
+    );
+    fs.truncateSync(p, 300 << 20);
+    let err = "";
+    await readGGUFFileHeader(p).catch((e) => (err = (e as Error).message));
+    check(
+      "a header past 256 MiB is refused by name",
+      err.includes("larger than 256 MiB or truncated"),
+      err,
+    );
+  }
+  {
+    // Two F32 tensors of 4 elements, the second placed BEFORE the first.
+    const info = (
+      name: string,
+      offset: number,
+    ) => [...str(name), le(32, 1), le(64, 4), le(32, 0), le(64, offset)];
+    const head = bytes([
+      le(32, 0x46554747),
+      le(32, 3),
+      le(64, 2),
+      le(64, 0),
+      ...info("a", 32),
+      ...info("b", 0),
+    ]);
+    const buf = bytes([head, new Uint8Array(32 - (head.length % 32)), new Uint8Array(64)]);
+    const p = tmp();
+    fs.writeFileSync(p, buf);
+    let memErr: Error | undefined, fileErr: Error | undefined;
+    try {
+      readGGUF(buf);
+    } catch (e) {
+      memErr = e as Error;
+    }
+    await readGGUFFile(p).catch((e) => (fileErr = e as Error));
+    check(
+      "descending tensor offsets are refused in memory, by name",
+      memErr?.name === "GGUFOffsetError" && /ascend/.test(memErr.message),
+      memErr ? `${memErr.name}: ${memErr.message}` : "accepted",
+    );
+    check(
+      "and from disk, the same way",
+      fileErr?.name === "GGUFOffsetError" && fileErr.message === memErr?.message,
+      fileErr ? `${fileErr.name}: ${fileErr.message}` : "accepted",
+    );
+  }
+
   // Pieces cross span boundaries and each other without losing their place.
   {
     const pieces = [Uint8Array.of(1, 2, 3), new Uint8Array(0), Uint8Array.of(4, 5, 6, 7, 8, 9, 10)];

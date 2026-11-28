@@ -272,6 +272,13 @@ const trained = ["--data", "d.tokens", "--out", "/o/m.gguf", "--steps", "1000", 
     "no checkpoint yet means no resume, with the reason",
     !none.ok && /first checkpoint/.test(none.reason),
   );
+  const resumed = [...trained, "--resume", "/o/m.gguf", "--start-step", "400"];
+  const early = resumeArgv("pretrain", resumed, null);
+  check(
+    "a resumed run that stopped before its own first checkpoint resumes from its parent's",
+    early.ok && same(early.argv, resumed),
+    early.ok ? early.argv.join(" ") : early.reason,
+  );
   check("a command without checkpoints cannot resume", !resumeArgv("tokenize", trained, 5).ok);
 }
 for (const c of schema.commands) {

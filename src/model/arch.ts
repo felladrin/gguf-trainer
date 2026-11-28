@@ -12,7 +12,7 @@
 
 import type { Tensor } from "./autograd.ts";
 import type { MuPOpts } from "./mup.ts";
-import type { GGUFFile, GGUFWriter } from "../gguf/gguf.ts";
+import type { GGUFFile, GGUFInfo, GGUFWriter } from "../gguf/gguf.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import type { Flag, Values } from "../cli/args.ts";
@@ -96,8 +96,8 @@ export interface Architecture<C extends ModelConfig = ModelConfig> {
   /** Build a config from the shared shape flags plus this arch's own. */
   configFromFlags(shape: BaseShape, v: Values): C;
 
-  /** Rebuild the config from a GGUF written by this architecture. */
-  configFromGGUF(g: GGUFFile): C;
+  /** Rebuild the config from a GGUF written by this architecture: metadata and tensor names only. */
+  configFromGGUF(g: GGUFInfo): C;
 
   /**
    * The smallest config that still exercises every path in `forward`. The test

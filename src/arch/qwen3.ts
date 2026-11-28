@@ -37,7 +37,7 @@ import type {
   LanguageModel,
   ModelConfig,
 } from "../model/arch.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
+import type { GGUFFile, GGUFInfo } from "../gguf/gguf.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import type { Flag, Values } from "../cli/args.ts";
 import {
@@ -296,7 +296,7 @@ export const qwen3: Architecture<Qwen3Config> = {
     };
   },
 
-  configFromGGUF(g: GGUFFile): Qwen3Config {
+  configFromGGUF(g: GGUFInfo): Qwen3Config {
     const a = "qwen3";
     const hiddenSize = metaNum(g, `${a}.embedding_length`);
     const nHeads = metaNum(g, `${a}.attention.head_count`);
