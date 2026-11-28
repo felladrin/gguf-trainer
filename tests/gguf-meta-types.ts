@@ -274,6 +274,16 @@ try {
     ["an unknown type, 13", file([["x", { type: 13, value: 0 }]]), "GGUFValueError"],
     ["an array of unknown type 13", file([["x", arr(13, [])]]), "GGUFValueError"],
     ["a tensor count past 2^53", file([], { tensorCount: 2n ** 63n }), "GGUFRangeError"],
+    [
+      "a general.alignment past 2^53 (a bigint)",
+      file([["general.alignment", { type: T.UINT64, value: 2n ** 60n }]]),
+      "GGUFValueError",
+    ],
+    [
+      "a general.alignment of 0",
+      file([["general.alignment", { type: T.UINT32, value: 0 }]]),
+      "GGUFValueError",
+    ],
   ];
   // A string length past 2^53: the key's length field.
   {

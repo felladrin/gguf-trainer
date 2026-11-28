@@ -20,7 +20,7 @@
 // projection, so pretraining spends every step pushing them down as never-correct
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
@@ -290,9 +290,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // model ends it at once (nothing to save yet) rather than going unseen.
   const stopFile = process.env[STOP_FILE_ENV] || undefined;
   if (stopFile && existsSync(stopFile)) {
+    // Written after this process started: a stop that came before the run got
+    // this far (the app's Cancel, pressed right after the job started). Written
+    // before: a leftover from some earlier run, which would end this one at once
+    // for no reason this run can see. Both times come from the same clock.
+    if (statSync(stopFile).mtimeMs >= performance.timeOrigin) earlyStop();
     die(
-      `the stop file ${stopFile} (${STOP_FILE_ENV}) already exists, so this run would stop at ` +
-        `once. Remove it, or point ${STOP_FILE_ENV} at a path that does not exist yet.`,
+      `the stop file ${stopFile} (${STOP_FILE_ENV}) is older than this run, so it is left over ` +
+        `from another one. Remove it, or point ${STOP_FILE_ENV} at a path that does not exist yet.`,
     );
   }
   const stop = watchStopRequests(stopFile);
@@ -734,7 +739,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     shouldStop: () => stop.requested,
-    onCheckpoint: async (localStep) => {
+    onCheckpoint: async (localStep, stopping) => {
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_STOP=1 so
       // that a stop request does not reach the checkpoint, and its second SIGINT
       // is certain to land first. Bounded, so a regression fails the test instead
@@ -743,8 +748,21 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         await new Promise((resolve) => setTimeout(resolve, 60_000));
         throw new Error("test hold expired: the second SIGINT never ended the run");
       }
-      const { bytes, optBytes } = await writeCheckpointTmp();
       const step = startStep + localStep;
+      // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_CKPT=<step>
+      // to have a stop request arrive during that step's scheduled checkpoint,
+      // after the step's own stop check: the window where a request on the last
+      // step, or just before it, used to be mistaken for a stop. Bounded, so a
+      // regression fails the test instead of hanging it. Inert without it.
+      if (process.env.GGUF_TRAINER_TEST_HOLD_CKPT === String(step)) {
+        console.log(`test hold: waiting for a stop request at the checkpoint of step ${step}`);
+        const until = Date.now() + 60_000;
+        while (!stop.requested) {
+          if (Date.now() > until) throw new Error("test hold expired: no stop request arrived");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      }
+      const { bytes, optBytes } = await writeCheckpointTmp();
       commitCheckpoint(() => {
         // The canonical --out path is overwritten every time, so a finished run
         // leaves one checkpoint and nothing to choose between. Copy the file the
@@ -764,7 +782,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
           etaSec: (steps - step) / rate,
           mem: gpu.residentBytes(),
         }));
-        if (stop.requested) stop.savedAt = step;
+        // Only the checkpoint the loop stops on: a request that arrived during a
+        // scheduled one is acted on at the next step, or, with no step to go
+        // or only the last one, not at all (the last-step rule).
+        if (stopping) stop.savedAt = step;
       });
     },
     onLog: (localStep, loss) => {
@@ -859,6 +880,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 /** How often the stop file is checked: well inside one step, at the cost of one stat. */
 const STOP_POLL_MS = 250;
 
+/** A stop request before the training loop runs: nothing is saved yet, so exit at once. */
+function earlyStop(): never {
+  console.error("error: stop requested before training started: exiting, nothing to save");
+  process.exit(2);
+}
+
 /**
  * Turn SIGINT, or the stop file, into a stop request. The first asks the
  * training loop to finish its step and save a checkpoint; the second (another
@@ -886,10 +913,7 @@ function watchStopRequests(stopFile: string | undefined) {
     process.exit(2);
   };
   const request = (again: string) => {
-    if (!state.training) {
-      console.error("error: stop requested before training started: exiting, nothing to save");
-      process.exit(2);
-    }
+    if (!state.training) earlyStop();
     state.requested = true;
     console.log(
       state.trainingDone
@@ -1111,7 +1135,9 @@ checkpoint that was fully written. Before training starts, a stop exits at once.
 
 The same works without a signal, on every OS (Windows has no signals between processes):
 set ${STOP_FILE_ENV}=<path> to a file that does not exist yet. Creating that file is the
-first Ctrl+C; writing "now" into it is the second. It is checked every 250 ms.`;
+first Ctrl+C; writing "now" into it is the second. It is checked every 250 ms. A stop file
+already there at start is a stop when it is newer than the run (exit 2, nothing to save)
+and a leftover when it is older (exit 1).`;
 
 export const pretrainCommand: Command = {
   name: "pretrain",

@@ -65,9 +65,10 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   once, with nothing to save.
 - **Two ways to ask, the same meaning.** Ctrl+C (SIGINT) is one. The other works on every OS,
   Windows included, where a process cannot send another one a signal: set
-  `GGUF_TRAINER_STOP_FILE=<path>` to a file that does not exist yet (one that exists is refused,
-  exit 1). Creating the file is the first request, and writing `now` into it is the second; the
-  run checks it every 250 ms. The desktop app gives every job a stop file in its run folder and
+  `GGUF_TRAINER_STOP_FILE=<path>` to a file that does not exist yet. Creating the file is the
+  first request, and writing `now` into it is the second; the run checks it every 250 ms. A file
+  already there at start counts by its time: newer than the run, it is a stop that came early
+  (exit 2, nothing saved); older, it is a leftover from another run and is refused (exit 1). The desktop app gives every job a stop file in its run folder and
   stops training runs only through it: Cancel creates it, Stop now writes `now`, and quitting the
   app creates it too, after which the next launch adopts a run that is still saving. Other
   commands have nothing to save and get SIGINT, as do runs an older version of the app started.

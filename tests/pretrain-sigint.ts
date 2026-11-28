@@ -294,6 +294,41 @@ async function stopCases(ch: Channel) {
     e.lines.find((l) => l.startsWith("Wrote ")),
   );
   check(fs.existsSync(path.join(dir, `${ch.tag}e.gguf`)), "the GGUF is on disk");
+
+  // A request that arrives during a scheduled checkpoint, after that step's own
+  // stop check, is acted on at the next step's check. When no step is left, or
+  // only the last one, the run finishes as usual. Under 30 steps every step
+  // checkpoints (ckptEvery = round(steps / 20), at least 1), so a Cancel on the
+  // last step of a short app run lands exactly here.
+  for (
+    const [what, extra, holdAt] of [
+      ["at the last step's checkpoint (--steps 2, every step checkpoints)", ["--steps", "2"], 1],
+      [
+        "at the last step's checkpoint, due by --checkpoint-every",
+        ["--steps", "11", "--checkpoint-every", "5"],
+        10,
+      ],
+      ["at the checkpoint just before the last step (--steps 3)", ["--steps", "3"], 1],
+    ] as [string, string[], number][]
+  ) {
+    console.log(`${ch.name} ${what}: the run finishes, exit 0`);
+    const out = `${ch.tag}h${holdAt}-${extra[1]}.gguf`;
+    const h = cli(
+      ["pretrain", "--data", "data.tokens", "--out", out, ...SHAPE, "--batch", "2", ...extra],
+      { GGUF_TRAINER_TEST_HOLD_CKPT: String(holdAt) },
+    );
+    await h.waitFor((l) => l.startsWith("test hold: waiting for a stop request"), "the hold");
+    ch.first(h);
+    const rh = await h.done;
+    const hTail = `stdout: ${h.lines.slice(-2).join(" | ")}; stderr: ${h.stderr.trim()}`;
+    check(!/test hold expired/.test(h.stderr), "the test hold did not expire", h.stderr.trim());
+    check(rh.code === 0, "exits 0", `code ${rh.code}, signal ${rh.signal}; ${hTail}`);
+    check(
+      h.lines.some((l) => /already reached its last step/.test(l)) &&
+        h.lines.some((l) => l.startsWith(`Wrote ${out} `)),
+      "says so, and writes the final export",
+    );
+  }
 }
 
 try {
@@ -312,20 +347,31 @@ try {
   } else await stopCases(SIGNAL);
   await stopCases(STOP_FILE);
 
-  console.log("a stop file that already exists when the run starts is refused");
-  const leftover = path.join(dir, "stop-leftover");
-  fs.writeFileSync(leftover, "stop");
-  const f = cli(["pretrain", "--data", "data.tokens", "--out", "f.gguf", ...RUN], {
-    GGUF_TRAINER_STOP_FILE: leftover,
-  });
-  const rf = await f.done;
-  check(rf.code === 1, "exits 1, before any training", `code ${rf.code}`);
-  check(
-    /stop file .* already exists/.test(rf.code === 1 ? f.stderr : ""),
-    "and says why",
-    f.stderr.trim().split("\n").at(-1),
-  );
-  check(!f.lines.some(isStep), "no step ran");
+  // A stop file already there at start: a leftover when it is older than the
+  // run, and a stop that came early (a Cancel right after the app started the
+  // job) when it is newer. Its time is set rather than raced, so both are
+  // deterministic: a minute before the run, and a minute after it started.
+  const minute = 60;
+  for (
+    const [what, offset, code, said] of [
+      ["older than the run is a leftover, refused", -minute, 1, /older than this run/],
+      ["newer than the run is an early stop", minute, 2, /before training started/],
+    ] as [string, number, number, RegExp][]
+  ) {
+    console.log(`a stop file at start that is ${what}`);
+    const at = path.join(dir, `stop-at-start${offset}`);
+    fs.writeFileSync(at, "stop");
+    const t = Date.now() / 1000 + offset;
+    fs.utimesSync(at, t, t);
+    const out = `f${offset}.gguf`;
+    const f = cli(["pretrain", "--data", "data.tokens", "--out", out, ...RUN], {
+      GGUF_TRAINER_STOP_FILE: at,
+    });
+    const rf = await f.done;
+    check(rf.code === code, `exits ${code}`, `code ${rf.code}; ${f.stderr.trim()}`);
+    check(said.test(f.stderr), "and says why", f.stderr.trim().split("\n").at(-1));
+    check(!f.lines.some(isStep) && !fs.existsSync(path.join(dir, out)), "no step ran, no file");
+  }
   console.log("=== pretrain stop checks passed ===");
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });

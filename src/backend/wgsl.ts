@@ -206,8 +206,11 @@ ${stores}}`;
  * negative u: at u = -4.99 that is 9.3e-5, the difference of two numbers near 1.
  * With t = exp(-2|u|), which is in (0, 1] for every u and never overflows:
  * 1 + tanh(u) = 2/(1 + t) for u >= 0 and 2t/(1 + t) below, and
- * 1 - tanh(u)^2 = 4t/(1 + t)^2. No subtraction anywhere, so both keep full f32
- * precision for every u, and p stays in [0, 1].
+ * 1 - tanh(u)^2 = 4t/(1 + t)^2. No subtraction anywhere, so nothing cancels:
+ * the error is exp's plus a few roundings. WGSL allows exp 3 + 2|x| ULP at
+ * x = -2|u|, a relative error under 1e-5 in p and q for |u| up to 20, and
+ * past that t is under 4.3e-18, so p and q are within that of their limits.
+ * p stays in [0, 1] for every u.
  */
 export const TANH_PARTS = "let t = exp(-2.0 * abs(u)); let r = 1.0 / (1.0 + t);" +
   " let p = select(t * r, r, u >= 0.0); let q = t * r * r;";

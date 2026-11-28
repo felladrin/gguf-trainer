@@ -73,6 +73,9 @@ async function info(): Promise<AppInfo> {
   };
 }
 
+/** The self-test driver was sent to the window (see selftestReady). */
+let selftestStarted = false;
+
 const rpc = BrowserView.defineRPC<AppRPC>({
   maxRequestTime: Infinity,
   handlers: {
@@ -169,6 +172,18 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       // Self-test only: ignored unless GGUF_TRAINER_APP_SELFTEST is set.
       selftestReady: async () => {
         if (!selftest) return;
+        // Once: a second ready means the window loaded again, which ended the
+        // driver running in it. Another driver and another tick would start a
+        // second run over the first one's state, so the self-test ends here.
+        if (selftestStarted) {
+          record(selftest, {
+            done: false,
+            error: "the window loaded again during the self-test, which ended its driver",
+          });
+          Utils.quit();
+          return;
+        }
+        selftestStarted = true;
         const s = await schema;
         record(selftest, {
           start: { engine: engine.dir, engineSource: engine.source, bun: Bun.version, ...selftest },

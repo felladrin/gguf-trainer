@@ -110,7 +110,13 @@ export interface TrainGpuResidentOpts {
    */
   checkpointEvery?: number;
   checkpointEveryMs?: number;
-  onCheckpoint?: (step: number) => void | Promise<void>;
+  /**
+   * `stopping`: this checkpoint is the one a stop request asked for (see
+   * shouldStop), and the loop returns right after it. A scheduled checkpoint
+   * that a stop request happens to arrive during is not one: that request is
+   * acted on at the next step's check, and not at all when no step is left.
+   */
+  onCheckpoint?: (step: number, stopping: boolean) => void | Promise<void>;
   /**
    * Polled once per step, after the optimizer step is flushed. When it returns
    * true the loop logs that step, writes a checkpoint through `onCheckpoint`
@@ -253,7 +259,7 @@ export async function trainLMGpuResident(
         performance.now() - lastCheckpointAt >= opts.checkpointEveryMs;
       if (opts.onCheckpoint && (stop || (step > 0 && (dueByStep || dueByTime)))) {
         await opt.syncWeightsToHost(); // pull device-resident weights before export
-        await opts.onCheckpoint(step);
+        await opts.onCheckpoint(step, stop);
         lastCheckpointAt = performance.now();
       }
       if (stop) break;

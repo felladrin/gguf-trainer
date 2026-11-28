@@ -550,6 +550,19 @@ export interface GGUFHeader {
   dataStart: number;
 }
 
+/**
+ * general.alignment, or the spec's default of 32 when it is absent. Anything
+ * but a positive whole number is refused by name: the padding arithmetic below
+ * cannot use it, and a UINT64 past 2^53 (a bigint here) would otherwise fail
+ * as a bare TypeError. The spec also asks for a multiple of 8, which is not
+ * enforced: nothing here depends on it.
+ */
+function alignmentOf(v: unknown): number {
+  if (v === undefined) return DEFAULT_ALIGNMENT;
+  if (typeof v === "number" && Number.isInteger(v) && v > 0) return v;
+  throw new GGUFValueError(`GGUF general.alignment is ${String(v)}, not a positive whole number`);
+}
+
 function parseHeader(buf: Uint8Array): GGUFHeader {
   const r = new ByteReader(buf);
   const magic = r.u32();
@@ -564,7 +577,7 @@ function parseHeader(buf: Uint8Array): GGUFHeader {
     metadata.set(key, readMetaValue(r));
   }
 
-  const alignment = (metadata.get("general.alignment") as number) ?? DEFAULT_ALIGNMENT;
+  const alignment = alignmentOf(metadata.get("general.alignment"));
 
   const infos: { name: string; dims: number[]; type: GGMLTypeId; offset: number }[] = [];
   for (let i = 0; i < tensorCount; i++) {
