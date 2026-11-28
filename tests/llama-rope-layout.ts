@@ -46,7 +46,7 @@ const tok: TokenizerData = {
   specials: [],
 };
 
-const bytes = llama.exportGGUF(model, tok, cfg, { quant: "f32" });
+const bytes = llama.exportGGUF(model, tok, cfg, { quant: "f32" }).build();
 const g = readGGUF(bytes);
 
 // --- The export must NOT be a copy of what is in memory ----------------------
@@ -137,7 +137,7 @@ for (
 // tensor: 3 heads do not tile 4 heads' worth of rows.
 let threw = false;
 try {
-  llama.exportGGUF(model, tok, { ...cfg, nHeads: 3 }, { quant: "f32" });
+  llama.exportGGUF(model, tok, { ...cfg, nHeads: 3 }, { quant: "f32" }).build();
 } catch {
   threw = true;
 }

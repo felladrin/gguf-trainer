@@ -21,8 +21,7 @@
 // small --limit is enough to smoke the pipeline.
 
 import { basename } from "node:path";
-import { readFileBytes } from "../io.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 import {
   freezeForScoring,
   lossChunkModelError,
@@ -362,7 +361,7 @@ async function run(v: Values) {
   // Before the checkpoint read: a typo'd width should not cost a multi-GB load.
   const badChunk = lossChunkValueError(lossChunk);
   if (badChunk) die(badChunk);
-  const { model, tokenizer: tok, cfg } = loadModelFromGGUF(await readFileBytes(modelPath));
+  const { model, tokenizer: tok, cfg } = await loadModelFromGGUFFile(modelPath);
   // Scoring never runs backward, and a gradient buffer per parameter would be
   // allocated once and staged back to the host on every scored choice.
   freezeForScoring(model);

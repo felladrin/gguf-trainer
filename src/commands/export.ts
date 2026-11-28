@@ -15,13 +15,13 @@
 // <in.gguf>.optstate to <out>.optstate yourself if the release is meant to be
 // resumable, since only the f32 export can continue training.
 
-import { readGGUF } from "../gguf/gguf.ts";
+import { readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
 import { dirname } from "node:path";
-import { readFileBytes, withTrailingSep, writeFileBytes } from "../io.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { withTrailingSep } from "../io.ts";
+import { modelFromGGUF } from "../export/load-gguf.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
 import type { Command, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable, UsageError } from "../cli/args.ts";
 
 function die(msg: string): never {
   throw new UsageError(msg);
@@ -33,9 +33,8 @@ async function run(v: Values) {
   const outDir = withTrailingSep(v.opt("out-dir") ?? dirname(inPath));
   const quants = parseQuantList(v.str("quants"));
 
-  const bytes = await readFileBytes(inPath).catch(() => die(`cannot read ${inPath}`));
-  const source = readGGUF(bytes);
-  const { model, cfg, tokenizer, arch } = loadModelFromGGUF(bytes);
+  const source = await readGGUFFile(inPath).catch(unreadable(`cannot read ${inPath}`));
+  const { model, cfg, tokenizer, arch } = modelFromGGUF(source);
   const chatTemplate = source.metadata.get("tokenizer.chat_template") as string | undefined;
   console.log(
     `${inPath}: ${source.tensors.length} tensors, name "${source.metadata.get("general.name")}" ` +
@@ -44,10 +43,13 @@ async function run(v: Values) {
 
   for (const quant of quants) {
     const path = `${outDir}${name}.${quant.toUpperCase()}.gguf`;
-    const out = arch.exportGGUF(model, tokenizer.export(), cfg, { quant, name, chatTemplate });
-    await writeFileBytes(path, out);
+    const written = await writeGGUFFile(
+      path,
+      arch.exportGGUF(model, tokenizer.export(), cfg, { quant, name, chatTemplate }),
+    );
 
-    const check = readGGUF(out);
+    // The file on disk, not the bytes that were meant to reach it.
+    const check = await readGGUFFile(path);
     if (check.metadata.get("general.name") !== name) die(`${path}: name did not round-trip`);
     if (check.tensors.length !== source.tensors.length) {
       die(`${path}: ${check.tensors.length} tensors, source has ${source.tensors.length}`);
@@ -64,10 +66,10 @@ async function run(v: Values) {
         }
       }
       console.log(
-        `  ${path} (${(out.length / 1e6).toFixed(0)} MB, ${quant}) tensor bytes identical`,
+        `  ${path} (${(written / 1e6).toFixed(0)} MB, ${quant}) tensor bytes identical`,
       );
     } else {
-      console.log(`  ${path} (${(out.length / 1e6).toFixed(0)} MB, ${quant})`);
+      console.log(`  ${path} (${(written / 1e6).toFixed(0)} MB, ${quant})`);
     }
   }
 }

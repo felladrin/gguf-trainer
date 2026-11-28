@@ -49,7 +49,8 @@ try {
   const modelPath = path.join(dir, "tiny.gguf");
   fs.writeFileSync(
     modelPath,
-    gemma3.exportGGUF(gemma3.build(cfg, mulberry32(1)), tok.export(), cfg, { quant: "f32" }),
+    gemma3.exportGGUF(gemma3.build(cfg, mulberry32(1)), tok.export(), cfg, { quant: "f32" })
+      .build(),
   );
 
   const schema = await run(["help", "--json"]);

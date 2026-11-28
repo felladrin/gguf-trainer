@@ -21,12 +21,12 @@
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
 import { basename } from "node:path";
-import { readGGUF } from "../gguf/gguf.ts";
+import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
-import { readFileBytes, readFileText, writeFileBytes } from "../io.ts";
+import { readFileText, writeFileBytes } from "../io.ts";
 import { formatCkptLine, formatMem, formatStepLine } from "../train/progress.ts";
 import { crossEntropy, mulberry32, setCheckpointing } from "../model/autograd.ts";
 import type { Tensor } from "../model/autograd.ts";
@@ -59,10 +59,10 @@ import { parseQuantList } from "../gguf/quantize.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
-import { deserializeOptState, MuonGpu, serializeOptState } from "../backend/muon-gpu.ts";
+import { MuonGpu, readOptStateFile, writeOptStateFile } from "../backend/muon-gpu.ts";
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable, UsageError } from "../cli/args.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
@@ -286,10 +286,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // deno-lint-ignore no-explicit-any
   let arch: Architecture<any>;
   if (resumeFlag) {
-    const head = readGGUF(
-      await readFileBytes(resumeFlag).catch(() => {
-        throw new UsageError(`cannot read --resume ${resumeFlag}`);
-      }),
+    // The header alone: only the architecture is needed here, and the weights
+    // are read once, further down, after the config check.
+    const head = await readGGUFFileHeader(resumeFlag).catch(
+      unreadable(`cannot read --resume ${resumeFlag}`),
     );
     arch = archFromGGUF(head);
     if (v.given("arch") && v.str("arch") !== arch.name) {
@@ -441,7 +441,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   // Resume weights from a prior GGUF (long-context phase, or crash recovery).
   if (resumePath) {
-    const g = readGGUF(await readFileBytes(resumePath));
+    const g = await readGGUFFile(resumePath);
     const mismatch = arch.configMatches(cfg, arch.configFromGGUF(g));
     if (mismatch) die(`--resume config mismatch (${mismatch}); build the same shape as the ckpt`);
     arch.loadWeights(model, g);
@@ -542,7 +542,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   } else if (resumePath && !flags.has("coldOpt")) {
     const optPath = `${resumePath}.optstate`;
     if (await fileExists(optPath)) {
-      opt.importState(deserializeOptState(await readFileBytes(optPath)));
+      opt.importState(await readOptStateFile(optPath));
       console.log(`Resumed optimizer state from ${optPath}`);
     } else {
       console.log(`No optimizer state at ${optPath}; optimizer cold-starts (momentum re-warms)`);
@@ -608,18 +608,22 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     : undefined;
   if (chatTemplate) console.log(`Chat template: ${templatePath} (embedded in every export)`);
   const optStatePath = `${outPath}.optstate`;
-  const exportGGUF = async (): Promise<Uint8Array> => {
-    // Fold the adapters in, write an ordinary dense checkpoint, fold them back
-    // out. Every checkpoint this run writes loads in llama.cpp with no adapter
-    // file beside it, and the run keeps training from where it was.
+  // Fold the adapters in, serialize an ordinary dense checkpoint, fold them back
+  // out. Every checkpoint this run writes loads in llama.cpp with no adapter
+  // file beside it, and the run keeps training from where it was. The writer
+  // holds its own copy of every tensor's bytes (serialize copies), so the file
+  // can be written after the unmerge.
+  const exportWriter = (q: QuantName): GGUFWriter => {
     lora?.merge();
-    let b: Uint8Array;
     try {
-      b = arch.exportGGUF(model, tok.export(), cfg, { quant, name, chatTemplate });
+      return arch.exportGGUF(model, tok.export(), cfg, { quant: q, name, chatTemplate });
     } finally {
       lora?.unmerge(); // an export that throws must not leave the fold applied
     }
-    await writeFileBytes(`${outPath}.tmp`, b);
+  };
+  /** Write the checkpoint atomically and return its size in bytes. */
+  const exportGGUF = async (): Promise<number> => {
+    const b = await writeGGUFFile(`${outPath}.tmp`, exportWriter(quant));
     const fs = await import("node:fs");
     fs.renameSync(`${outPath}.tmp`, outPath);
     if (lora && fs.existsSync(optStatePath)) {
@@ -644,10 +648,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // checkpoint would find a sidecar for a parameter set that is not its own.
     // Both directions of the mismatch are closed by simply not writing one.
     if (lora) return 0;
-    const bytes = serializeOptState(await opt.exportState());
-    await writeFileBytes(`${optStatePath}.tmp`, bytes);
+    const n = await writeOptStateFile(`${optStatePath}.tmp`, await opt.exportState());
     (await import("node:fs")).renameSync(`${optStatePath}.tmp`, optStatePath);
-    return bytes.length;
+    return n;
   };
   const ckptEvery = flags.get("ckpt")
     ? Number(flags.get("ckpt"))
@@ -694,17 +697,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       const optBytes = await writeOptState();
       const step = startStep + localStep;
       // The canonical --out path is overwritten every time, so a finished run
-      // leaves one checkpoint and nothing to choose between. Reuse the bytes the
-      // export just produced rather than serializing the model twice.
+      // leaves one checkpoint and nothing to choose between. Copy the file the
+      // export just wrote rather than serializing the model twice.
       if (v.bool("keep-checkpoints")) {
-        await writeFileBytes(stepCheckpointPath(outPath, step), b);
+        (await import("node:fs")).copyFileSync(outPath, stepCheckpointPath(outPath, step));
       }
       const el = (Date.now() - t0) / 1000;
       const rate = localStep / Math.max(1, el);
       console.log(formatCkptLine({
         step,
         file: basename(outPath),
-        bytes: b.length,
+        bytes: b,
         optBytes: lora ? null : optBytes,
         loss: lastLoss,
         rate,
@@ -745,11 +748,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   const bytes = await exportGGUF();
   const optBytes = await writeOptState();
-  const g = readGGUF(bytes);
+  // Checked against the file on disk, not the writer that produced it.
+  const g = await readGGUFFileHeader(outPath);
   const wroteArch = g.metadata.get("general.architecture");
   if (wroteArch !== arch.name) die(`exported arch ${wroteArch} != ${arch.name}`);
   console.log(
-    `\nWrote ${outPath} (${(bytes.length / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
+    `\nWrote ${outPath} (${(bytes / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
       `${arch.name} ✓, ctx ${cfg.maxSeq})${
         lora ? "" : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
@@ -766,16 +770,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   for (const eq of exportQuants) {
     if (eq === quant) continue; // already the main artifact
     const variantPath = outPath.replace(/\.gguf$/i, `.${eq.toUpperCase()}.gguf`);
-    lora?.merge(); // same fold as the main artifact: a quant variant is not a different model
-    let vb: Uint8Array;
-    try {
-      vb = arch.exportGGUF(model, tok.export(), cfg, { quant: eq, name, chatTemplate });
-    } finally {
-      lora?.unmerge();
-    }
-    await writeFileBytes(variantPath, vb);
+    // Same fold as the main artifact: a quant variant is not a different model.
+    const vb = await writeGGUFFile(variantPath, exportWriter(eq));
     console.log(
-      `Wrote ${basename(variantPath)} (${(vb.length / 1e6).toFixed(0)} MB, ${eq})`,
+      `Wrote ${basename(variantPath)} (${(vb / 1e6).toFixed(0)} MB, ${eq})`,
     );
   }
   console.log(`=== ${mode} complete ===`);

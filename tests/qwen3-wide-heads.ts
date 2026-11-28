@@ -92,7 +92,9 @@ check(
 
 const ids = [1, 5, 2, 9, 5, 3, 8];
 const before = Float32Array.from(model.forward(ids).data);
-const loaded = loadModelFromGGUF(qwen3.exportGGUF(model, tok.export(), tiny, { quant: "f32" }));
+const loaded = loadModelFromGGUF(
+  qwen3.exportGGUF(model, tok.export(), tiny, { quant: "f32" }).build(),
+);
 const back = loaded.cfg as Qwen3Config;
 check(
   "the reloaded config keeps the wide head block",

@@ -12,7 +12,7 @@
 
 import type { Tensor } from "./autograd.ts";
 import type { MuPOpts } from "./mup.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
+import type { GGUFFile, GGUFWriter } from "../gguf/gguf.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import type { Flag, Values } from "../cli/args.ts";
@@ -116,8 +116,13 @@ export interface Architecture<C extends ModelConfig = ModelConfig> {
   /** The one-line architecture summary printed when a run starts. */
   describe(cfg: C): string;
 
-  /** Serialize to a llama.cpp-loadable GGUF. */
-  exportGGUF(model: LanguageModel, tok: TokenizerData, cfg: C, opts: ExportOpts): Uint8Array;
+  /**
+   * Serialize to a llama.cpp-loadable GGUF, as a writer rather than bytes: a
+   * checkpoint streams to disk through writeGGUFFile, because the whole file can
+   * pass Bun's 2^32-byte typed-array ceiling. `.build()` gives the bytes in
+   * memory, for tests and small models.
+   */
+  exportGGUF(model: LanguageModel, tok: TokenizerData, cfg: C, opts: ExportOpts): GGUFWriter;
 
   /** Copy weights from a GGUF into a model of the same shape. */
   loadWeights(model: LanguageModel, g: GGUFFile): void;

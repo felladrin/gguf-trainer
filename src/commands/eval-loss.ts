@@ -23,8 +23,7 @@
 //   done
 
 import { basename } from "node:path";
-import { readFileBytes } from "../io.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 import { mulberry32 } from "../model/autograd.ts";
 import {
   freezeForScoring,
@@ -59,7 +58,7 @@ async function run(v: Values) {
   const badChunk = lossChunkValueError(lossChunk);
   if (badChunk) die(badChunk);
 
-  const { model, cfg } = loadModelFromGGUF(await readFileBytes(modelPath));
+  const { model, cfg } = await loadModelFromGGUFFile(modelPath);
   // Scoring never runs backward, and a gradient buffer per parameter would be
   // allocated once and staged back to the host on every window.
   freezeForScoring(model);
@@ -68,7 +67,7 @@ async function run(v: Values) {
   if (badForModel) die(badForModel);
 
   // Width only, which is all this command can check. It has a tokenizer, since
-  // loadModelFromGGUF returns one, but a GGUF-derived export() is not guaranteed
+  // loadModelFromGGUFFile returns one, but a GGUF-derived export() is not guaranteed
   // equal to the json-derived one the stamp was written from: on export
   // token_type is assigned by the shape of the token text, and on import
   // specials are recovered from token_type in vocab order rather than from a

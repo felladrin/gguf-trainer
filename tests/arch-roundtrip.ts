@@ -73,7 +73,7 @@ for (const arch of ARCHITECTURES) {
   const before = Float32Array.from(model.forward(ids).data);
 
   for (const [quant, tol] of [["f32", 0], ["q8_0", 0.05]] as const) {
-    const bytes = arch.exportGGUF(model, tok.export(), cfg, { quant });
+    const bytes = arch.exportGGUF(model, tok.export(), cfg, { quant }).build();
     const loaded = loadModelFromGGUF(bytes);
 
     // 2. the file says which architecture it is, and the registry finds it
@@ -131,7 +131,7 @@ for (const arch of ARCHITECTURES) {
   const C = cfg as Record<string, any>;
   const withRope = { ...C, ropeBase: 12_345.6789 };
   const ropeModel = arch.build(withRope, mulberry32(8));
-  const ropeBytes = arch.exportGGUF(ropeModel, tok.export(), withRope, { quant: "f32" });
+  const ropeBytes = arch.exportGGUF(ropeModel, tok.export(), withRope, { quant: "f32" }).build();
   const ropeLoaded = loadModelFromGGUF(ropeBytes);
   // deno-lint-ignore no-explicit-any
   const loadedBase = (ropeLoaded.cfg as any).ropeBase;
@@ -180,7 +180,7 @@ for (const arch of ARCHITECTURES) {
   // refuses (#35, #36). vocab is the one exception: it comes from the tokenizer,
   // not from a flag.
   const gateLine = resumeFlags(
-    readGGUF(arch.exportGGUF(model, tok.export(), cfg, { quant: "f32" })),
+    readGGUF(arch.exportGGUF(model, tok.export(), cfg, { quant: "f32" }).build()),
   );
   const tokens = gateLine.split(" ");
   const printed = new Set(tokens.filter((p) => p.startsWith("--")));
@@ -253,7 +253,8 @@ for (const arch of ARCHITECTURES) {
       untiedGroups.muon.length + untiedGroups.aux.length
     } grouped of ${untiedModel.params().length} params`,
   );
-  const untiedBytes = arch.exportGGUF(untiedModel, tok.export(), untiedCfg, { quant: "f32" });
+  const untiedBytes = arch.exportGGUF(untiedModel, tok.export(), untiedCfg, { quant: "f32" })
+    .build();
   const untiedLine = resumeFlags(readGGUF(untiedBytes));
   check(
     "inspect prints --untied-embeddings for a checkpoint with its own output head",
@@ -453,7 +454,7 @@ for (const arch of ARCHITECTURES) {
   const exported = (quant: "f32" | "q8_0") => {
     h.merge();
     // deno-lint-ignore no-explicit-any
-    const bytes = arch.exportGGUF(model, tok.export(), cfg as any, { quant });
+    const bytes = arch.exportGGUF(model, tok.export(), cfg as any, { quant }).build();
     h.unmerge();
     return bytes;
   };

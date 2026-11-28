@@ -58,25 +58,48 @@ export async function writeFileBytes(
   data: Uint8Array,
   chunk: number = WRITE_CHUNK_BYTES,
 ): Promise<void> {
+  await writeFilePieces(path, [data], chunk);
+}
+
+/**
+ * Write `pieces` to `path` back to back and return the total byte count.
+ *
+ * The streaming form of writeFileBytes, for files that must never exist as one
+ * buffer: Bun's typed arrays stop at 2^32 bytes, and an f32 checkpoint or its
+ * optimizer sidecar passes that. Each piece goes through the same spans, so no
+ * single write call is longer than `chunk` either.
+ */
+export async function writeFilePieces(
+  path: string,
+  pieces: Iterable<Uint8Array>,
+  chunk: number = WRITE_CHUNK_BYTES,
+): Promise<number> {
   const fs = await import("node:fs");
-  // Spans first: openSync(path, "w") truncates, and an invalid chunk should not
-  // cost an existing file before it throws.
-  const spans = chunkSpans(data.length, chunk);
+  // Validated first: openSync(path, "w") truncates, and an invalid chunk should
+  // not cost an existing file before it throws.
+  chunkSpans(0, chunk);
   const fd = fs.openSync(path, "w");
+  let total = 0;
   try {
-    for (const { off, len } of spans) {
-      // writeSync may satisfy only part of a request, so drain each span. A
-      // non-positive return would otherwise spin here forever, silently.
-      let done = 0;
-      while (done < len) {
-        const n = fs.writeSync(fd, data, off + done, len - done);
-        if (n <= 0) throw new Error(`short write at ${off + done}: writeSync returned ${n}`);
-        done += n;
+    for (const data of pieces) {
+      for (const { off, len } of chunkSpans(data.length, chunk)) {
+        // writeSync may satisfy only part of a request, so drain each span. A
+        // non-positive return would otherwise spin here forever, silently.
+        let done = 0;
+        while (done < len) {
+          const n = fs.writeSync(fd, data, off + done, len - done);
+          if (n <= 0) {
+            throw new Error(`short write at ${total + off + done}: writeSync returned ${n}`);
+          }
+          done += n;
+        }
       }
+      total += data.length;
     }
   } finally {
     fs.closeSync(fd);
   }
+  return total;
 }
 
 /**
@@ -135,8 +158,11 @@ export async function openReader(path: string): Promise<RandomReader> {
       const buf = new Uint8Array(length);
       let read = 0;
       // readSync may return fewer bytes than requested; loop until satisfied.
+      // Each request stays under WRITE_CHUNK_BYTES for the reason writes do: a
+      // single call past 2^31 bytes is not something every runtime handles.
       while (read < length) {
-        const n = fs.readSync(fd, buf, read, length - read, offset + read);
+        const want = Math.min(length - read, WRITE_CHUNK_BYTES);
+        const n = fs.readSync(fd, buf, read, want, offset + read);
         if (n <= 0) break;
         read += n;
       }

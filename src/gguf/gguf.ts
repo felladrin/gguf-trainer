@@ -2,10 +2,16 @@
 // Format reference: ggml-org/llama.cpp docs/development/gguf.md
 //
 // The writer is architecture-agnostic: callers add metadata key/values and
-// tensors, then call build() to get the complete file bytes. The gemma3
-// specifics live in ../export/export-gguf.ts.
+// tensors, then stream the file with writeGGUFFile, or call build() for the
+// complete bytes in memory. The gemma3 specifics live in ../export/export-gguf.ts.
+//
+// Files go to and from disk piece by piece, never as one buffer: Bun's typed
+// arrays stop at exactly 2^32 bytes, and an f32 checkpoint passes that at ~1.07B
+// parameters. build() and readGGUF() are the in-memory forms, for tests and
+// small files.
 
 import type { GGMLTypeId, Serialized } from "./quantize.ts";
+import { openReader, writeFilePieces } from "../io.ts";
 
 const MAGIC = 0x46554747; // "GGUF" as little-endian uint32
 const VERSION = 3;
@@ -223,13 +229,17 @@ export class GGUFWriter {
     }
   }
 
-  build(): Uint8Array {
+  /**
+   * Everything before the tensor data: magic, metadata, tensor infos, and the
+   * padding up to the aligned data section. Returns each tensor's offset into
+   * that section.
+   */
+  private writeHeader(w: ByteWriter): number[] {
     // Ensure alignment is advertised so readers agree with our padding.
     if (!this.meta.some(([k]) => k === "general.alignment")) {
       this.meta.push(["general.alignment", { t: "u32", v: this.alignment }]);
     }
 
-    const w = new ByteWriter();
     w.u32(MAGIC);
     w.u32(VERSION);
     w.u64(this.tensors.length);
@@ -263,6 +273,13 @@ export class GGUFWriter {
 
     // Pad to alignment before the tensor-data section.
     w.padTo(this.alignment);
+    return offsets;
+  }
+
+  /** The whole file in one buffer. Small files only: see the header comment. */
+  build(): Uint8Array {
+    const w = new ByteWriter();
+    const offsets = this.writeHeader(w);
     const dataStart = w.len;
 
     for (let i = 0; i < this.tensors.length; i++) {
@@ -275,6 +292,62 @@ export class GGUFWriter {
 
     return w.finish();
   }
+
+  /** The file as separate pieces, none larger than its largest tensor. */
+  plan(): GGUFPlan {
+    const w = new ByteWriter();
+    this.writeHeader(w);
+    return new GGUFPlan(w.finish(), this.tensors.map((t) => t.ser.bytes), this.alignment);
+  }
+}
+
+/**
+ * A GGUF file as its header followed by each tensor's bytes, each tensor padded
+ * to the alignment. The same layout build() writes into one buffer: a tensor's
+ * declared offset is the running sum of the padded sizes before it, so padding
+ * after each tensor lands every one on its offset.
+ */
+export class GGUFPlan {
+  readonly size: number;
+  constructor(
+    readonly header: Uint8Array,
+    readonly tensors: Uint8Array[],
+    readonly alignment: number,
+  ) {
+    let size = header.length;
+    for (const t of tensors) size += t.length + this.padAfter(t);
+    this.size = size;
+  }
+
+  private padAfter(t: Uint8Array): number {
+    return (this.alignment - (t.length % this.alignment)) % this.alignment;
+  }
+
+  *pieces(): Generator<Uint8Array> {
+    yield this.header;
+    const zeros = new Uint8Array(this.alignment);
+    for (const t of this.tensors) {
+      yield t;
+      const pad = this.padAfter(t);
+      if (pad) yield zeros.subarray(0, pad);
+    }
+  }
+
+  /** The pieces joined: the bytes build() returns. Small files only. */
+  toBytes(): Uint8Array {
+    const out = new Uint8Array(this.size);
+    let o = 0;
+    for (const p of this.pieces()) {
+      out.set(p, o);
+      o += p.length;
+    }
+    return out;
+  }
+}
+
+/** Stream a GGUF to `path`, one piece at a time. Returns the bytes written. */
+export function writeGGUFFile(path: string, w: GGUFWriter): Promise<number> {
+  return writeFilePieces(path, w.plan().pieces());
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +369,14 @@ export interface GGUFFile {
   tensors: ReadTensorInfo[];
 }
 
+/**
+ * The header ran past the bytes available. readGGUFFile catches it to read a
+ * larger window; anywhere else it means a truncated file.
+ */
+class GGUFTruncatedError extends Error {
+  override name = "GGUFTruncatedError";
+}
+
 class ByteReader {
   private dv: DataView;
   private buf: Uint8Array;
@@ -304,56 +385,46 @@ class ByteReader {
     this.buf = buf;
     this.dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   }
+  /** Advance by n and return where the field starts. A string's subarray would
+   * otherwise come back short without complaint. */
+  private take(n: number): number {
+    const at = this.pos;
+    if (at + n > this.buf.length) {
+      throw new GGUFTruncatedError(
+        `GGUF header runs past the end of the ${this.buf.length} bytes available (at ${at})`,
+      );
+    }
+    this.pos += n;
+    return at;
+  }
   u8() {
-    const v = this.dv.getUint8(this.pos);
-    this.pos += 1;
-    return v;
+    return this.dv.getUint8(this.take(1));
   }
   i8() {
-    const v = this.dv.getInt8(this.pos);
-    this.pos += 1;
-    return v;
+    return this.dv.getInt8(this.take(1));
   }
   u32() {
-    const v = this.dv.getUint32(this.pos, true);
-    this.pos += 4;
-    return v;
+    return this.dv.getUint32(this.take(4), true);
   }
   i32() {
-    const v = this.dv.getInt32(this.pos, true);
-    this.pos += 4;
-    return v;
+    return this.dv.getInt32(this.take(4), true);
   }
   f32() {
-    const v = this.dv.getFloat32(this.pos, true);
-    this.pos += 4;
-    return v;
+    return this.dv.getFloat32(this.take(4), true);
   }
   f64() {
-    const v = this.dv.getFloat64(this.pos, true);
-    this.pos += 8;
-    return v;
+    return this.dv.getFloat64(this.take(8), true);
   }
   u64() {
-    const v = Number(this.dv.getBigUint64(this.pos, true));
-    this.pos += 8;
-    return v;
+    return Number(this.dv.getBigUint64(this.take(8), true));
   }
   i64() {
-    const v = Number(this.dv.getBigInt64(this.pos, true));
-    this.pos += 8;
-    return v;
+    return Number(this.dv.getBigInt64(this.take(8), true));
   }
   str() {
     const len = this.u64();
-    const s = new TextDecoder().decode(this.buf.subarray(this.pos, this.pos + len));
-    this.pos += len;
-    return s;
-  }
-  raw(n: number) {
-    const b = this.buf.subarray(this.pos, this.pos + n);
-    this.pos += n;
-    return b;
+    const at = this.take(len);
+    return new TextDecoder().decode(this.buf.subarray(at, at + len));
   }
 }
 
@@ -413,7 +484,17 @@ function readMetaValue(r: ByteReader): unknown {
   }
 }
 
-export function readGGUF(buf: Uint8Array): GGUFFile {
+/** A GGUF's metadata and tensor infos, without the tensor data. */
+export interface GGUFHeader {
+  version: number;
+  alignment: number;
+  metadata: Map<string, unknown>;
+  tensors: Omit<ReadTensorInfo, "data">[];
+  /** Absolute file offset of the aligned tensor-data section. */
+  dataStart: number;
+}
+
+function parseHeader(buf: Uint8Array): GGUFHeader {
   const r = new ByteReader(buf);
   const magic = r.u32();
   if (magic !== MAGIC) throw new Error("Not a GGUF file (bad magic)");
@@ -442,13 +523,71 @@ export function readGGUF(buf: Uint8Array): GGUFFile {
 
   // Align to data section.
   if (r.pos % alignment !== 0) r.pos += alignment - (r.pos % alignment);
-  const dataStart = r.pos;
+  return { version, alignment, metadata, tensors: infos, dataStart: r.pos };
+}
 
-  const tensors: ReadTensorInfo[] = infos.map((info, i) => {
-    const start = dataStart + info.offset;
-    const end = i + 1 < infos.length ? dataStart + infos[i + 1].offset : buf.length;
+/**
+ * Where tensor i's bytes start and end in the file: from its offset to the next
+ * tensor's, padding included, and the last one to the end of the file. export's
+ * byte-for-byte comparison relies on the padding being part of the slice.
+ */
+function tensorSpan(h: GGUFHeader, i: number, fileSize: number): [number, number] {
+  const start = h.dataStart + h.tensors[i].offset;
+  const end = i + 1 < h.tensors.length ? h.dataStart + h.tensors[i + 1].offset : fileSize;
+  return [start, end];
+}
+
+/** Parse a GGUF held in memory. Tensor data are views into `buf`. Small files only. */
+export function readGGUF(buf: Uint8Array): GGUFFile {
+  const h = parseHeader(buf);
+  const tensors: ReadTensorInfo[] = h.tensors.map((info, i) => {
+    const [start, end] = tensorSpan(h, i, buf.length);
     return { ...info, data: buf.subarray(start, end) };
   });
+  return { version: h.version, alignment: h.alignment, metadata: h.metadata, tensors };
+}
 
-  return { version, alignment, metadata, tensors };
+/** First header window. Doubles until the header fits: tokenizer metadata alone
+ * is several MB for a 150k vocab, so no fixed prefix is safe. */
+const HEADER_WINDOW = 1 << 20;
+
+function readHeaderFrom(
+  reader: { size: number; readAt(offset: number, length: number): Uint8Array },
+): GGUFHeader {
+  for (let window = HEADER_WINDOW;; window *= 2) {
+    const n = Math.min(window, reader.size);
+    try {
+      return parseHeader(reader.readAt(0, n));
+    } catch (e) {
+      if (!(e instanceof GGUFTruncatedError) || n === reader.size) throw e;
+    }
+  }
+}
+
+/** A GGUF file's header alone, read from disk without touching the tensor data. */
+export async function readGGUFFileHeader(path: string): Promise<GGUFHeader> {
+  const reader = await openReader(path);
+  try {
+    return readHeaderFrom(reader);
+  } finally {
+    reader.close();
+  }
+}
+
+/**
+ * Read a GGUF from disk, each tensor into its own buffer. Sliced exactly as
+ * readGGUF slices, so the two agree byte for byte on the same file.
+ */
+export async function readGGUFFile(path: string): Promise<GGUFFile> {
+  const reader = await openReader(path);
+  try {
+    const h = readHeaderFrom(reader);
+    const tensors: ReadTensorInfo[] = h.tensors.map((info, i) => {
+      const [start, end] = tensorSpan(h, i, reader.size);
+      return { ...info, data: reader.readAt(start, end - start) };
+    });
+    return { version: h.version, alignment: h.alignment, metadata: h.metadata, tensors };
+  } finally {
+    reader.close();
+  }
 }

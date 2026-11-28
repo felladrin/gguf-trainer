@@ -30,6 +30,19 @@ export interface Command {
 
 export class UsageError extends Error {}
 
+/**
+ * A `.catch` handler that turns a file-system failure (missing, unreadable, a
+ * directory) into a UsageError with `message`, exit 1, and rethrows anything
+ * else. A file that opens but does not parse is a runtime failure, exit 2, and
+ * a blanket catch would report it as a bad flag.
+ */
+export function unreadable(message: string): (e: unknown) => never {
+  return (e) => {
+    if (typeof (e as { code?: unknown })?.code === "string") throw new UsageError(message);
+    throw e;
+  };
+}
+
 /** Parsed flag values, typed by the command's own spec. */
 export class Values {
   private readonly v: Map<string, string | number | boolean>;

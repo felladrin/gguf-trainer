@@ -461,7 +461,7 @@ export const gemma3: Architecture<Gemma3Config> = {
       addMatrix(w, `${p}.ffn_down.weight`, L.down, q);
       addVector(w, `${p}.post_ffw_norm.weight`, L.postFfnNorm);
     });
-    return w.build();
+    return w;
   },
 
   loadWeights(model: LanguageModel, g: GGUFFile) {

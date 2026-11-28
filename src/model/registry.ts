@@ -36,7 +36,7 @@ export function getArch(name: string): Architecture<any> {
  * architecture, so resuming never needs the user to repeat it.
  */
 // deno-lint-ignore no-explicit-any
-export function archFromGGUF(g: GGUFFile): Architecture<any> {
+export function archFromGGUF(g: Pick<GGUFFile, "metadata">): Architecture<any> {
   const name = g.metadata.get("general.architecture");
   if (typeof name !== "string") throw new Error("GGUF has no general.architecture");
   const a = ARCHITECTURES.find((x) => x.name === name);

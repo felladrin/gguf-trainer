@@ -1141,7 +1141,7 @@ async function main() {
 
     let ok = true;
     for (const [quant, wtol, ltol] of [["f32", 0, 0], ["q8_0", 0.05, 0.05]] as const) {
-      const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant });
+      const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant }).build();
       const { model: m2, cfg: loaded, tokenizer: tok2 } = loadModelFromGGUF(bytes);
       const cfg2 = loaded as Gemma3Config;
 
@@ -1220,7 +1220,7 @@ async function main() {
     const model = new Gemma3Model(cfg, mulberry32(9));
     const chat = "<|im_start|>assistant\n<think>ok</think>the cat<|im_end|>\n";
     const before = tok.encode(chat);
-    const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f16" });
+    const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f16" }).build();
 
     // token_type split: <|im_end|> is CONTROL (3), <think> is USER_DEFINED (4).
     const g = readGGUF(bytes);

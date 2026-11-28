@@ -14,19 +14,35 @@
 //     returns short for a regular file, so the partial-write drain is exercised
 //     by no test here. The span tiling is what real I/O can check, and it is
 //     also the part an edit is likely to break.
-//   - the genuine large write, only under GGUF_TRAINER_BIG_IO=1, because it
-//     needs ~4.6 GB of RAM and disk and CI runners should not pay for it
+//   - the genuine large writes, only under GGUF_TRAINER_BIG_IO=1, because they
+//     need ~10 GB of RAM and ~4.6 GB of disk and CI runners should not pay for
+//     it: a 4.4 GB file with one 3 GiB piece, then an optimizer sidecar and an
+//     f32 GGUF each past 2^32 bytes, Bun's typed-array ceiling, round-tripped
+//     through the streaming reader and writer every command uses
 //
-// A regression in that last case does NOT surface as a clean assertion failure:
-// the write runs away. So it runs in a child process under `ulimit -f`, which
-// turns a runaway into a killed child and an ordinary FAIL line instead of a
-// full disk. No `ulimit` needed from the caller.
+// A regression in the first of those does NOT surface as a clean assertion
+// failure: the write runs away. So each runs in a child process under
+// `ulimit -f`, which turns a runaway into a killed child and an ordinary FAIL
+// line instead of a full disk. No `ulimit` needed from the caller.
 //
 // Run:  bun tests/large-file-write.ts
 //       GGUF_TRAINER_BIG_IO=1 bun tests/large-file-write.ts
 
 import process from "node:process";
-import { chunkSpans, readFileBytes, WRITE_CHUNK_BYTES, writeFileBytes } from "../src/io.ts";
+import {
+  chunkSpans,
+  openReader,
+  readFileBytes,
+  WRITE_CHUNK_BYTES,
+  writeFileBytes,
+  writeFilePieces,
+} from "../src/io.ts";
+import { readOptStateFile, writeOptStateFile } from "../src/backend/muon-gpu.ts";
+import { writeGGUFFile } from "../src/gguf/gguf.ts";
+import { loadModelFromGGUFFile } from "../src/export/load-gguf.ts";
+import { llama } from "../src/arch/llama.ts";
+import { mulberry32 } from "../src/model/autograd.ts";
+import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 
 const fs = await import("node:fs");
 const os = await import("node:os");
@@ -150,64 +166,202 @@ for (
   }
 }
 
-// 3. The defect itself. Opt-in: ~4.6 GB of RAM and disk.
+// 3. The defects themselves. Opt-in: several GB of RAM and disk, one big file
+//    at a time.
 //
-// Run inside a child process under `ulimit -f`, because a regression here does
-// not fail an assertion: the write runs away, and unbounded it fills the disk.
-// The child dies on SIGXFSZ instead and the parent reports an ordinary FAIL.
-// `--big-child` is the child re-entering this file to do the write itself.
+// Each case runs inside its own child process under `ulimit -f`, because a
+// regression in the first does not fail an assertion: the write runs away, and
+// unbounded it fills the disk. The child dies on SIGXFSZ instead and the parent
+// reports an ordinary FAIL. A child per case also hands its memory back before
+// the next case starts. `--big-child <case>` is the child re-entering this file.
+//
 // Past 2^31 and 2^32, and above TinyLlama_v1.1's f32 tensors (1,100,048,384
 // parameters = 4,400,193,536 bytes), which is the largest thing the readme's
 // base-model table can ask this repo to write.
 const BIG_BYTES = 4_401_000_000 + 4096;
 
+/**
+ * The write the 2^31 boundary broke, still above it in ONE buffer (3 GiB), and
+ * the file past 2^32 in total. Not one 4.4 GB buffer, as this used to be: under
+ * Bun that allocation itself throws, which is the ceiling cases 2 and 3 are about.
+ */
 async function bigWrite(): Promise<void> {
   const path = tmpPath();
   try {
-    const data = new Uint8Array(BIG_BYTES);
-    data[0] = 1;
-    data[BIG_BYTES - 1] = 2;
-    await writeFileBytes(path, data);
+    const first = new Uint8Array(3 * 2 ** 30);
+    const rest = BIG_BYTES - first.length;
+    first[0] = 1;
+    first[rest - 1] = 2; // the last byte of the file, via the second piece
+    const n = await writeFilePieces(path, [first, first.subarray(0, rest)]);
     const size = fs.statSync(path).size;
     check(
-      `a ${(BIG_BYTES / 2 ** 30).toFixed(2)} GiB write produces exactly that many bytes`,
-      size === BIG_BYTES,
+      `a ${(BIG_BYTES / 2 ** 30).toFixed(2)} GiB write, one piece of 3 GiB, produces exactly that`,
+      size === BIG_BYTES && n === BIG_BYTES,
       `${size}`,
     );
-    const got = await readFileBytes(path);
+    const r = await openReader(path);
+    try {
+      check(
+        "and reads back with its edges intact",
+        r.readAt(0, 1)[0] === 1 && r.readAt(BIG_BYTES - 1, 1)[0] === 2,
+      );
+    } finally {
+      r.close();
+    }
+  } finally {
+    fs.rmSync(path, { force: true });
+  }
+}
+
+/** Spot-check positions: the start, the middle and the end of an array. */
+const spots = (n: number) => [0, Math.floor(n / 2), n - 1];
+
+/**
+ * An optimizer sidecar past 2^32 bytes, written and read back. 1.1B floats,
+ * which is what a 293M qwen3's 4495 MB sidecar is at the size of TinyLlama.
+ */
+async function bigOptState(): Promise<void> {
+  const path = tmpPath();
+  const lens = [[400_000_000, 300_000_000], [200_000_000], [200_000_000]];
+  const value = (g: number, a: number, i: number) => g * 10 + a + i / 2 ** 31;
+  try {
+    let t0 = Date.now();
+    const make = (g: number) =>
+      lens[g].map((L, a) => {
+        const x = new Float32Array(L).fill(g * 10 + a);
+        for (const i of spots(L)) x[i] = value(g, a, i);
+        return x;
+      });
+    const n = await writeOptStateFile(path, {
+      muonMomentum: make(0),
+      adamM: make(1),
+      adamV: make(2),
+      adamT: 4321,
+    });
+    const want = 4 * (2 + 3 + 4) + 4 * lens.flat().reduce((a, b) => a + b, 0);
     check(
-      "and reads back with its edges intact",
-      got.length === BIG_BYTES && got[0] === 1 && got[BIG_BYTES - 1] === 2,
+      `a ${(n / 2 ** 30).toFixed(2)} GiB optimizer sidecar streams out`,
+      n === want && fs.statSync(path).size === want && want > 2 ** 32,
+      `${n} bytes in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
+    );
+    t0 = Date.now();
+    const s = await readOptStateFile(path);
+    const groups = [s.muonMomentum, s.adamM, s.adamV];
+    let ok = s.adamT === 4321;
+    groups.forEach((g, gi) => {
+      ok &&= g.length === lens[gi].length;
+      g.forEach((x, a) => {
+        ok &&= x.length === lens[gi][a];
+        for (const i of spots(x.length)) ok &&= x[i] === Math.fround(value(gi, a, i));
+        ok &&= x[1] === gi * 10 + a;
+      });
+    });
+    check(
+      "and reads back with its start, middle and end values",
+      ok,
+      `in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
     );
   } finally {
     fs.rmSync(path, { force: true });
   }
 }
 
-if (process.argv.slice(2).includes("--big-child")) {
-  await bigWrite();
+/**
+ * A real checkpoint past 2^32 bytes through the path every command uses:
+ * exportGGUF, writeGGUFFile, then loadModelFromGGUFFile. llama, 17 layers at
+ * width 2048: about 1.14B parameters, a 4,566,071,616-byte f32 file (measured).
+ */
+async function bigGGUF(): Promise<void> {
+  const path = tmpPath();
+  const tok = new BPETokenizer();
+  tok.train("the quick brown fox jumps over the lazy dog. ".repeat(50), 300);
+  const cfg = {
+    ...llama.tinyConfig(tok.vocabSize),
+    hiddenSize: 2048,
+    nLayers: 17,
+    nHeads: 16,
+    nKVHeads: 16,
+    headDim: 128,
+    ffnDim: 8192,
+  };
+  try {
+    let t0 = Date.now();
+    // Built and exported inside a function so neither the model nor the writer's
+    // copy is still reachable while the file is read back: each is 4.6 GB.
+    const expected = await (async () => {
+      const model = llama.build(cfg, mulberry32(5));
+      const params = model.params();
+      const picks = [0, Math.floor(params.length / 2), params.length - 1].map((p) => ({
+        p,
+        values: spots(params[p].size).map((i) => [i, params[p].data[i]]),
+      }));
+      const n = await writeGGUFFile(
+        path,
+        llama.exportGGUF(model, tok.export(), cfg, { quant: "f32", name: "big" }),
+      );
+      return { picks, n, count: params.length };
+    })();
+    check(
+      `a ${(expected.n / 2 ** 30).toFixed(2)} GiB f32 GGUF streams out`,
+      expected.n > 2 ** 32 && fs.statSync(path).size === expected.n,
+      `${expected.n} bytes, built and written in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
+    );
+    t0 = Date.now();
+    const { model, cfg: loaded } = await loadModelFromGGUFFile(path);
+    const params = model.params();
+    let ok = params.length === expected.count && loaded.hiddenSize === 2048;
+    for (const { p, values } of expected.picks) {
+      for (const [i, v] of values) ok &&= params[p].data[i] === v;
+    }
+    check(
+      "and loadModelFromGGUFFile reads back the same weights at the start, middle and end",
+      ok,
+      `in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
+    );
+  } finally {
+    fs.rmSync(path, { force: true });
+  }
+}
+
+const BIG_CASES: Record<string, () => Promise<void>> = {
+  write: bigWrite,
+  optstate: bigOptState,
+  gguf: bigGGUF,
+};
+const childAt = process.argv.indexOf("--big-child");
+if (childAt >= 0) {
+  const name = process.argv[childAt + 1];
+  const run = BIG_CASES[name];
+  if (!run) throw new Error(`--big-child ${name}: no such case`);
+  // A case that throws skips the unconditional cleanup at the bottom.
+  await run().finally(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 } else if (envVar("GGUF_TRAINER_BIG_IO") !== "1") {
-  console.log("  ..  large-write case skipped (set GGUF_TRAINER_BIG_IO=1 to run it)");
+  console.log("  ..  large-write cases skipped (set GGUF_TRAINER_BIG_IO=1 to run them)");
 } else {
   const { spawnSync } = await import("node:child_process");
   const { fileURLToPath } = await import("node:url");
   // fileURLToPath, not URL.pathname: the latter leaves percent-escapes in, so a
   // checkout under a path with a space would send the child somewhere else.
   const self = fileURLToPath(import.meta.url);
-  const cmd = [process.execPath, "--no-install", self, "--big-child"];
-  // The command travels in argv via "$@" rather than interpolated into the
-  // script, so quoting never enters into it; the shell is only here for
-  // `ulimit`, which is a builtin. The unit is 512-byte blocks in dash and 1024
-  // in bash, so this caps a runaway at 6.1 GB or 12.3 GB depending on /bin/sh.
-  // Either is far above the ~4.4 GB the real write needs and far below a disk.
-  const r = spawnSync("sh", ["-c", 'ulimit -f 12000000; exec "$@"', "sh", ...cmd], {
-    stdio: "inherit",
-  });
-  check(
-    "the large-write case completed inside its file-size limit",
-    r.status === 0,
-    r.status === null ? `killed by ${r.signal}` : `exit ${r.status}`,
-  );
+  for (const name of Object.keys(BIG_CASES)) {
+    const cmd = [process.execPath, "--no-install", self, "--big-child", name];
+    // The command travels in argv via "$@" rather than interpolated into the
+    // script, so quoting never enters into it; the shell is only here for
+    // `ulimit`, which is a builtin. The unit is 512-byte blocks in dash and in
+    // macOS's POSIX-mode bash, 1024 in plain bash, so this caps a runaway at
+    // 6.1 GB or 12.3 GB depending on /bin/sh. Either is far above the ~4.6 GB the
+    // largest case writes and far below a disk.
+    const t0 = Date.now();
+    const r = spawnSync("sh", ["-c", 'ulimit -f 12000000; exec "$@"', "sh", ...cmd], {
+      stdio: "inherit",
+    });
+    check(
+      `the ${name} case completed inside its file-size limit`,
+      r.status === 0,
+      `${r.status === null ? `killed by ${r.signal}` : `exit ${r.status}`}, ` +
+        `${((Date.now() - t0) / 1000).toFixed(1)}s`,
+    );
+  }
 }
 
 // Unconditional: a child killed mid-write never reaches its own `finally` and

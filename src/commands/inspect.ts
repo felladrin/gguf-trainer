@@ -5,14 +5,14 @@
 // and what does it think its EOS token is. --json exists because the usual
 // caller is a script or an agent, not a person squinting at a table.
 
-import { readGGUF } from "../gguf/gguf.ts";
+import { readGGUFFile } from "../gguf/gguf.ts";
 import type { GGUFFile } from "../gguf/gguf.ts";
-import { readFileBytes, writeFileBytes } from "../io.ts";
+import { fileSize, writeFileBytes } from "../io.ts";
 import { tokenizerFromGGUF } from "../export/load-gguf.ts";
 import { CHATML_SPECIALS } from "../data/chat.ts";
 import { archFromGGUF } from "../model/registry.ts";
 import type { Command, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable } from "../cli/args.ts";
 
 // The token and merge arrays are tens of thousands of entries; printing them
 // buries everything else and helps nobody.
@@ -20,10 +20,8 @@ const BULKY = /^tokenizer\.ggml\.(tokens|merges|token_type|scores)$/;
 
 async function run(v: Values) {
   const path = v.str("model");
-  const bytes = await readFileBytes(path).catch(() => {
-    throw new UsageError(`cannot read ${path}`);
-  });
-  const g = readGGUF(bytes);
+  const g = await readGGUFFile(path).catch(unreadable(`cannot read ${path}`));
+  const size = await fileSize(path);
 
   // The corpus commands reuse the base model's vocab verbatim (a new one would not
   // match the frozen embedding matrix), and they read it from a sibling
@@ -84,7 +82,7 @@ async function run(v: Values) {
     console.log(JSON.stringify(
       {
         file: path,
-        bytes: bytes.length,
+        bytes: size,
         ggufVersion: g.version,
         tensorCount: g.tensors.length,
         parameterCount: params,
@@ -101,7 +99,7 @@ async function run(v: Values) {
     return;
   }
 
-  console.log(`${path}: GGUF v${g.version}, ${(bytes.length / 1e6).toFixed(1)} MB`);
+  console.log(`${path}: GGUF v${g.version}, ${(size / 1e6).toFixed(1)} MB`);
   console.log(`${g.tensors.length} tensors, ${(params / 1e6).toFixed(1)}M parameters\n`);
   for (const [k, val] of Object.entries(meta)) console.log(`  ${k} = ${val}`);
 

@@ -8,9 +8,9 @@
 // machine and not just the file formats around it.
 
 import type { Command, Values } from "../cli/args.ts";
-import { readGGUF } from "../gguf/gguf.ts";
+import { type GGUFFile, readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
 import { dequantize, GGMLType } from "../gguf/quantize.ts";
-import { withTrailingSep, writeFileBytes } from "../io.ts";
+import { withTrailingSep } from "../io.ts";
 import { mulberry32 } from "../model/autograd.ts";
 import { gemma3, tinyGemma3Config } from "../arch/gemma3.ts";
 import type { LanguageModel } from "../model/arch.ts";
@@ -20,7 +20,7 @@ import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import { requireGPU, type WebGPUBackend } from "../backend/webgpu.ts";
 import { greedyComplete } from "../eval/generate.ts";
 import { freezeForScoring } from "../train/loss.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 
 // A small, repetitive corpus so a tiny model shows clear learning fast.
 const CORPUS = `
@@ -128,19 +128,21 @@ async function run(v: Values) {
   // Artifacts go to a working directory, never into the source tree.
   const outDir = withTrailingSep(v.str("out-dir"));
   (await import("node:fs")).mkdirSync(outDir, { recursive: true });
-  let f16Bytes: Uint8Array | null = null;
+  // Each file is written the way a checkpoint is, streamed, and verified as read
+  // back from disk, so the demo checks the path real runs take.
   for (const quant of ["f16", "q8_0", "q4_0"] as const) {
-    const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant, name: "tinygemma3" });
-    if (quant === "f16") f16Bytes = bytes;
     const path = `${outDir}tinygemma3-${quant}.gguf`;
-    await writeFileBytes(path, bytes);
-    console.log(`\nWrote ${path}  (${(bytes.length / 1024).toFixed(1)} KiB)`);
-    verify(bytes, cfg, quant);
+    const n = await writeGGUFFile(
+      path,
+      gemma3.exportGGUF(model, tok.export(), cfg, { quant, name: "tinygemma3" }),
+    );
+    console.log(`\nWrote ${path}  (${(n / 1024).toFixed(1)} KiB)`);
+    verify(await readGGUFFile(path), cfg, quant);
   }
 
   // 6. Resume from the F16 checkpoint: rebuild model + tokenizer straight from
-  //    the GGUF, check every weight survived the round trip, and sample again.
-  const resumed = loadModelFromGGUF(f16Bytes!);
+  //    the GGUF file, check every weight survived the round trip, and sample again.
+  const resumed = await loadModelFromGGUFFile(`${outDir}tinygemma3-f16.gguf`);
   assertRoundTrip(model.params(), resumed.model.params());
   const text = await sample(gpu, resumed.model, resumed.tokenizer, "the cat", 20);
   console.log(`\nResumed from GGUF -> greedy sample: "${text}"`);
@@ -188,8 +190,7 @@ function assertRoundTrip(before: { data: Float32Array }[], after: { data: Float3
   console.log(`\nRound trip: all ${before.length} tensors reloaded within tolerance ✓`);
 }
 
-function verify(bytes: Uint8Array, cfg: ReturnType<typeof tinyGemma3Config>, quant: string) {
-  const g = readGGUF(bytes);
+function verify(g: GGUFFile, cfg: ReturnType<typeof tinyGemma3Config>, quant: string) {
   const arch = g.metadata.get("general.architecture");
   if (arch !== "gemma3") throw new Error(`arch mismatch: ${arch}`);
 

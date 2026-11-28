@@ -392,7 +392,7 @@ export const qwen3: Architecture<Qwen3Config> = {
       addMatrix(w, `${p}.ffn_up.weight`, L.up, q);
       addMatrix(w, `${p}.ffn_down.weight`, L.down, q);
     });
-    return w.build();
+    return w;
   },
 
   loadWeights(model: LanguageModel, g: GGUFFile) {
