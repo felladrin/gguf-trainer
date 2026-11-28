@@ -1,16 +1,22 @@
-// SIGINT during training saves a checkpoint and exits 2 (agents.md, "Contract").
+// A stop request during training saves a checkpoint and exits 2 (agents.md,
+// "Contract"), through either channel: SIGINT, or the stop file named by
+// GGUF_TRAINER_STOP_FILE, which is how the desktop app's Cancel asks.
 //
-// The desktop app's Cancel sends SIGINT. Before this was handled, SIGINT killed
-// the run at once, and a kill between the GGUF rename and the sidecar rename
-// left step-N weights beside an older step's optimizer state, with no
-// `[ckpt @ N]` line to say so. This trains a tiny model in a child process and
-// checks: one SIGINT finishes the step, prints the checkpoint line and exits 2;
-// the GGUF and the sidecar it leaves both load, and the sidecar holds the
-// optimizer state of step N, as a scheduled checkpoint's does; `--resume` from
-// that pair reads the sidecar and stops the same way; a LoRA run stops the
-// same way without a sidecar; a second SIGINT exits at once; and a stop that
-// lands on the last step finishes the run as usual and exits 0, since there is
-// nothing left to resume.
+// Before this was handled, SIGINT killed the run at once, and a kill between
+// the GGUF rename and the sidecar rename left step-N weights beside an older
+// step's optimizer state, with no `[ckpt @ N]` line to say so. Then Windows CI
+// showed that SIGINT cannot be sent there at all: a kill with SIGINT terminates
+// the child (code null, signal SIGINT), so the stop file exists.
+//
+// Each channel trains a tiny model in a child process and checks: one request
+// finishes the step, prints the checkpoint line and exits 2; the GGUF and the
+// sidecar it leaves both load, and the sidecar holds the optimizer state of
+// step N, as a scheduled checkpoint's does; `--resume` from that pair reads
+// the sidecar and stops the same way; a LoRA run stops the same way without a
+// sidecar; a second request exits at once; and a stop that lands on the last
+// step finishes the run as usual and exits 0, since there is nothing left to
+// resume. The SIGINT channel is skipped on Windows; the stop file runs on every
+// OS. A stop file that already exists when a run starts is refused.
 //
 // Without an adapter it prints SKIP; GGUF_TRAINER_REQUIRE_GPU=1 makes that a FAIL.
 //
@@ -34,6 +40,8 @@ interface Run {
   /** Resolves on the first stdout line that `pred` accepts. */
   waitFor(pred: (line: string) => boolean, what: string): Promise<string>;
   signal(sig: NodeJS.Signals): void;
+  /** Write `text` to this run's stop file (GGUF_TRAINER_STOP_FILE). */
+  request(text: string): void;
   /** `timedOut`: the watchdog killed it after CHILD_TIMEOUT_MS. */
   done: Promise<{ code: number | null; signal: string | null; timedOut: boolean }>;
 }
@@ -45,10 +53,14 @@ interface Run {
  */
 const CHILD_TIMEOUT_MS = 90_000;
 
+let runs = 0;
+
+/** Every run gets a stop file path of its own, as every app job does. */
 function cli(args: string[], env: Record<string, string> = {}): Run {
+  const stopFile = path.join(dir, `stop-${++runs}`);
   const child = spawn(process.execPath, ["--no-install", path.join(root, "cli.ts"), ...args], {
     cwd: dir,
-    env: { ...process.env, ...env },
+    env: { ...process.env, GGUF_TRAINER_STOP_FILE: stopFile, ...env },
   });
   const lines: string[] = [];
   let partial = "";
@@ -88,6 +100,7 @@ function cli(args: string[], env: Record<string, string> = {}): Run {
       });
     },
     signal: (sig) => child.kill(sig),
+    request: (text) => fs.writeFileSync(stopFile, text),
     done: new Promise((resolve) =>
       child.on("close", (code, signal) => {
         clearTimeout(watchdog);
@@ -111,38 +124,62 @@ const isStep = (l: string) => parseStepLine(l) !== null;
 const SHAPE = ["--hidden", "64", "--layers", "2", "--head-dim", "16", "--seq-len", "64"];
 const RUN = [...SHAPE, "--batch", "2", "--steps", "3000"];
 
-try {
-  const words = "the cat sat on the mat and the dog ran to the red ball in the park ".repeat(4000);
-  fs.writeFileSync(path.join(dir, "corpus.txt"), words);
-  const tok = cli(["tokenize", "--text", "corpus.txt", "--out", "data", "--vocab", "300"]);
-  const t = await tok.done;
-  if (t.code !== 0) throw new Error(`tokenize exited ${t.code}: ${tok.stderr}`);
+interface Channel {
+  name: string;
+  /** Prefixes this channel's output files, so the channels never share one. */
+  tag: string;
+  first(r: Run): void;
+  second(r: Run): void;
+  /** What the exit-at-once path prints for this channel. */
+  again: RegExp;
+}
 
-  console.log("one SIGINT: finish the step, write the checkpoint, exit 2");
-  const a = cli(["pretrain", "--data", "data.tokens", "--out", "a.gguf", ...RUN]);
+const SIGNAL: Channel = {
+  name: "SIGINT",
+  tag: "sig-",
+  first: (r) => r.signal("SIGINT"),
+  second: (r) => r.signal("SIGINT"),
+  again: /interrupted again/,
+};
+const STOP_FILE: Channel = {
+  name: "the stop file",
+  tag: "file-",
+  first: (r) => r.request("stop"),
+  second: (r) => r.request("now"),
+  again: /says now/,
+};
+
+/** Wait for a run's first step line; with no GPU adapter, SKIP the whole file (or FAIL). */
+async function firstStep(r: Run) {
   try {
-    await a.waitFor(isStep, "the first step line");
+    await r.waitFor(isStep, "the first step line");
   } catch (e) {
-    if (/no GPU adapter found/.test(a.stderr)) {
+    if (/no GPU adapter found/.test(r.stderr)) {
       if (process.env.GGUF_TRAINER_REQUIRE_GPU === "1") {
         throw new Error("no GPU adapter found, and GGUF_TRAINER_REQUIRE_GPU=1 forbids a SKIP");
       }
-      console.log("  SKIP pretrain SIGINT checks: no GPU adapter found");
+      console.log("  SKIP pretrain stop checks: no GPU adapter found");
       process.exit(0);
     }
     throw e;
   }
-  a.signal("SIGINT");
+}
+
+async function stopCases(ch: Channel) {
+  console.log(`${ch.name}, once: finish the step, write the checkpoint, exit 2`);
+  const a = cli(["pretrain", "--data", "data.tokens", "--out", `${ch.tag}a.gguf`, ...RUN]);
+  await firstStep(a);
+  ch.first(a);
   const ra = await a.done;
-  check(ra.code === 2, "exits 2 after one SIGINT", `code ${ra.code}, signal ${ra.signal}`);
+  check(ra.code === 2, "exits 2 after one request", `code ${ra.code}, signal ${ra.signal}`);
   check(/stopped on request/.test(a.stderr), "stderr says it stopped on request", a.stderr.trim());
   const ckpts = a.lines.map(parseCkptLine).filter((c) => c !== null);
   const last = ckpts.at(-1);
   check(last !== undefined, "prints a [ckpt @ N] line", `${ckpts.length} checkpoint line(s)`);
   const n = last!.step;
   check(n < 2999, "it stopped early", `checkpoint at step ${n} of 3000`);
-  const g = await readGGUFFileHeader(path.join(dir, "a.gguf"));
-  const opt = await readOptStateFile(path.join(dir, "a.gguf.optstate"));
+  const g = await readGGUFFileHeader(path.join(dir, `${ch.tag}a.gguf`));
+  const opt = await readOptStateFile(path.join(dir, `${ch.tag}a.gguf.optstate`));
   check(g.tensors.length > 0, "the GGUF loads", `${g.tensors.length} tensors`);
   check(opt.muonMomentum.length + opt.adamM.length > 0, "the sidecar loads", `adam t ${opt.adamT}`);
   // The pair's step, read from the sidecar. AdamW's t grows by one per loop
@@ -154,7 +191,7 @@ try {
     "the sidecar is the optimizer state of step N",
     `t ${opt.adamT}, N ${n}`,
   );
-  check(!fs.existsSync(path.join(dir, "a.gguf.tmp")), "no temp file is left behind");
+  check(!fs.existsSync(path.join(dir, `${ch.tag}a.gguf.tmp`)), "no temp file is left behind");
 
   console.log("--resume from that pair reads the sidecar and stops the same way");
   const b = cli([
@@ -162,15 +199,15 @@ try {
     "--data",
     "data.tokens",
     "--out",
-    "a.gguf",
+    `${ch.tag}a.gguf`,
     ...RUN,
     "--resume",
-    "a.gguf",
+    `${ch.tag}a.gguf`,
     "--start-step",
     String(n),
   ]);
   await b.waitFor(isStep, "the first resumed step line");
-  b.signal("SIGINT");
+  ch.first(b);
   const rb = await b.done;
   check(b.lines.some((l) => l.startsWith("Resumed optimizer state")), "the sidecar was read");
   check(rb.code === 2, "the resumed run stops the same way", `code ${rb.code}`);
@@ -181,42 +218,46 @@ try {
     "--data",
     "data.tokens",
     "--out",
-    "lora.gguf",
+    `${ch.tag}lora.gguf`,
     ...RUN,
     "--resume",
-    "a.gguf",
+    `${ch.tag}a.gguf`,
     "--lora-rank",
     "4",
   ]);
   await c.waitFor(isStep, "the first LoRA step line");
-  c.signal("SIGINT");
+  ch.first(c);
   const rc = await c.done;
   const lc = c.lines.map(parseCkptLine).filter((x) => x !== null).at(-1);
   check(rc.code === 2, "exits 2", `code ${rc.code}`);
   check(lc !== undefined && lc.optstateMB === null, "prints a checkpoint line with no sidecar");
-  check(fs.existsSync(path.join(dir, "lora.gguf")), "the GGUF is written");
-  check(!fs.existsSync(path.join(dir, "lora.gguf.optstate")), "no sidecar is written");
+  check(fs.existsSync(path.join(dir, `${ch.tag}lora.gguf`)), "the GGUF is written");
+  check(!fs.existsSync(path.join(dir, `${ch.tag}lora.gguf.optstate`)), "no sidecar is written");
 
-  console.log("a second SIGINT exits at once");
-  // Deterministic, not timed: the second SIGINT goes only after the child has
+  console.log(`${ch.name}, twice: the second request exits at once`);
+  // Deterministic, not timed: the second request goes only after the child has
   // printed that it handled the first (two signals sent back to back can merge
   // into one), and the test-only hold keeps the stop from reaching its
   // checkpoint, so the graceful path cannot finish before the second lands.
-  const d = cli(["pretrain", "--data", "data.tokens", "--out", "d.gguf", ...RUN], {
+  const d = cli(["pretrain", "--data", "data.tokens", "--out", `${ch.tag}d.gguf`, ...RUN], {
     GGUF_TRAINER_TEST_HOLD_STOP: "1",
   });
   await d.waitFor(isStep, "the first step line");
-  d.signal("SIGINT");
-  await d.waitFor(isStopLine, "the first SIGINT's acknowledgement");
-  d.signal("SIGINT");
+  ch.first(d);
+  await d.waitFor(isStopLine, "the first request's acknowledgement");
+  ch.second(d);
   const rd = await d.done;
   check(!rd.timedOut, "the child ended before the test's timeout");
   check(!/test hold expired/.test(d.stderr), "the test hold did not expire", d.stderr.trim());
   check(rd.code === 2, "exits 2", `code ${rd.code}, signal ${rd.signal}`);
-  check(/again/.test(d.stderr), "stderr says it exits at once", d.stderr.trim().split("\n").at(-1));
+  check(
+    ch.again.test(d.stderr),
+    "stderr says it exits at once",
+    d.stderr.trim().split("\n").at(-1),
+  );
 
-  console.log("a stop on the last step finishes the run: sample, final export, exit 0");
-  // Deterministic: the test-only start hold waits for the SIGINT before the
+  console.log(`${ch.name} on the last step: the run finishes, sample, final export, exit 0`);
+  // Deterministic: the test-only start hold waits for the request before the
   // first step, so the request is in place when the only step, the last one, ends.
   const e = cli(
     [
@@ -224,7 +265,7 @@ try {
       "--data",
       "data.tokens",
       "--out",
-      "e.gguf",
+      `${ch.tag}e.gguf`,
       ...SHAPE,
       "--batch",
       "2",
@@ -233,8 +274,8 @@ try {
     ],
     { GGUF_TRAINER_TEST_HOLD_START: "1" },
   );
-  await e.waitFor((l) => l.startsWith("test hold: waiting for SIGINT"), "the start hold");
-  e.signal("SIGINT");
+  await e.waitFor((l) => l.startsWith("test hold: waiting for a stop request"), "the start hold");
+  ch.first(e);
   const re = await e.done;
   const tail = `stdout: ${e.lines.slice(-3).join(" | ")}; stderr: ${e.stderr.trim()}`;
   check(!re.timedOut, "the child ended before the test's timeout");
@@ -248,12 +289,44 @@ try {
   );
   check(e.lines.includes("Sample:"), "prints the sample");
   check(
-    e.lines.some((l) => l.startsWith("Wrote e.gguf ")),
+    e.lines.some((l) => l.startsWith(`Wrote ${ch.tag}e.gguf `)),
     "writes the final export",
     e.lines.find((l) => l.startsWith("Wrote ")),
   );
-  check(fs.existsSync(path.join(dir, "e.gguf")), "the GGUF is on disk");
-  console.log("=== pretrain SIGINT checks passed ===");
+  check(fs.existsSync(path.join(dir, `${ch.tag}e.gguf`)), "the GGUF is on disk");
+}
+
+try {
+  const words = "the cat sat on the mat and the dog ran to the red ball in the park ".repeat(4000);
+  fs.writeFileSync(path.join(dir, "corpus.txt"), words);
+  const tok = cli(["tokenize", "--text", "corpus.txt", "--out", "data", "--vocab", "300"]);
+  const t = await tok.done;
+  if (t.code !== 0) throw new Error(`tokenize exited ${t.code}: ${tok.stderr}`);
+
+  if (process.platform === "win32") {
+    console.log(
+      "  SKIP the SIGINT channel: Windows has no signals between processes, and a kill with " +
+        "SIGINT terminates the child, so there is no SIGINT to handle. The stop file below is " +
+        "the channel there, as it is for the desktop app everywhere.",
+    );
+  } else await stopCases(SIGNAL);
+  await stopCases(STOP_FILE);
+
+  console.log("a stop file that already exists when the run starts is refused");
+  const leftover = path.join(dir, "stop-leftover");
+  fs.writeFileSync(leftover, "stop");
+  const f = cli(["pretrain", "--data", "data.tokens", "--out", "f.gguf", ...RUN], {
+    GGUF_TRAINER_STOP_FILE: leftover,
+  });
+  const rf = await f.done;
+  check(rf.code === 1, "exits 1, before any training", `code ${rf.code}`);
+  check(
+    /stop file .* already exists/.test(rf.code === 1 ? f.stderr : ""),
+    "and says why",
+    f.stderr.trim().split("\n").at(-1),
+  );
+  check(!f.lines.some(isStep), "no step ran");
+  console.log("=== pretrain stop checks passed ===");
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

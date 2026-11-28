@@ -50,20 +50,29 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
-  - SIGINT (Ctrl+C, or the desktop app's Cancel): a matching pair at the step it stopped on.
+  - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
+    step it stopped on.
   - SIGKILL or a power loss: the last completed pair, intact. A hard kill exactly between the
     two renames can still pair the new weights with the older momentum.
   - A `--lora-rank` run writes no sidecar, so it leaves the GGUF alone.
   - A kill before the first checkpoint leaves nothing.
-- **SIGINT stops a training run cleanly.** On the first Ctrl+C, `pretrain` and `finetune` print a
-  line that starts with `Stop requested`, finish the current step, write a checkpoint, print its
-  `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N` and the same
-  `--steps`. A stop that lands on the last step, or after it, finishes the run as usual
-  (sample, final export, exit 0): nothing is left to resume. A second Ctrl+C exits at once and keeps the last checkpoint that was fully written.
-  The desktop app's Cancel sends the first SIGINT, and Stop now sends the second. Quitting the
-  app also sends the first, and the next launch adopts a run that is still saving. The app
-  signals each job's whole process group; on Windows, which has no process groups, it signals
-  the job's own process only.
+- **A stop request ends a training run cleanly.** On the first request, `pretrain` and
+  `finetune` print a line that starts with `Stop requested`, finish the current step, write a
+  checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N`
+  and the same `--steps`. A stop that lands on the last step, or after it, finishes the run as
+  usual (sample, final export, exit 0): nothing is left to resume. A second request exits at once
+  and keeps the last checkpoint that was fully written. A request before training starts exits at
+  once, with nothing to save.
+- **Two ways to ask, the same meaning.** Ctrl+C (SIGINT) is one. The other works on every OS,
+  Windows included, where a process cannot send another one a signal: set
+  `GGUF_TRAINER_STOP_FILE=<path>` to a file that does not exist yet (one that exists is refused,
+  exit 1). Creating the file is the first request, and writing `now` into it is the second; the
+  run checks it every 250 ms. The desktop app gives every job a stop file in its run folder and
+  stops training runs only through it: Cancel creates it, Stop now writes `now`, and quitting the
+  app creates it too, after which the next launch adopts a run that is still saving. Other
+  commands have nothing to save and get SIGINT, as do runs an older version of the app started.
+  The app signals each job's whole process group; on Windows, which has no process groups, it
+  signals the job's own process only, and a SIGINT there ends the process at once.
 
 ## Invariants
 

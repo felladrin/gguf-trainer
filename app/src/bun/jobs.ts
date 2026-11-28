@@ -36,17 +36,20 @@ import {
   type LogLine,
   newJob,
   reduceJob,
+  savesOnStop,
   stopAcknowledged,
 } from "../shared/jobs.ts";
+import { STOP_FILE_ENV } from "../../../src/train/progress.ts";
 import { checkpointsFromLog, seriesFromLines } from "../shared/runs.ts";
 import type { CliSchema } from "../shared/schema.ts";
 
 /**
- * How long a cancelled job has to acknowledge SIGINT before SIGTERM. A training
- * run acknowledges it at once with the CLI's stop line and is then left alone,
- * however long its checkpoint takes: SIGTERM during that save is what would
- * tear the checkpoint pair. Only a job that never acknowledges (a command with
- * no checkpoint to save) is escalated.
+ * How long a cancelled job has to acknowledge its stop request before SIGTERM.
+ * A training run acknowledges it at once with the CLI's stop line and is then
+ * left alone, however long its checkpoint takes: SIGTERM during that save is
+ * what would tear the checkpoint pair. Only a job that never acknowledges (a
+ * command with no checkpoint to save, which SIGINT usually ends first) is
+ * escalated.
  */
 export const CANCEL_GRACE_MS = 120_000;
 /** How long after SIGTERM before SIGKILL. */
@@ -56,6 +59,8 @@ const GROUP_POLL_MS = 1000;
 /** How often a run adopted from an earlier session is checked for having ended. */
 export const ADOPTED_POLL_MS = 3000;
 const FLUSH_MS = 150;
+/** A job's stop file, in its run folder; its path goes to the job as STOP_FILE_ENV. */
+const STOP_FILE = "stop";
 
 /** What the runner needs from a child process: the part of Bun's Subprocess it uses. */
 export interface Child {
@@ -415,7 +420,7 @@ export class JobRunner {
       writeFileSync(err, "");
       proc = this.spawnChild(
         [process.execPath, "--no-install", this.opts.cli, s.command, ...s.argv],
-        { cwd: s.cwd, env: this.opts.env, out, err },
+        { cwd: s.cwd, env: { ...this.opts.env, [STOP_FILE_ENV]: this.stopPath(id) }, out, err },
       );
     } catch (e) {
       this.apply(id, { type: "spawn-failed", message: (e as Error).message, at: this.now() });
@@ -425,7 +430,7 @@ export class JobRunner {
     this.procs.set(id, proc);
     // Detached, so on POSIX the child leads a process group of its own pid.
     const pgid = process.platform === "win32" ? null : proc.pid;
-    this.apply(id, { type: "started", at: this.now(), pid: proc.pid, pgid });
+    this.apply(id, { type: "started", at: this.now(), pid: proc.pid, pgid, stopFile: true });
     this.tails.set(id, this.tailsFor(id));
     void proc.exited
       .then(() => {
@@ -478,11 +483,11 @@ export class JobRunner {
 
   /**
    * Cancel (and Stop, for a run adopted from an earlier session). The first
-   * press sends SIGINT: a training run acknowledges it with the CLI's stop
-   * line, finishes its step, writes a checkpoint and exits by itself, and is
-   * then left alone however long that takes. A second press after that
-   * acknowledgement sends SIGINT again, the CLI's exit-at-once path, which
-   * keeps the last checkpoint that was fully written. A job that never
+   * press asks the job to stop (see requestStop): a training run acknowledges
+   * it with the CLI's stop line, finishes its step, writes a checkpoint and
+   * exits by itself, and is then left alone however long that takes. A second
+   * press after that acknowledgement asks again, the CLI's exit-at-once path,
+   * which keeps the last checkpoint that was fully written. A job that never
    * acknowledges gets SIGTERM after CANCEL_GRACE_MS and SIGKILL after
    * KILL_GRACE_MS more. Every signal goes to the job's process group.
    */
@@ -497,15 +502,15 @@ export class JobRunner {
     if (s.status !== "running") return true;
     if (s.cancelRequested) {
       // Before the acknowledgement a second press is most likely a double
-      // click, and a second SIGINT would skip the checkpoint it asked for.
+      // click, and a second request would skip the checkpoint it asked for.
       if (stopAcknowledged(s) && !s.escalated) {
         this.apply(id, { type: "cancel-escalated", signal: "SIGINT", at: this.now() });
-        this.signal(id, "SIGINT");
+        this.requestStop(id, true);
       }
       return true;
     }
     this.apply(id, { type: "cancel-requested", at: this.now() });
-    this.signal(id, "SIGINT");
+    this.requestStop(id, false);
     const startedAt = s.startedAt;
     const same = () => {
       const now = this.jobs.get(id)!;
@@ -522,6 +527,32 @@ export class JobRunner {
       });
     });
     return true;
+  }
+
+  /**
+   * Ask a job to stop: to save and exit (`now` false), or to exit at once.
+   *
+   * A training run started with a stop file gets it written, on every OS, and
+   * no signal. On Windows a signal cannot be sent at all (a kill with SIGINT
+   * terminates the process, the torn checkpoint this exists to prevent), and on
+   * POSIX a SIGINT beside the file would count as the second request and skip
+   * the checkpoint. Every other job gets SIGINT: a command with nothing to save
+   * ends on it at once (on Windows the kill ends it), where a file it never
+   * reads would leave it running until the grace period. So does a training run
+   * an older version of the app started, which has no stop file to read.
+   */
+  private requestStop(id: string, now: boolean) {
+    const s = this.jobs.get(id)!;
+    if (s.stopFile && savesOnStop(s.command)) {
+      // Whole, never half-written: the CLI reads the file every 250 ms.
+      const tmp = `${this.stopPath(id)}.tmp`;
+      writeFileSync(tmp, now ? "now" : "stop");
+      renameSync(tmp, this.stopPath(id));
+    } else this.signal(id, "SIGINT");
+  }
+
+  private stopPath(id: string) {
+    return join(this.dir(id), STOP_FILE);
   }
 
   private signal(id: string, signal: Signal) {
@@ -576,7 +607,7 @@ export class JobRunner {
   }
 
   /**
-   * Quitting the app stops its jobs the way Cancel does, with SIGINT, so a
+   * Quitting the app stops its jobs the way Cancel does (requestStop), so a
    * training run saves a checkpoint instead of being cut off mid-write. The
    * runs are detached and finish that save after the app is gone; the next
    * launch adopts any that is still going (see load). Nothing starts after
@@ -596,7 +627,7 @@ export class JobRunner {
       const s = this.jobs.get(id)!;
       if (!s.cancelRequested) {
         this.apply(id, { type: "cancel-requested", at: this.now() }, false);
-        this.signal(id, "SIGINT");
+        this.requestStop(id, false);
       }
       this.note(id, "the app quit while it ran, and asked it to save a checkpoint and stop");
     }

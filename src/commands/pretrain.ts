@@ -20,6 +20,7 @@
 // projection, so pretraining spends every step pushing them down as never-correct
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
+import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
@@ -27,7 +28,13 @@ import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
 import { readFileText, writeFileBytes } from "../io.ts";
-import { formatCkptLine, formatMem, formatStepLine, STOP_LINE } from "../train/progress.ts";
+import {
+  formatCkptLine,
+  formatMem,
+  formatStepLine,
+  STOP_FILE_ENV,
+  STOP_LINE,
+} from "../train/progress.ts";
 import { crossEntropy, mulberry32, setCheckpointing } from "../model/autograd.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { Architecture, LanguageModel } from "../model/arch.ts";
@@ -279,6 +286,16 @@ export function stepCheckpointPath(outPath: string, step: number): string {
 }
 
 async function run(v: Values, mode: "pretrain" | "finetune") {
+  // From the start, so a request while the run still loads its data or its
+  // model ends it at once (nothing to save yet) rather than going unseen.
+  const stopFile = process.env[STOP_FILE_ENV] || undefined;
+  if (stopFile && existsSync(stopFile)) {
+    die(
+      `the stop file ${stopFile} (${STOP_FILE_ENV}) already exists, so this run would stop at ` +
+        `once. Remove it, or point ${STOP_FILE_ENV} at a path that does not exist yet.`,
+    );
+  }
+  const stop = watchStopRequests(stopFile);
   const inputPath = v.str("data");
   const resumeFlag = v.opt("resume");
   // A checkpoint knows its own architecture, so --resume decides and --arch only
@@ -683,16 +700,16 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const losses: number[] = [];
   let lastLoss = 0;
   const t0 = Date.now();
-  const stop = watchStopRequests();
+  stop.training = true;
   // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_START=1 to
   // have a stop request in place before the first step, which a one-step run
   // then meets on its last step. Bounded, so a regression fails the test instead
   // of hanging it. Inert without the variable; nothing else sets it.
   if (process.env.GGUF_TRAINER_TEST_HOLD_START === "1") {
-    console.log("test hold: waiting for SIGINT before the first step");
+    console.log("test hold: waiting for a stop request before the first step");
     const until = Date.now() + 60_000;
     while (!stop.requested) {
-      if (Date.now() > until) throw new Error("test hold expired: no SIGINT arrived");
+      if (Date.now() > until) throw new Error("test hold expired: no stop request arrived");
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
@@ -777,7 +794,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // have a resume retrain its last step and skip the sample and the export.
     console.log(
       `The run had already reached its last step (${steps - 1}), so it finishes as usual: ` +
-        `the sample and the final export, then exit 0. Press Ctrl+C again to exit at once.`,
+        `the sample and the final export, then exit 0. A second stop request exits at once.`,
     );
   }
   stop.trainingDone = true;
@@ -835,38 +852,74 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   console.log(`=== ${mode} complete ===`);
 }
 
+// STOP_FILE_ENV (progress.ts) names the stop file: a stop request that is not a
+// signal. Windows has no signals between processes (a kill with SIGINT there
+// terminates the process), and the desktop app stops training runs this way on
+// every OS.
+/** How often the stop file is checked: well inside one step, at the cost of one stat. */
+const STOP_POLL_MS = 250;
+
 /**
- * Turn SIGINT into a stop request. The first one asks the training loop to
- * finish its step and save a checkpoint (the desktop app's Cancel sends it); the
- * second exits at once, for a person at a terminal who means it. Exiting at once
- * cannot tear a checkpoint: the renames that publish one are synchronous, and
- * this handler only runs between event-loop turns. Exit code 2 either way: the
- * work started and did not finish.
+ * Turn SIGINT, or the stop file, into a stop request. The first asks the
+ * training loop to finish its step and save a checkpoint; the second (another
+ * Ctrl+C, or `now` in the file) exits at once, for someone who means it.
+ * Before training starts there is nothing to save, so a request then exits at
+ * once too. Exiting at once cannot tear a checkpoint: the renames that publish
+ * one are synchronous, and both the signal handler and the file check run only
+ * between event-loop turns. Exit code 2 either way: the work started and did
+ * not finish.
  */
-function watchStopRequests() {
+function watchStopRequests(stopFile: string | undefined) {
   const state = {
     requested: false,
+    /** The training loop is about to run, or runs: a request now saves a checkpoint. */
+    training: false,
     /** The step whose checkpoint was written after the request, if any. */
     savedAt: null as number | null,
     trainingDone: false,
     dispose: () => {},
   };
-  const onSigint = () => {
-    if (state.requested) {
-      console.error(
-        "error: interrupted again: exiting now. The last [ckpt @ N] line names the checkpoint on disk",
-      );
+  const exitNow = (why: string) => {
+    console.error(
+      `error: ${why}: exiting now. The last [ckpt @ N] line names the checkpoint on disk`,
+    );
+    process.exit(2);
+  };
+  const request = (again: string) => {
+    if (!state.training) {
+      console.error("error: stop requested before training started: exiting, nothing to save");
       process.exit(2);
     }
     state.requested = true;
     console.log(
       state.trainingDone
-        ? `${STOP_LINE}: training is done, finishing the final export. Press Ctrl+C again to exit at once.`
-        : `${STOP_LINE}: finishing this step and saving a checkpoint. Press Ctrl+C again to exit at once.`,
+        ? `${STOP_LINE}: training is done, finishing the final export. ${again}`
+        : `${STOP_LINE}: finishing this step and saving a checkpoint. ${again}`,
     );
   };
+  const onSigint = () =>
+    state.requested ? exitNow("interrupted again") : request("Press Ctrl+C again to exit at once.");
   process.on("SIGINT", onSigint);
-  state.dispose = () => process.off("SIGINT", onSigint);
+  let timer: ReturnType<typeof setInterval> | undefined;
+  if (stopFile) {
+    timer = setInterval(() => {
+      if (!existsSync(stopFile)) return;
+      let text = "";
+      try {
+        text = readFileSync(stopFile, "utf8");
+      } catch {
+        // It exists, so it is a request either way; only `now` needs the text.
+      }
+      if (text.trim() === "now") exitNow(`${stopFile} says now`);
+      else if (!state.requested) request(`Write "now" to ${stopFile} to exit at once.`);
+    }, STOP_POLL_MS);
+    // A check that never keeps the process alive once the work is done.
+    timer.unref();
+  }
+  state.dispose = () => {
+    process.off("SIGINT", onSigint);
+    clearInterval(timer);
+  };
   return state;
 }
 
@@ -1054,7 +1107,11 @@ checkpoint the same way a scheduled one is written, prints its [ckpt @ N] line a
 with code 2. Resume with --resume <out> --start-step N and the same --steps. A stop that
 lands on the last step, or after it, finishes the run as usual (sample, final export,
 exit 0), since nothing is left to resume. A second Ctrl+C exits at once and keeps the last
-checkpoint that was fully written.`;
+checkpoint that was fully written. Before training starts, a stop exits at once.
+
+The same works without a signal, on every OS (Windows has no signals between processes):
+set ${STOP_FILE_ENV}=<path> to a file that does not exist yet. Creating that file is the
+first Ctrl+C; writing "now" into it is the second. It is checked every 250 ms.`;
 
 export const pretrainCommand: Command = {
   name: "pretrain",

@@ -25,7 +25,7 @@ import { resumeArgv } from "../app/src/shared/runs.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
-import { formatCkptLine, formatStepLine, STOP_LINE } from "../src/train/progress.ts";
+import { formatCkptLine, formatStepLine, STOP_FILE_ENV, STOP_LINE } from "../src/train/progress.ts";
 
 let failures = 0;
 function check(what: string, ok: boolean, detail = ""): void {
@@ -47,6 +47,8 @@ class FakeChild implements Child {
     readonly argv: string[],
     private out: string,
     private err: string,
+    /** Its STOP_FILE_ENV, which the runner sets for every job. */
+    readonly stopFile: string,
   ) {
     this.exited = new Promise<void>((r) => (this.resolveExit = r));
   }
@@ -63,6 +65,10 @@ class FakeChild implements Child {
   }
   kill(signal: Signal) {
     this.signals.push(signal);
+  }
+  /** What its stop file holds: "" before any request, "stop", then "now". */
+  stop(): string {
+    return fs.existsSync(this.stopFile) ? fs.readFileSync(this.stopFile, "utf8") : "";
   }
 }
 
@@ -90,9 +96,9 @@ function fakeRunner(name: string, o: FakeOpts = {}) {
     workspace: () => path.join(tmp, name, "workspace"),
     onUpdate: () => {},
     onLines: () => {},
-    spawn: (argv, { out, err }) => {
+    spawn: (argv, { out, err, env }) => {
       if (o.throwFor?.(argv)) throw new Error("spawn refused");
-      const c = new FakeChild(spawned.length + 1, argv, out, err);
+      const c = new FakeChild(spawned.length + 1, argv, out, err, env[STOP_FILE_ENV]!);
       spawned.push(c);
       return c;
     },
@@ -160,26 +166,31 @@ try {
     runner.shutdown();
   }
 
-  console.log("cancel: SIGINT, then SIGTERM after the grace period, then SIGKILL");
+  console.log("cancel: the stop file, then SIGTERM after the grace period, then SIGKILL");
   {
-    const { runner, spawned, advance, job } = fakeRunner("cancel");
+    const { runner, runsDir, spawned, advance, job } = fakeRunner("cancel");
     const a = await runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
     const child = spawned[0];
     child.print(formatStepLine(10, 3, 1, 1, 100));
+    check(
+      "every job is told where its stop file is: in its run folder",
+      child.stopFile === path.join(runsDir, a.id, "stop") && child.stop() === "",
+      child.stopFile,
+    );
     runner.cancel(a.id);
     runner.cancel(a.id);
     check(
-      "one SIGINT, even when Cancel is pressed twice",
-      child.signals.join() === "SIGINT",
-      child.signals.join(),
+      "one stop request in the file and no signal, even when Cancel is pressed twice",
+      child.stop() === "stop" && child.signals.length === 0,
+      `file "${child.stop()}", signals ${child.signals.join() || "none"}`,
     );
     advance(CANCEL_GRACE_MS - 1);
-    check("nothing more before the grace period ends", child.signals.length === 1);
+    check("nothing more before the grace period ends", child.signals.length === 0);
     advance(1);
-    check("SIGTERM when it ends", child.signals.join() === "SIGINT,SIGTERM");
+    check("SIGTERM when it ends", child.signals.join() === "SIGTERM");
     check("the job records the fallback", job(a.id).escalated === "SIGTERM");
     advance(KILL_GRACE_MS);
-    check("SIGKILL after that", child.signals.join() === "SIGINT,SIGTERM,SIGKILL");
+    check("SIGKILL after that", child.signals.join() === "SIGTERM,SIGKILL");
     child.exit(null, "SIGKILL");
     await settle(() => job(a.id).status !== "running");
     check("the job is cancelled", job(a.id).status === "cancelled", job(a.id).status);
@@ -192,8 +203,8 @@ try {
     await settle(() => job(b.id).status !== "running");
     advance(CANCEL_GRACE_MS + KILL_GRACE_MS);
     check(
-      "a job that saves its checkpoint and exits 2 in time gets SIGINT only",
-      childB.signals.join() === "SIGINT" && job(b.id).escalated === null,
+      "a job that saves its checkpoint and exits 2 in time gets the stop request only",
+      childB.stop() === "stop" && childB.signals.length === 0 && job(b.id).escalated === null,
       childB.signals.join(),
     );
     check(
@@ -213,20 +224,20 @@ try {
     advance(60 * 60_000);
     check(
       "an acknowledged stop is never escalated, however long the save takes",
-      childC.signals.join() === "SIGINT" && job(c.id).escalated === null,
+      childC.signals.length === 0 && job(c.id).escalated === null,
       childC.signals.join(),
     );
     runner.cancel(c.id);
     check(
-      "a second press then sends SIGINT again, the CLI's exit-at-once path",
-      childC.signals.join() === "SIGINT,SIGINT" && job(c.id).escalated === "SIGINT",
-      childC.signals.join(),
+      "a second press then writes now, the CLI's exit-at-once path",
+      childC.stop() === "now" && childC.signals.length === 0 && job(c.id).escalated === "SIGINT",
+      `file "${childC.stop()}", signals ${childC.signals.join() || "none"}`,
     );
     runner.cancel(c.id);
     advance(CANCEL_GRACE_MS + KILL_GRACE_MS);
     check(
       "and nothing after that",
-      childC.signals.join() === "SIGINT,SIGINT",
+      childC.stop() === "now" && childC.signals.length === 0,
       childC.signals.join(),
     );
     childC.exit(2);
@@ -239,6 +250,18 @@ try {
     spawned[3].exit(0);
     await settle(() => job(q1.id).status !== "running");
     check("and does not start later", spawned.length === 4, `${spawned.length} spawns`);
+
+    // A command with nothing to save never reads the file, so it gets SIGINT,
+    // which ends it at once (on Windows the kill does).
+    const t = await runner.start("tokenize", ["--text", "a.txt", "--out", "a"]);
+    const childT = spawned[4];
+    runner.cancel(t.id);
+    check(
+      "a command with nothing to save gets SIGINT, not the file",
+      childT.signals.join() === "SIGINT" && childT.stop() === "",
+      `signals ${childT.signals.join()}, file "${childT.stop()}"`,
+    );
+    childT.exit(null, "SIGINT");
     runner.shutdown();
   }
 
@@ -249,9 +272,9 @@ try {
     const b = await runner.start("pretrain", ["--data", "a.tokens", "--out", "b.gguf"]);
     runner.shutdown();
     check(
-      "the running job gets SIGINT, the graceful save, not SIGTERM",
-      spawned[0].signals.join() === "SIGINT",
-      spawned[0].signals.join(),
+      "the running job gets the stop request, the graceful save, and no signal",
+      spawned[0].stop() === "stop" && spawned[0].signals.length === 0,
+      `file "${spawned[0].stop()}", signals ${spawned[0].signals.join() || "none"}`,
     );
     check(
       "and is still running: it finishes its save after the app is gone",
@@ -381,22 +404,23 @@ try {
     );
     runner.cancel(a.id);
     const sent = (p: number) => kills.filter((k) => k.pid === p).map((k) => k.signal).join();
+    const stopText = () => fs.readFileSync(path.join(next.runsDir, a.id, "stop"), "utf8");
     check(
-      "Stop sends SIGINT to its group",
-      sent(pid) === "SIGINT" && kills[0].pgid === (process.platform === "win32" ? null : pid),
-      sent(pid),
+      "Stop writes its stop file, and sends no signal",
+      stopText() === "stop" && sent(pid) === "",
+      `file "${stopText()}", signals ${sent(pid) || "none"}`,
     );
     advance(60 * 60_000);
     check(
-      "a training run is never escalated on a timer: its stop line cannot be read, and it always sends one",
-      sent(pid) === "SIGINT",
+      "a training run is never escalated on a timer: it always acknowledges a stop",
+      sent(pid) === "",
       sent(pid),
     );
     runner.cancel(a.id);
     check(
-      "a second Stop sends SIGINT again, to exit at once",
-      sent(pid) === "SIGINT,SIGINT",
-      sent(pid),
+      "a second Stop writes now, to exit at once",
+      stopText() === "now" && sent(pid) === "",
+      `file "${stopText()}", signals ${sent(pid) || "none"}`,
     );
     running = false;
     advance(ADOPTED_POLL_MS);
@@ -432,6 +456,27 @@ try {
       cpuNext.kills.map((k) => k.signal).join() === "SIGINT,SIGTERM",
     );
     cpuNext.runner.shutdown();
+
+    // A training run an older app version started has no stop file to read,
+    // so Stop signals it as that version did.
+    const old = fakeRunner("adopt-old");
+    const o = await old.runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    const opid = old.spawned[0].pid;
+    old.runner.shutdown();
+    const metaPath = path.join(old.runsDir, o.id, "meta.json");
+    const { stopFile: _, ...legacy } = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    fs.writeFileSync(metaPath, JSON.stringify(legacy));
+    // That version never wrote one; this session's quit just did.
+    fs.rmSync(path.join(old.runsDir, o.id, "stop"));
+    const oldNext = fakeRunner("adopt-old", { alive: (j) => j.pid === opid });
+    oldNext.runner.cancel(o.id);
+    check(
+      "a run with no stop file (an older app's) is stopped with SIGINT",
+      oldNext.kills.map((k) => k.signal).join() === "SIGINT" &&
+        !fs.existsSync(path.join(oldNext.runsDir, o.id, "stop")),
+      oldNext.kills.map((k) => k.signal).join(),
+    );
+    oldNext.runner.shutdown();
 
     const gone = fakeRunner("adopt", { alive: () => false });
     check(
@@ -598,18 +643,27 @@ process.exit(0);
   if (process.platform === "win32") {
     console.log("  SKIP the command-line check uses ps");
   } else {
-    // A stand-in for a training run that takes a while to save after SIGINT.
+    // A stand-in for a training run that takes a while to save after a stop
+    // request, which it reads from its stop file as the CLI does.
     const savingCli = path.join(tmp, "saving-cli.ts");
     fs.writeFileSync(
       savingCli,
-      `console.log("ready");
-process.on("SIGINT", () => {
+      `import { existsSync } from "node:fs";
+const stopFile = process.env.GGUF_TRAINER_STOP_FILE;
+const onStop = () => {
   console.log(${JSON.stringify(`${STOP_LINE}: finishing this step and saving a checkpoint.`)});
   setTimeout(() => {
     console.log(${JSON.stringify(ckpt(42))});
     process.exit(2);
   }, 1500);
-});
+};
+const poll = setInterval(() => {
+  if (existsSync(stopFile)) {
+    clearInterval(poll);
+    onStop();
+  }
+}, 20);
+console.log("ready");
 setInterval(() => {}, 1000);
 `,
     );
@@ -670,18 +724,18 @@ setInterval(() => {}, 1000);
   }
 
   console.log("a run's last checkpoint line, written after the app quit, sets the resume step");
-  if (process.platform === "win32") {
-    console.log("  SKIP the stand-in is stopped with a POSIX signal");
-  } else {
+  {
     // A stand-in for a training run: a checkpoint at step 100 while the app
-    // watches, then, after SIGINT, the stop line at once and the checkpoint at
-    // step 137 a moment later, long after the runner that started it is gone.
+    // watches, then, after the stop request the quit writes to its stop file,
+    // the stop line at once and the checkpoint at step 137 a moment later, long
+    // after the runner that started it is gone. No signal is involved, so this
+    // runs on Windows too.
     const lateCli = path.join(tmp, "late-cli.ts");
     fs.writeFileSync(
       lateCli,
-      `console.log(${JSON.stringify(formatStepLine(100, 3, 1, 1, 100))});
-console.log(${JSON.stringify(ckpt(100))});
-process.on("SIGINT", () => {
+      `import { existsSync } from "node:fs";
+const stopFile = process.env.GGUF_TRAINER_STOP_FILE;
+const onStop = () => {
   console.log(${JSON.stringify(`${STOP_LINE}: finishing this step and saving a checkpoint.`)});
   setTimeout(() => {
     console.log(${JSON.stringify(formatStepLine(137, 2.5, 1, 1, 100))});
@@ -689,7 +743,15 @@ process.on("SIGINT", () => {
     console.error("a warning on stderr after the quit");
     process.exit(2);
   }, 800);
-});
+};
+const poll = setInterval(() => {
+  if (existsSync(stopFile)) {
+    clearInterval(poll);
+    onStop();
+  }
+}, 20);
+console.log(${JSON.stringify(formatStepLine(100, 3, 1, 1, 100))});
+console.log(${JSON.stringify(ckpt(100))});
 setInterval(() => {}, 1000);
 `,
     );

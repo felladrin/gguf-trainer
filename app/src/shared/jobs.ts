@@ -40,14 +40,21 @@ export interface JobState {
   endedAt: number | null;
   cancelRequested: boolean;
   /**
-   * The signal a cancel added after its first SIGINT, or null: a second SIGINT
-   * when the person asked to stop at once, or SIGTERM and then SIGKILL when the
+   * What a cancel added after its first stop request, or null: "SIGINT" for the
+   * CLI's exit-at-once request when the person asked to stop at once (a second
+   * SIGINT, or `now` in the stop file), or SIGTERM and then SIGKILL when the
    * job never acknowledged the first. Optional, like every field below, because
    * runs saved before it existed lack it.
    */
   escalated?: "SIGINT" | "SIGTERM" | "SIGKILL" | null;
   /** The job printed the CLI's stop line: it is saving a checkpoint and will exit by itself. */
   stopAcknowledged?: boolean;
+  /**
+   * Started with a stop file (STOP_FILE_ENV), so a training run is stopped by
+   * writing that file rather than by a signal. Absent on runs an older version
+   * of the app started, which are still stopped with SIGINT.
+   */
+  stopFile?: boolean;
   /** The job's process, and its process group (null on Windows, which has none). */
   pid?: number | null;
   pgid?: number | null;
@@ -63,7 +70,7 @@ export interface JobState {
 }
 
 export type JobEvent =
-  | { type: "started"; at: number; pid: number; pgid: number | null }
+  | { type: "started"; at: number; pid: number; pgid: number | null; stopFile?: boolean }
   | { type: "line"; text: string; at: number }
   | { type: "cancel-requested"; at: number }
   | { type: "cancel-escalated"; signal: "SIGINT" | "SIGTERM" | "SIGKILL"; at: number }
@@ -105,7 +112,14 @@ export function reduceJob(s: JobState, e: JobEvent): JobState {
   switch (e.type) {
     case "started":
       if (s.status !== "queued") return s;
-      return { ...s, status: "running", startedAt: e.at, pid: e.pid, pgid: e.pgid };
+      return {
+        ...s,
+        status: "running",
+        startedAt: e.at,
+        pid: e.pid,
+        pgid: e.pgid,
+        stopFile: e.stopFile === true,
+      };
     case "line": {
       if (isStopLine(e.text)) return s.stopAcknowledged ? s : { ...s, stopAcknowledged: true };
       const step = parseStepLine(e.text);
@@ -168,20 +182,24 @@ export function jobsToStart(jobs: JobState[]): string[] {
   return ids;
 }
 
-/** The commands that answer SIGINT by saving a checkpoint and printing the CLI's stop line. */
-const SAVES_ON_SIGINT = new Set(["pretrain", "finetune"]);
+/**
+ * Whether a command answers a stop request (SIGINT, or its stop file) by saving
+ * a checkpoint and printing the CLI's stop line. Every other command has
+ * nothing to save and ends on SIGINT at once.
+ */
+export const savesOnStop = (command: string) => command === "pretrain" || command === "finetune";
 
 /**
  * Whether a stop request reached a job that is now saving a checkpoint and will
  * exit by itself, as its stop line in its output says. A run adopted from an
  * earlier session counts as acknowledged when it is a training run: the stop
- * line for a Stop pressed now can arrive only after the signal, and until it
+ * line for a Stop pressed now can arrive only after the request, and until it
  * does the timed escalation must not start, because once its training loop
- * runs a training run always acknowledges SIGINT, and before that SIGINT ends
+ * runs a training run always acknowledges a stop, and before that a stop ends
  * it at once with nothing to save.
  */
 export function stopAcknowledged(s: JobState): boolean {
-  return s.stopAcknowledged === true || (s.adopted === true && SAVES_ON_SIGINT.has(s.command));
+  return s.stopAcknowledged === true || (s.adopted === true && savesOnStop(s.command));
 }
 
 /**

@@ -91,7 +91,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     const active = r.status === "queued" || r.status === "running";
     const risk = stepsAtRisk(r);
     const p = progress(r);
-    // A training run answers Cancel (SIGINT) by saving a checkpoint at the
+    // A training run answers Cancel (its stop file) by saving a checkpoint at the
     // current step, says so with the CLI's stop line, and is left to finish
     // however long that takes; a second press (Stop now) makes it exit at once.
     // Steps are lost only then, or when a job that never acknowledged was

@@ -124,6 +124,14 @@ export function parseCkptLine(line: string): CkptLine | null {
  */
 export const STOP_LINE = "Stop requested";
 
+/**
+ * The environment variable naming a training run's stop file: the stop request
+ * that is not a signal, so it works on every OS. The file appearing is the first
+ * request (finish the step, save, exit 2); the file holding `now` is the second
+ * (exit at once). See pretrain's watchStopRequests.
+ */
+export const STOP_FILE_ENV = "GGUF_TRAINER_STOP_FILE";
+
 export function isStopLine(line: string): boolean {
   return line.startsWith(`${STOP_LINE}:`);
 }
