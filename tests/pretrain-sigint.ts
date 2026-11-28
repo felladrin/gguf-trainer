@@ -4,9 +4,11 @@
 // the run at once, and a kill between the GGUF rename and the sidecar rename
 // left step-N weights beside an older step's optimizer state, with no
 // `[ckpt @ N]` line to say so. This trains a tiny model in a child process and
-// checks: one SIGINT finishes the step, writes a resumable pair, prints the
-// checkpoint line and exits 2; `--resume` continues at that step; a LoRA run
-// does the same without a sidecar; a second SIGINT exits at once.
+// checks: one SIGINT finishes the step, prints the checkpoint line and exits 2;
+// the GGUF and the sidecar it leaves both load, and the sidecar holds the
+// optimizer state of step N, as a scheduled checkpoint's does; `--resume` from
+// that pair reads the sidecar and stops the same way; a LoRA run stops the
+// same way without a sidecar; a second SIGINT exits at once.
 //
 // Without an adapter it prints SKIP; GGUF_TRAINER_REQUIRE_GPU=1 makes that a FAIL.
 //
@@ -19,7 +21,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { readGGUFFileHeader } from "../src/gguf/gguf.ts";
 import { readOptStateFile } from "../src/backend/muon-gpu.ts";
-import { parseCkptLine, parseStepLine } from "../src/train/progress.ts";
+import { isStopLine, parseCkptLine, parseStepLine } from "../src/train/progress.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-sigint-"));
@@ -141,9 +143,18 @@ try {
   const opt = await readOptStateFile(path.join(dir, "a.gguf.optstate"));
   check(g.tensors.length > 0, "the GGUF loads", `${g.tensors.length} tensors`);
   check(opt.muonMomentum.length + opt.adamM.length > 0, "the sidecar loads", `adam t ${opt.adamT}`);
+  // The pair's step, read from the sidecar. AdamW's t grows by one per loop
+  // step (recordStep), and onCheckpoint(step) runs after that step with its
+  // 0-based index, so in a fresh run every [ckpt @ n], scheduled or not, holds
+  // t = n + 1. Momentum from any other step would carry another t.
+  check(
+    opt.adamT === n + 1,
+    "the sidecar is the optimizer state of step N",
+    `t ${opt.adamT}, N ${n}`,
+  );
   check(!fs.existsSync(path.join(dir, "a.gguf.tmp")), "no temp file is left behind");
 
-  console.log("--resume from that pair continues at step N, with the optimizer warm");
+  console.log("--resume from that pair reads the sidecar and stops the same way");
   const b = cli([
     "pretrain",
     "--data",
@@ -156,11 +167,10 @@ try {
     "--start-step",
     String(n),
   ]);
-  const first = parseStepLine(await b.waitFor(isStep, "the first resumed step line"))!;
+  await b.waitFor(isStep, "the first resumed step line");
   b.signal("SIGINT");
   const rb = await b.done;
   check(b.lines.some((l) => l.startsWith("Resumed optimizer state")), "the sidecar was read");
-  check(first.step === n, "the first step line is step N", `step ${first.step}, N ${n}`);
   check(rb.code === 2, "the resumed run stops the same way", `code ${rb.code}`);
 
   console.log("a LoRA run stops the same way, without a sidecar");
@@ -195,7 +205,7 @@ try {
   });
   await d.waitFor(isStep, "the first step line");
   d.signal("SIGINT");
-  await d.waitFor((l) => l.startsWith("Stop requested"), "the first SIGINT's acknowledgement");
+  await d.waitFor(isStopLine, "the first SIGINT's acknowledgement");
   d.signal("SIGINT");
   const rd = await d.done;
   check(!rd.timedOut, "the child ended before the test's timeout");

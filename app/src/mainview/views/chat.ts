@@ -67,9 +67,9 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
     if (job.status === "succeeded") {
       const { lines } = await rpc.request.getRunLog({ id: job.id, tail: 10_000 });
       t.output = lines.filter((l) => l.stream === "out").map((l) => l.text).join("\n");
-    } else if (job.status === "failed" || job.status === "cancelled") {
+    } else if (job.status === "failed" || job.status === "cancelled" || job.status === "ended") {
       t.error = `The run ${
-        job.status === "cancelled" ? "was cancelled" : "failed"
+        job.status === "cancelled" ? "was cancelled" : job.status === "ended" ? "ended" : "failed"
       }. Open it to see why.`;
     } else return;
     renderTurns();

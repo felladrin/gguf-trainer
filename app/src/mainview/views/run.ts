@@ -2,7 +2,7 @@
 // actions that start it again.
 
 import { displayCommand } from "../../shared/argv.ts";
-import { type JobState, stepsAtRisk } from "../../shared/jobs.ts";
+import { type JobState, stepsAtRisk, stopAcknowledged } from "../../shared/jobs.ts";
 import type { LogLine } from "../../shared/rpc.ts";
 import { argvToValues, type Checkpoint, flagValue, resumeArgv } from "../../shared/runs.ts";
 import { parseCkptLine, parseStepLine } from "../../../../src/train/progress.ts";
@@ -25,6 +25,8 @@ export function statusText(r: JobState): string {
   }
   if (r.status === "failed" && r.signal) return `failed (stopped by ${r.signal})`;
   if (r.status === "queued") return r.gpu ? "waiting for the GPU" : "queued";
+  if (r.status === "ended") return "ended (outcome unknown, see its files)";
+  if (r.status === "running" && r.adopted) return "still running from a previous session";
   return r.status;
 }
 
@@ -89,26 +91,37 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     const active = r.status === "queued" || r.status === "running";
     const risk = stepsAtRisk(r);
     const p = progress(r);
+    // A training run answers Cancel (SIGINT) by saving a checkpoint at the
+    // current step, says so with the CLI's stop line, and is left to finish
+    // however long that takes; a second press (Stop now) makes it exit at once.
+    // Steps are lost only then, or when a job that never acknowledged was
+    // ended with SIGTERM.
+    const acked = stopAcknowledged(r);
+    const canPress = !r.cancelRequested || (acked && !r.escalated);
     const cancel = button(
-      r.cancelRequested ? "Stopping…" : "Cancel",
+      !r.cancelRequested ? (r.adopted ? "Stop" : "Cancel") : canPress ? "Stop now" : "Stopping…",
       () => void rpc.request.cancelJob({ id: r.id }),
       "button danger",
     );
-    cancel.disabled = r.cancelRequested;
-    // A run that prints step lines is a training run, and it answers Cancel
-    // (SIGINT) by saving a checkpoint at the current step. Steps are only lost
-    // when it did not stop in time and the cancel fell back to SIGTERM.
-    const riskText = risk === null
+    cancel.disabled = !canPress;
+    const lost = !risk
       ? ""
-      : r.escalated
-      ? `It did not stop in time and was ended with ${r.escalated}: ${risk} step${
-        risk === 1 ? "" : "s"
-      } since ${r.lastCkpt ? `the checkpoint at step ${r.lastCkpt.step}` : "the start"} ${
-        risk === 1 ? "is" : "are"
-      } lost.`
+      : ` ${risk} step${risk === 1 ? "" : "s"} since ${
+        r.lastCkpt ? `the checkpoint at step ${r.lastCkpt.step}` : "the start"
+      } ${risk === 1 ? "is" : "are"} lost.`;
+    const riskText = r.escalated === "SIGTERM" || r.escalated === "SIGKILL"
+      ? `It did not answer Cancel in time and was ended with ${r.escalated}.${lost}`
+      : r.escalated === "SIGINT"
+      ? `Stopping at once, keeping the last checkpoint that was fully written.${lost}`
+      : r.cancelRequested && acked
+      ? "Saving a checkpoint at the current step, then it stops. On a big model this can take minutes. Stop now ends it at once and keeps the last checkpoint that was fully written."
       : r.cancelRequested
-      ? "Stopping: finishing this step and saving a checkpoint."
-      : "Cancel saves a checkpoint at the current step before it stops.";
+      ? risk === null
+        ? "Stopping."
+        : "Stopping: asking it to finish this step and save a checkpoint."
+      : risk !== null || (r.adopted && acked)
+      ? `${r.adopted ? "Stop" : "Cancel"} saves a checkpoint at the current step before it stops.`
+      : "";
     head.replaceChildren(...kids(
       el(
         "div",
@@ -168,7 +181,10 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     const cmd = state.schema?.commands.find((c) => c.name === r.command);
     const ended = r.status !== "queued" && r.status !== "running";
     const items: HTMLElement[] = [];
-    if (TRAINS.has(r.command) && (r.status === "cancelled" || r.status === "failed")) {
+    if (
+      TRAINS.has(r.command) &&
+      (r.status === "cancelled" || r.status === "failed" || r.status === "ended")
+    ) {
       const plan = resumeArgv(r.command, r.argv, r.lastCkpt?.step ?? null);
       const b = button("Resume from the last checkpoint", async () => {
         if (!plan.ok) return;

@@ -11,6 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  ADOPTED_POLL_MS,
   CANCEL_GRACE_MS,
   type Child,
   JobRunner,
@@ -22,7 +23,7 @@ import { type JobState, newJob } from "../app/src/shared/jobs.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
-import { formatCkptLine, formatStepLine } from "../src/train/progress.ts";
+import { formatCkptLine, formatStepLine, STOP_LINE } from "../src/train/progress.ts";
 
 let failures = 0;
 function check(what: string, ok: boolean, detail = ""): void {
@@ -65,9 +66,17 @@ class FakeChild implements Child {
 }
 
 /** A runner over a fresh runs folder, with a fake spawn, signals and clock. */
-function fakeRunner(name: string, throwFor: (argv: string[]) => boolean = () => false) {
+interface FakeOpts {
+  throwFor?: (argv: string[]) => boolean;
+  /** Which runs recorded by an earlier session are still alive. Default: none. */
+  alive?: (job: JobState) => boolean;
+}
+
+function fakeRunner(name: string, o: FakeOpts = {}) {
   const runsDir = path.join(tmp, name, "runs");
   const spawned: FakeChild[] = [];
+  /** Every signal sent, by pid: also the ones to runs this runner did not spawn. */
+  const kills: { pid: number; pgid: number | null; signal: Signal }[] = [];
   let clock = 1_000_000;
   const timers: { at: number; fn: () => void }[] = [];
   const runner = new JobRunner({
@@ -79,12 +88,16 @@ function fakeRunner(name: string, throwFor: (argv: string[]) => boolean = () => 
     onUpdate: () => {},
     onLines: () => {},
     spawn: (argv) => {
-      if (throwFor(argv)) throw new Error("spawn refused");
+      if (o.throwFor?.(argv)) throw new Error("spawn refused");
       const c = new FakeChild(spawned.length + 1, argv);
       spawned.push(c);
       return c;
     },
-    kill: (child, signal) => (child as FakeChild).kill(signal),
+    kill: (pid, pgid, signal) => {
+      kills.push({ pid, pgid, signal });
+      spawned.find((c) => c.pid === pid)?.kill(signal);
+    },
+    alive: o.alive ?? (() => false),
     now: () => clock,
     after: (ms, fn) => void timers.push({ at: clock + ms, fn }),
   });
@@ -101,7 +114,7 @@ function fakeRunner(name: string, throwFor: (argv: string[]) => boolean = () => 
     clock = end;
   };
   const job = (id: string) => runner.list().find((j) => j.id === id)!;
-  return { runner, runsDir, spawned, advance, job };
+  return { runner, runsDir, spawned, kills, advance, job };
 }
 
 /** Let the stream pumps and exit handlers run. */
@@ -184,13 +197,43 @@ try {
         job(b.id).lastCkpt?.step === 12,
     );
 
+    console.log("cancel after the stop line: no timer, and a second press stops at once");
+    const c = await runner.start("pretrain", ["--data", "a.tokens", "--out", "e.gguf"]);
+    const childC = spawned[2];
+    childC.print(formatStepLine(20, 3, 1, 1, 100));
+    runner.cancel(c.id);
+    childC.print(`${STOP_LINE}: finishing this step and saving a checkpoint.`);
+    await settle(() => job(c.id).stopAcknowledged === true);
+    check("the job records the acknowledgement", job(c.id).stopAcknowledged === true);
+    advance(60 * 60_000);
+    check(
+      "an acknowledged stop is never escalated, however long the save takes",
+      childC.signals.join() === "SIGINT" && job(c.id).escalated === null,
+      childC.signals.join(),
+    );
+    runner.cancel(c.id);
+    check(
+      "a second press then sends SIGINT again, the CLI's exit-at-once path",
+      childC.signals.join() === "SIGINT,SIGINT" && job(c.id).escalated === "SIGINT",
+      childC.signals.join(),
+    );
+    runner.cancel(c.id);
+    advance(CANCEL_GRACE_MS + KILL_GRACE_MS);
+    check(
+      "and nothing after that",
+      childC.signals.join() === "SIGINT,SIGINT",
+      childC.signals.join(),
+    );
+    childC.exit(2);
+    await settle(() => job(c.id).status !== "running");
+
     const q1 = await runner.start("pretrain", ["--data", "a.tokens", "--out", "c.gguf"]);
     const q2 = await runner.start("pretrain", ["--data", "a.tokens", "--out", "d.gguf"]);
     runner.cancel(q2.id);
     check("a queued job cancels without a spawn", job(q2.id).status === "cancelled");
-    spawned[2].exit(0);
+    spawned[3].exit(0);
     await settle(() => job(q1.id).status !== "running");
-    check("and does not start later", spawned.length === 3, `${spawned.length} spawns`);
+    check("and does not start later", spawned.length === 4, `${spawned.length} spawns`);
     runner.shutdown();
   }
 
@@ -200,22 +243,32 @@ try {
     const a = await runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
     const b = await runner.start("pretrain", ["--data", "a.tokens", "--out", "b.gguf"]);
     runner.shutdown();
-    check("the running job gets SIGTERM", spawned[0].signals.join() === "SIGTERM");
+    check(
+      "the running job gets SIGINT, the graceful save, not SIGTERM",
+      spawned[0].signals.join() === "SIGINT",
+      spawned[0].signals.join(),
+    );
+    check(
+      "and is still running: it finishes its save after the app is gone",
+      job(a.id).status === "running" && /quit while it ran/.test(job(a.id).note ?? ""),
+      `${job(a.id).status}: ${job(a.id).note}`,
+    );
     check(
       "the queued job is cancelled, with a note",
       job(b.id).status === "cancelled" && /quit before it started/.test(job(b.id).note ?? ""),
       `${job(b.id).status}: ${job(b.id).note}`,
     );
-    spawned[0].exit(null, "SIGTERM");
-    await settle(() => false);
+    spawned[0].exit(2);
+    await settle(() => job(a.id).status !== "running");
     check(
       "the exit of the running job starts nothing",
       spawned.length === 1,
       `${spawned.length} spawns`,
     );
     check(
-      "the running job is recorded as ended by the quit",
-      /quit while it ran/.test(job(a.id).note ?? ""),
+      "if it exits before the app does, its outcome is recorded",
+      job(a.id).status === "cancelled" && job(a.id).exitCode === 2,
+      `${job(a.id).status}, exit ${job(a.id).exitCode}`,
     );
     let refused = false;
     await runner.start("tokenize", ["--text", "a.txt", "--out", "a"]).catch(() => (refused = true));
@@ -224,7 +277,9 @@ try {
 
   console.log("a spawn that throws does not make the scheduler start a job twice");
   {
-    const { runner, spawned, job } = fakeRunner("reentry", (argv) => argv.includes("bad"));
+    const { runner, spawned, job } = fakeRunner("reentry", {
+      throwFor: (argv) => argv.includes("bad"),
+    });
     // Two CPU jobs queued for the same scheduling pass. start() schedules each
     // job as it is added, so the public calls do not build this queue today;
     // the guard is for the first path that does, so the test builds it.
@@ -273,6 +328,7 @@ try {
       spawn: () => {
         throw new Error("nothing should start on reload");
       },
+      alive: () => false,
     });
     const ra = again.list().find((j) => j.id === a.id)!;
     const rb = again.list().find((j) => j.id === b.id)!;
@@ -287,8 +343,98 @@ try {
       `${rb.status}: ${rb.note}`,
     );
     check("its log reloads", again.log(a.id, 10).total === 2, `${again.log(a.id, 10).total} lines`);
+    const meta = JSON.parse(fs.readFileSync(path.join(runsDir, b.id, "meta.json"), "utf8"));
+    check(
+      "meta.json records the process and its group",
+      meta.pid === spawned[1].pid && meta.pgid === (process.platform === "win32" ? null : meta.pid),
+      `pid ${meta.pid}, pgid ${meta.pgid}`,
+    );
     again.shutdown();
     runner.shutdown();
+  }
+
+  console.log("a run still alive from an earlier session is adopted");
+  {
+    const first = fakeRunner("adopt");
+    const a = await first.runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    const pid = first.spawned[0].pid;
+    first.runner.shutdown(); // the app quits; the run keeps saving, detached
+    let running = true;
+    const next = fakeRunner("adopt", { alive: (j) => j.pid === pid && running });
+    const { runner, kills, advance, job } = next;
+    check(
+      "it shows as still running from a previous session",
+      job(a.id).status === "running" && job(a.id).adopted === true &&
+        job(a.id).note === "still running from a previous session",
+      `${job(a.id).status}: ${job(a.id).note}`,
+    );
+    const g = await runner.start("pretrain", ["--data", "a.tokens", "--out", "b.gguf"]);
+    check("it holds the GPU: a new GPU job waits", job(g.id).status === "queued");
+    check(
+      "the earlier session's cancel is cleared, so Stop is offered",
+      job(a.id).cancelRequested === false,
+    );
+    runner.cancel(a.id);
+    const sent = (p: number) => kills.filter((k) => k.pid === p).map((k) => k.signal).join();
+    check(
+      "Stop sends SIGINT to its group",
+      sent(pid) === "SIGINT" && kills[0].pgid === (process.platform === "win32" ? null : pid),
+      sent(pid),
+    );
+    advance(60 * 60_000);
+    check(
+      "a training run is never escalated on a timer: its stop line cannot be read, and it always sends one",
+      sent(pid) === "SIGINT",
+      sent(pid),
+    );
+    runner.cancel(a.id);
+    check(
+      "a second Stop sends SIGINT again, to exit at once",
+      sent(pid) === "SIGINT,SIGINT",
+      sent(pid),
+    );
+    running = false;
+    advance(ADOPTED_POLL_MS);
+    check(
+      "once its process is gone it is ended, outcome unknown",
+      job(a.id).status === "ended" && job(a.id).note === "ended (outcome unknown, see its files)",
+      `${job(a.id).status}: ${job(a.id).note}`,
+    );
+    check("the waiting GPU job then starts", job(g.id).status === "running", job(g.id).status);
+    runner.shutdown();
+
+    // A command with no checkpoint to save never acknowledges, so it keeps the
+    // timed escalation, adopted or not.
+    const cpu = fakeRunner("adopt-cpu");
+    const t = await cpu.runner.start("tokenize", ["--text", "a.txt", "--out", "a"]);
+    const tpid = cpu.spawned[0].pid;
+    cpu.runner.shutdown();
+    let tRunning = true;
+    const cpuNext = fakeRunner("adopt-cpu", { alive: (j) => j.pid === tpid && tRunning });
+    cpuNext.runner.cancel(t.id);
+    cpuNext.advance(CANCEL_GRACE_MS);
+    const tSent = cpuNext.kills.map((k) => k.signal).join();
+    check(
+      "an adopted non-training run gets SIGTERM after the grace period",
+      tSent === "SIGINT,SIGTERM",
+      tSent,
+    );
+    tRunning = false;
+    cpuNext.advance(ADOPTED_POLL_MS);
+    cpuNext.advance(KILL_GRACE_MS);
+    check(
+      "and no SIGKILL once it is gone",
+      cpuNext.kills.map((k) => k.signal).join() === "SIGINT,SIGTERM",
+    );
+    cpuNext.runner.shutdown();
+
+    const gone = fakeRunner("adopt", { alive: () => false });
+    check(
+      "a run whose process is gone is failed, as before",
+      gone.job(g.id).status === "failed" && /app closed/.test(gone.job(g.id).note ?? ""),
+      `${gone.job(g.id).status}: ${gone.job(g.id).note}`,
+    );
+    gone.runner.shutdown();
   }
 
   console.log("a real cancel reaches the job's own children (process group)");
@@ -345,6 +491,70 @@ await Bun.sleep(60_000);
     );
     check("its child is gone too", !alive);
     runner.shutdown();
+  }
+
+  console.log("a real run the app quit on is adopted by the next session, then ends");
+  if (process.platform === "win32") {
+    console.log("  SKIP the command-line check uses ps");
+  } else {
+    // A stand-in for a training run that takes a while to save after SIGINT.
+    const savingCli = path.join(tmp, "saving-cli.ts");
+    fs.writeFileSync(
+      savingCli,
+      `console.log("ready");
+process.on("SIGINT", () => setTimeout(() => process.exit(2), 1500));
+setInterval(() => {}, 1000);
+`,
+    );
+    const runsDir = path.join(tmp, "real-adopt", "runs");
+    const mk = () =>
+      new JobRunner({
+        runsDir,
+        cli: savingCli,
+        env: { PATH: "/usr/bin:/bin" },
+        schema: async () => SCHEMA,
+        workspace: () => path.join(tmp, "real-adopt", "workspace"),
+        onUpdate: () => {},
+        onLines: () => {},
+      });
+    const first = mk();
+    const j = await first.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    for (let i = 0; i < 400 && first.log(j.id, 5).total === 0; i++) await Bun.sleep(25);
+    first.shutdown();
+    // The same records, read by an app whose CLI is elsewhere: the pid is alive,
+    // but its command line is not this app's CLI, so it must not be adopted.
+    const copy = path.join(tmp, "real-adopt", "runs-copy");
+    fs.cpSync(runsDir, copy, { recursive: true });
+    const stranger = new JobRunner({
+      runsDir: copy,
+      cli: path.join(tmp, "elsewhere", "cli.ts"),
+      env: {},
+      schema: async () => SCHEMA,
+      workspace: () => tmp,
+      onUpdate: () => {},
+      onLines: () => {},
+    });
+    const seen = stranger.list().find((x) => x.id === j.id)!;
+    check(
+      "a live pid whose command line is another program's is not adopted",
+      seen.status === "failed" && !seen.adopted,
+      `${seen.status}: ${seen.note}`,
+    );
+    stranger.shutdown();
+    const next = mk();
+    const get = () => next.list().find((x) => x.id === j.id)!;
+    check(
+      "the live process is recognized as this run, by its command line",
+      get().status === "running" && get().adopted === true,
+      `${get().status}: ${get().note}`,
+    );
+    for (let i = 0; i < 400 && get().status === "running"; i++) await Bun.sleep(25);
+    check(
+      "it ends as outcome unknown once the process exits",
+      get().status === "ended",
+      `${get().status}: ${get().note}`,
+    );
+    next.shutdown();
   }
 
   console.log("the login-shell PATH lookup returns on time");

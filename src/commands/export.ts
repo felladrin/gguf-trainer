@@ -16,7 +16,7 @@
 // training.
 
 import { readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
-import { copyFileSync, existsSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { withTrailingSep } from "../io.ts";
 import { modelFromGGUF } from "../export/load-gguf.ts";
@@ -96,6 +96,17 @@ async function run(v: Values) {
    * the other quants, so an export that dies in between leaves no mismatch.
    */
   function settleSidecar(target: string) {
+    // The F32 output can be the input itself: a downloaded release re-exported
+    // in place for its quants (the default --quants include f32, and --out-dir
+    // defaults to the input's folder). Its tensor bytes were just checked equal
+    // to the source's, so the sidecar beside it still belongs to it.
+    if (
+      existsSync(target) && existsSync(sidecar) &&
+      realpathSync.native(target) === realpathSync.native(sidecar)
+    ) {
+      console.log(`  ${basename(target)} kept: it is the source model's own optimizer state`);
+      return;
+    }
     if (v.bool("copy-optstate")) {
       // Temp then rename, like every checkpoint write: an interrupted copy must
       // not leave a truncated sidecar that a resume would accept.

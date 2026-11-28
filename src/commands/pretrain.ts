@@ -27,7 +27,7 @@ import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
 import { readFileText, writeFileBytes } from "../io.ts";
-import { formatCkptLine, formatMem, formatStepLine } from "../train/progress.ts";
+import { formatCkptLine, formatMem, formatStepLine, STOP_LINE } from "../train/progress.ts";
 import { crossEntropy, mulberry32, setCheckpointing } from "../model/autograd.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { Architecture, LanguageModel } from "../model/arch.ts";
@@ -840,8 +840,8 @@ function watchStopRequests() {
     state.requested = true;
     console.log(
       state.trainingDone
-        ? "Stop requested: training is done, finishing the final export. Press Ctrl+C again to exit at once."
-        : "Stop requested: finishing this step and saving a checkpoint. Press Ctrl+C again to exit at once.",
+        ? `${STOP_LINE}: training is done, finishing the final export. Press Ctrl+C again to exit at once.`
+        : `${STOP_LINE}: finishing this step and saving a checkpoint. Press Ctrl+C again to exit at once.`,
     );
   };
   process.on("SIGINT", onSigint);

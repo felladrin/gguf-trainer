@@ -115,3 +115,15 @@ export function parseCkptLine(line: string): CkptLine | null {
     stateMB: Number(m[10]),
   };
 }
+
+/**
+ * The first word of the line `pretrain` and `finetune` print when SIGINT asks
+ * them to stop: the run is now saving a checkpoint and will exit by itself.
+ * The desktop app reads it to tell a run that is saving from one that never
+ * answered, and only escalates the cancel for the second kind.
+ */
+export const STOP_LINE = "Stop requested";
+
+export function isStopLine(line: string): boolean {
+  return line.startsWith(`${STOP_LINE}:`);
+}

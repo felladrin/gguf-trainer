@@ -48,13 +48,21 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file.
-- **Checkpoints are atomic.** Both files are written to temp files first and then renamed
-  together, so an interrupted run always leaves a loadable GGUF plus the `.optstate` sidecar of
-  the same step.
-- **SIGINT stops a training run cleanly.** On the first Ctrl+C, `pretrain` and `finetune` finish
-  the current step, write a checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with
-  `--resume <out> --start-step N` and the same `--steps`. A second Ctrl+C exits at once and keeps
-  the last checkpoint that was fully written. The desktop app's Cancel sends the first one.
+- **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
+  a temp file, and the two renames run back to back. What an interruption leaves:
+  - SIGINT (Ctrl+C, or the desktop app's Cancel): a matching pair at the step it stopped on.
+  - SIGKILL or a power loss: the last completed pair, intact. A hard kill exactly between the
+    two renames can still pair the new weights with the older momentum.
+  - A `--lora-rank` run writes no sidecar, so it leaves the GGUF alone.
+  - A kill before the first checkpoint leaves nothing.
+- **SIGINT stops a training run cleanly.** On the first Ctrl+C, `pretrain` and `finetune` print a
+  line that starts with `Stop requested`, finish the current step, write a checkpoint, print its
+  `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N` and the same
+  `--steps`. A second Ctrl+C exits at once and keeps the last checkpoint that was fully written.
+  The desktop app's Cancel sends the first SIGINT, and Stop now sends the second. Quitting the
+  app also sends the first, and the next launch adopts a run that is still saving. The app
+  signals each job's whole process group; on Windows, which has no process groups, it signals
+  the job's own process only.
 
 ## Invariants
 

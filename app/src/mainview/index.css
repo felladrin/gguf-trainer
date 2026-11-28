@@ -753,6 +753,12 @@ details.more > .fields {
   font-size: 13px;
 }
 
+/* The long text beside it takes the squeeze, not the two-word label. */
+.cancel-row .button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .chart {
   margin: 0;
   padding: var(--s2);

@@ -175,6 +175,28 @@ try {
     );
     check("and says so", r.out.includes("Removed Rel.F32.gguf.optstate"), r.out.trim());
   }
+  {
+    // A downloaded release, re-exported in place for its quants: the default
+    // --quants include f32 and --out-dir defaults to the input's folder, so the
+    // F32 output IS the input, and its sidecar belongs to it.
+    const base = path.join(dir, "base");
+    fs.mkdirSync(base);
+    const model = path.join(base, "X.F32.gguf");
+    fs.copyFileSync(plain, model);
+    fs.writeFileSync(`${model}.optstate`, optBytes);
+    const r = cli("export", "--model", model, "--name", "X");
+    check(
+      "re-exporting a release in place keeps its own sidecar, byte for byte",
+      r.code === 0 && fs.existsSync(`${model}.optstate`) &&
+        Buffer.compare(fs.readFileSync(`${model}.optstate`), Buffer.from(optBytes)) === 0,
+      r.err.trim() || r.out.trim().split("\n").at(-1),
+    );
+    check(
+      "and does not call it stale",
+      !/Removed|stale/.test(r.out),
+      r.out.trim().split("\n").at(-1),
+    );
+  }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

@@ -168,7 +168,7 @@ console.log("\n=== job state ===");
 const job = (id: string, gpu: boolean, queuedAt: number): JobState =>
   newJob({ id, command: "x", argv: [], gpu, cwd: "/", paths: [], queuedAt });
 {
-  let s = reduceJob(job("a", true, 1), { type: "started", at: 10 });
+  let s = reduceJob(job("a", true, 1), { type: "started", at: 10, pid: 1, pgid: 1 });
   const mem = { pool: 1e6, state: 1e6, total: 2e6 };
   for (
     const line of [
@@ -210,7 +210,7 @@ const job = (id: string, gpu: boolean, queuedAt: number): JobState =>
   );
 }
 {
-  const fresh = reduceJob(job("b", false, 1), { type: "started", at: 1 });
+  const fresh = reduceJob(job("b", false, 1), { type: "started", at: 1, pid: 1, pgid: 1 });
   check("no step line yet means nothing to count", stepsAtRisk(fresh) === null);
   const one = reduceJob(fresh, { type: "line", text: formatStepLine(40, 1, 1, 1, 1), at: 2 });
   const two = reduceJob(one, { type: "line", text: formatStepLine(45, 1, 1, 1, 1), at: 3 });
@@ -233,7 +233,7 @@ const job = (id: string, gpu: boolean, queuedAt: number): JobState =>
 
 console.log("\n=== the queue ===");
 {
-  const running = reduceJob(job("g1", true, 1), { type: "started", at: 1 });
+  const running = reduceJob(job("g1", true, 1), { type: "started", at: 1, pid: 1, pgid: 1 });
   const jobs = [
     running,
     job("g2", true, 2),

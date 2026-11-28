@@ -540,7 +540,8 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     const runButton = el("button", {
       className: "button primary",
       type: "button",
-      textContent: run?.status === "failed" || run?.status === "cancelled"
+      textContent: run?.status === "failed" || run?.status === "cancelled" ||
+          run?.status === "ended"
         ? "Run this step again"
         : st.status === "done"
         ? "Run this step again"

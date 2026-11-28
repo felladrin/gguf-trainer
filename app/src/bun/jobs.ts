@@ -26,18 +26,23 @@ import {
   type LogLine,
   newJob,
   reduceJob,
+  stopAcknowledged,
 } from "../shared/jobs.ts";
 import { checkpointsFromLog, seriesFromLines } from "../shared/runs.ts";
 import type { CliSchema } from "../shared/schema.ts";
 
 /**
- * How long a cancelled job gets after SIGINT before SIGTERM. A training run
- * answers SIGINT by finishing its step and writing a checkpoint, which takes a
- * while on a big model, and cutting it short is what loses work.
+ * How long a cancelled job has to acknowledge SIGINT before SIGTERM. A training
+ * run acknowledges it at once with the CLI's stop line and is then left alone,
+ * however long its checkpoint takes: SIGTERM during that save is what would
+ * tear the checkpoint pair. Only a job that never acknowledges (a command with
+ * no checkpoint to save) is escalated.
  */
 export const CANCEL_GRACE_MS = 120_000;
 /** How long after SIGTERM before SIGKILL. */
 export const KILL_GRACE_MS = 10_000;
+/** How often a run adopted from an earlier session is checked for having ended. */
+export const ADOPTED_POLL_MS = 3000;
 const FLUSH_MS = 150;
 
 /** What the runner needs from a child process: the part of Bun's Subprocess it uses. */
@@ -48,7 +53,6 @@ export interface Child {
   readonly exited: Promise<unknown>;
   readonly exitCode: number | null;
   readonly signalCode: string | number | null;
-  kill(signal: Signal): void;
 }
 
 export type Signal = "SIGINT" | "SIGTERM" | "SIGKILL";
@@ -63,8 +67,16 @@ interface Options {
   onLines: (id: string, from: number, lines: LogLine[]) => void;
   /** Start a child. Defaults to Bun.spawn, detached, so the job leads its own process group. */
   spawn?: (argv: string[], opts: { cwd: string; env: Record<string, string | undefined> }) => Child;
-  /** Signal a child and everything it started. Defaults to a process-group kill. */
-  kill?: (child: Child, signal: Signal) => void;
+  /**
+   * Signal a job's process and everything it started. Defaults to a kill of
+   * the process group `pgid`, or of `pid` alone when there is none (Windows).
+   */
+  kill?: (pid: number, pgid: number | null, signal: Signal) => void;
+  /**
+   * Whether a run recorded as running by an earlier session is still that
+   * run's process. Defaults to a check of the live process; see jobAlive.
+   */
+  alive?: (job: JobState) => boolean;
   now?: () => number;
   /** Run `fn` after `ms`. Defaults to setTimeout. */
   after?: (ms: number, fn: () => void) => void;
@@ -89,18 +101,33 @@ function bunSpawn(argv: string[], opts: { cwd: string; env: Record<string, strin
   });
 }
 
-function killGroup(child: Child, signal: Signal) {
-  if (process.platform === "win32") {
-    // No process groups to signal on Windows: the child alone.
-    child.kill(signal);
-    return;
-  }
+function killGroup(pid: number, pgid: number | null, signal: Signal) {
   try {
-    process.kill(-child.pid, signal);
+    // No process groups on Windows: the process alone.
+    process.kill(pgid === null ? pid : -pgid, signal);
   } catch (e) {
     // ESRCH: the group is already gone, which is what the signal was for.
     if ((e as { code?: string }).code !== "ESRCH") throw e;
   }
+}
+
+/**
+ * Whether `job`'s process is still running. Its group must exist, and on POSIX
+ * the process must still be this job's CLI: after a reboot a pid can belong to
+ * anything, and Stop must never signal a process group this app did not start.
+ */
+function jobAlive(cli: string, job: JobState): boolean {
+  if (!job.pid) return false;
+  try {
+    process.kill(job.pgid ? -job.pgid : job.pid, 0);
+  } catch {
+    // ESRCH: gone. EPERM: it exists but belongs to someone else, so not this job.
+    return false;
+  }
+  if (process.platform === "win32") return true;
+  const ps = Bun.spawnSync(["ps", "-o", "command=", "-p", String(job.pid)]);
+  const command = ps.stdout.toString();
+  return command.includes(cli) && new RegExp(`\\s${job.command}(\\s|$)`).test(command);
 }
 
 /** Write a file the app rewrites so that a crash mid-write leaves the old copy, never half of one. */
@@ -120,13 +147,15 @@ export class JobRunner {
   private scheduling = false;
   private rescheduled = false;
   private spawnChild: NonNullable<Options["spawn"]>;
-  private kill: NonNullable<Options["kill"]>;
+  private killPid: NonNullable<Options["kill"]>;
+  private alive: NonNullable<Options["alive"]>;
   private now: () => number;
   private after: NonNullable<Options["after"]>;
 
   constructor(private opts: Options) {
     this.spawnChild = opts.spawn ?? bunSpawn;
-    this.kill = opts.kill ?? killGroup;
+    this.killPid = opts.kill ?? killGroup;
+    this.alive = opts.alive ?? ((job) => jobAlive(opts.cli, job));
     this.now = opts.now ?? Date.now;
     this.after = opts.after ?? ((ms, fn) => void setTimeout(fn, ms));
     mkdirSync(opts.runsDir, { recursive: true });
@@ -151,7 +180,12 @@ export class JobRunner {
     writeJson(join(dir, "meta.json"), meta);
   }
 
-  /** Runs from earlier sessions. One still queued or running died with the app. */
+  /**
+   * Runs from earlier sessions. A queued one died with the app. A running one
+   * whose process is still alive (the app quit while it saved its checkpoint,
+   * or crashed) is adopted: it holds the GPU, can be stopped, and is watched
+   * until it ends. One whose process is gone died with the app.
+   */
   private load() {
     for (const id of readdirSync(this.opts.runsDir)) {
       const dir = this.dir(id);
@@ -159,7 +193,12 @@ export class JobRunner {
         const argv = JSON.parse(readFileSync(join(dir, "argv.json"), "utf8"));
         const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
         let s: JobState = { ...meta, ...argv, id };
-        if (s.status === "queued" || s.status === "running") {
+        if (s.status === "running" && this.alive(s)) {
+          s = reduceJob(s, { type: "adopted", note: "still running from a previous session" });
+          this.jobs.set(id, s);
+          this.save(s);
+          this.watch(id);
+        } else if (s.status === "queued" || s.status === "running") {
           s = reduceJob(s, {
             type: "interrupted",
             note: "the app closed before this run finished",
@@ -258,7 +297,9 @@ export class JobRunner {
       return;
     }
     this.procs.set(id, proc);
-    this.apply(id, { type: "started", at: this.now() });
+    // Detached, so on POSIX the child leads a process group of its own pid.
+    const pgid = process.platform === "win32" ? null : proc.pid;
+    this.apply(id, { type: "started", at: this.now(), pid: proc.pid, pgid });
     void Promise.all([
       this.pump(id, proc.stdout, "out"),
       this.pump(id, proc.stderr, "err"),
@@ -305,33 +346,76 @@ export class JobRunner {
   }
 
   /**
-   * SIGINT first: a training run then finishes its step, writes a checkpoint and
-   * exits by itself. SIGTERM if it has not exited after CANCEL_GRACE_MS, SIGKILL
-   * after KILL_GRACE_MS more. Each signal goes to the job's whole process group.
+   * Cancel (and Stop, for a run adopted from an earlier session). The first
+   * press sends SIGINT: a training run acknowledges it with the CLI's stop
+   * line, finishes its step, writes a checkpoint and exits by itself, and is
+   * then left alone however long that takes. A second press after that
+   * acknowledgement sends SIGINT again, the CLI's exit-at-once path, which
+   * keeps the last checkpoint that was fully written. A job that never
+   * acknowledges gets SIGTERM after CANCEL_GRACE_MS and SIGKILL after
+   * KILL_GRACE_MS more. Every signal goes to the job's process group.
    */
   cancel(id: string): boolean {
     const s = this.jobs.get(id);
     if (!s) return false;
-    // A second SIGINT makes the CLI exit at once, so a repeated cancel must not send one.
-    if (s.cancelRequested) return true;
-    this.apply(id, { type: "cancel-requested", at: this.now() });
-    const proc = this.procs.get(id);
-    if (!proc) {
+    if (s.status === "queued") {
+      this.apply(id, { type: "cancel-requested", at: this.now() });
       this.schedule();
       return true;
     }
-    this.kill(proc, "SIGINT");
+    if (s.status !== "running") return true;
+    if (s.cancelRequested) {
+      // Before the acknowledgement a second press is most likely a double
+      // click, and a second SIGINT would skip the checkpoint it asked for.
+      if (stopAcknowledged(s) && !s.escalated) {
+        this.apply(id, { type: "cancel-escalated", signal: "SIGINT", at: this.now() });
+        this.signal(id, "SIGINT");
+      }
+      return true;
+    }
+    this.apply(id, { type: "cancel-requested", at: this.now() });
+    this.signal(id, "SIGINT");
+    const startedAt = s.startedAt;
+    const same = () => {
+      const now = this.jobs.get(id)!;
+      return now.status === "running" && now.startedAt === startedAt;
+    };
     this.after(CANCEL_GRACE_MS, () => {
-      if (this.procs.get(id) !== proc) return;
+      if (!same() || stopAcknowledged(this.jobs.get(id)!)) return;
       this.apply(id, { type: "cancel-escalated", signal: "SIGTERM", at: this.now() });
-      this.kill(proc, "SIGTERM");
+      this.signal(id, "SIGTERM");
       this.after(KILL_GRACE_MS, () => {
-        if (this.procs.get(id) !== proc) return;
+        if (!same()) return;
         this.apply(id, { type: "cancel-escalated", signal: "SIGKILL", at: this.now() });
-        this.kill(proc, "SIGKILL");
+        this.signal(id, "SIGKILL");
       });
     });
     return true;
+  }
+
+  private signal(id: string, signal: Signal) {
+    const s = this.jobs.get(id)!;
+    if (s.pid) this.killPid(s.pid, s.pgid ?? null, signal);
+  }
+
+  /**
+   * Check an adopted run every ADOPTED_POLL_MS until its process is gone. The
+   * app is not its parent, so its exit code cannot be known: it ends as
+   * `ended`, and its files say how it went.
+   */
+  private watch(id: string) {
+    this.after(ADOPTED_POLL_MS, () => {
+      if (this.closing) return;
+      const s = this.jobs.get(id)!;
+      if (s.status !== "running") return;
+      if (this.alive(s)) return this.watch(id);
+      this.apply(id, {
+        type: "vanished",
+        note: "ended (outcome unknown, see its files)",
+        at: this.now(),
+      });
+      this.schedule();
+    });
   }
 
   /** The loss curve and the checkpoints, with each checkpoint's time from the job state. */
@@ -357,9 +441,12 @@ export class JobRunner {
   }
 
   /**
-   * Quitting the app stops its jobs: a child left running would hold the GPU
-   * with no window to stop it. Nothing starts after this, including the next
-   * queued job when a running one exits, and the queued ones are cancelled.
+   * Quitting the app stops its jobs the way Cancel does, with SIGINT, so a
+   * training run saves a checkpoint instead of being cut off mid-write. The
+   * runs are detached and finish that save after the app is gone; the next
+   * launch adopts any that is still going (see load). Nothing starts after
+   * this, including the next queued job when a running one exits, and the
+   * queued ones are cancelled.
    */
   shutdown() {
     this.closing = true;
@@ -370,11 +457,13 @@ export class JobRunner {
       this.apply(s.id, { type: "cancel-requested", at: this.now() }, false);
       this.note(s.id, "the app quit before it started");
     }
-    for (const [id, proc] of this.procs) {
-      this.kill(proc, "SIGTERM");
-      this.apply(id, { type: "cancel-requested", at: this.now() }, false);
-      this.apply(id, { type: "exited", code: null, signal: "SIGTERM", at: this.now() }, false);
-      this.note(id, "the app quit while it ran");
+    for (const id of this.procs.keys()) {
+      const s = this.jobs.get(id)!;
+      if (!s.cancelRequested) {
+        this.apply(id, { type: "cancel-requested", at: this.now() }, false);
+        this.signal(id, "SIGINT");
+      }
+      this.note(id, "the app quit while it ran, and asked it to save a checkpoint and stop");
     }
   }
 

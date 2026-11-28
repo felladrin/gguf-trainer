@@ -4,6 +4,7 @@
 
 import {
   type CkptLine,
+  isStopLine,
   parseCkptLine,
   parseStepLine,
   type StepLine,
@@ -16,7 +17,11 @@ export interface LogLine {
   text: string;
 }
 
-export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+/**
+ * `ended`: a run adopted from an earlier session (see `adopted`) whose process
+ * is gone. The app was not its parent, so its exit code is unknown.
+ */
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "ended";
 
 export interface JobState {
   id: string;
@@ -35,10 +40,19 @@ export interface JobState {
   endedAt: number | null;
   cancelRequested: boolean;
   /**
-   * The signal a cancel had to fall back to when SIGINT did not end the job in
-   * time, or null. Optional because runs saved before it existed lack it.
+   * The signal a cancel added after its first SIGINT, or null: a second SIGINT
+   * when the person asked to stop at once, or SIGTERM and then SIGKILL when the
+   * job never acknowledged the first. Optional, like every field below, because
+   * runs saved before it existed lack it.
    */
-  escalated?: "SIGTERM" | "SIGKILL" | null;
+  escalated?: "SIGINT" | "SIGTERM" | "SIGKILL" | null;
+  /** The job printed the CLI's stop line: it is saving a checkpoint and will exit by itself. */
+  stopAcknowledged?: boolean;
+  /** The job's process, and its process group (null on Windows, which has none). */
+  pid?: number | null;
+  pgid?: number | null;
+  /** Running when an earlier session of the app ended, and still running when this one started. */
+  adopted?: boolean;
   firstStep: number | null;
   lastStep: StepLine | null;
   lastCkpt: CkptLine | null;
@@ -49,10 +63,12 @@ export interface JobState {
 }
 
 export type JobEvent =
-  | { type: "started"; at: number }
+  | { type: "started"; at: number; pid: number; pgid: number | null }
   | { type: "line"; text: string; at: number }
   | { type: "cancel-requested"; at: number }
-  | { type: "cancel-escalated"; signal: "SIGTERM" | "SIGKILL"; at: number }
+  | { type: "cancel-escalated"; signal: "SIGINT" | "SIGTERM" | "SIGKILL"; at: number }
+  | { type: "adopted"; note: string }
+  | { type: "vanished"; note: string; at: number }
   | { type: "exited"; code: number | null; signal: string | null; at: number }
   | { type: "spawn-failed"; message: string; at: number }
   | { type: "interrupted"; note: string; at: number };
@@ -69,6 +85,10 @@ export function newJob(
     endedAt: null,
     cancelRequested: false,
     escalated: null,
+    stopAcknowledged: false,
+    pid: null,
+    pgid: null,
+    adopted: false,
     firstStep: null,
     lastStep: null,
     lastCkpt: null,
@@ -78,14 +98,16 @@ export function newJob(
 }
 
 const ended = (s: JobState) =>
-  s.status === "succeeded" || s.status === "failed" || s.status === "cancelled";
+  s.status === "succeeded" || s.status === "failed" || s.status === "cancelled" ||
+  s.status === "ended";
 
 export function reduceJob(s: JobState, e: JobEvent): JobState {
   switch (e.type) {
     case "started":
       if (s.status !== "queued") return s;
-      return { ...s, status: "running", startedAt: e.at };
+      return { ...s, status: "running", startedAt: e.at, pid: e.pid, pgid: e.pgid };
     case "line": {
+      if (isStopLine(e.text)) return s.stopAcknowledged ? s : { ...s, stopAcknowledged: true };
       const step = parseStepLine(e.text);
       if (step) return { ...s, lastStep: step, firstStep: s.firstStep ?? step.step };
       const ckpt = parseCkptLine(e.text);
@@ -110,6 +132,13 @@ export function reduceJob(s: JobState, e: JobEvent): JobState {
       const status = e.code === 0 ? "succeeded" : s.cancelRequested ? "cancelled" : "failed";
       return { ...s, status, exitCode: e.code, signal: e.signal, endedAt: e.at };
     }
+    case "adopted":
+      if (s.status !== "running") return s;
+      // A cancel the earlier session started is not this session's to finish.
+      return { ...s, adopted: true, note: e.note, cancelRequested: false, escalated: null };
+    case "vanished":
+      if (ended(s)) return s;
+      return { ...s, status: "ended", endedAt: e.at, note: e.note };
     case "spawn-failed":
       if (ended(s)) return s;
       return { ...s, status: "failed", endedAt: e.at, note: e.message };
@@ -132,6 +161,21 @@ export function jobsToStart(jobs: JobState[]): string[] {
   const nextGpu = queued.find((j) => j.gpu);
   if (!gpuBusy && nextGpu) ids.push(nextGpu.id);
   return ids;
+}
+
+/** The commands that answer SIGINT by saving a checkpoint and printing the CLI's stop line. */
+const SAVES_ON_SIGINT = new Set(["pretrain", "finetune"]);
+
+/**
+ * Whether a stop request reached a job that is now saving a checkpoint and will
+ * exit by itself. Seen in its output for a job this session started. A run
+ * adopted from an earlier session has no output to read (its pipes died with
+ * that session), so a training run is taken at its word: once its training
+ * loop runs it always acknowledges SIGINT, and before that SIGINT ends it at
+ * once with nothing to save.
+ */
+export function stopAcknowledged(s: JobState): boolean {
+  return s.stopAcknowledged === true || (s.adopted === true && SAVES_ON_SIGINT.has(s.command));
 }
 
 /**
