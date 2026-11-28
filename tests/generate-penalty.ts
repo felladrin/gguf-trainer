@@ -1,7 +1,7 @@
 // Standalone assert check for the repetition penalty on the trainer's own
 // greedy decoder: the sign-dependent nudge, the penalty=1 identity, and the
 // loop it exists to break.
-// Run:  deno run tests/generate-penalty.ts
+// Run:  bun tests/generate-penalty.ts
 import { argmax, greedyComplete, penalizedArgmax, SAMPLE_PRESET } from "../src/eval/generate.ts";
 import type { LanguageModel } from "../src/model/arch.ts";
 

@@ -26,7 +26,7 @@
 // kernel builders are module-private, and their only workgroup array is a fixed
 // 256-lane reduction, 1 KiB, that no parameter grows.
 //
-// Run:  deno run tests/kernel-limits.ts
+// Run:  bun tests/kernel-limits.ts
 
 import type { AttnDims } from "../src/backend/wgsl.ts";
 import {

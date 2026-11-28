@@ -1,5 +1,5 @@
 // Standalone assert check for the endpoint-mean loss summary (src/loss-trend.ts).
-// Run:  deno run tests/loss-trend.ts
+// Run:  bun tests/loss-trend.ts
 import { lossTrend } from "../src/loss-trend.ts";
 
 function ok(cond: boolean, msg: string): void {

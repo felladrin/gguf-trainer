@@ -1,18 +1,22 @@
 // The one entry point. Every workflow in this repo is a subcommand here.
 //
-//   deno run -A cli.ts <command> [--flags]
-//   deno run -A cli.ts help            # the command list
-//   deno run -A cli.ts help --json     # the whole CLI as a machine-readable schema
-//   deno run -A cli.ts <command> --help
+//   bun cli.ts <command> [--flags]
+//   bun cli.ts help            # the command list
+//   bun cli.ts help --json     # the whole CLI as a machine-readable schema
+//   bun cli.ts <command> --help
 //
 // Exit codes are part of the contract: 0 success, 1 usage error (bad or missing
 // flag, unreadable input), 2 runtime failure (the work started and could not
 // finish). Diagnostics go to stderr prefixed "error:", everything else to stdout.
 
+// First, for its side effect: a runtime without WebGPU gets a lazy navigator.gpu
+// that loads dawn.node only when a command asks for an adapter.
+import "./src/cli/gpu.ts";
+import process from "node:process";
 import { type Command, helpFor, parse, schema, UsageError } from "./src/cli/args.ts";
 import { COMMANDS } from "./src/cli/registry.ts";
 
-const BIN = "deno run -A cli.ts";
+const BIN = "bun cli.ts";
 
 function commandList(): string {
   const groups = new Map<string, Command[]>();
@@ -59,11 +63,11 @@ const GROUP: Record<string, string> = {
 
 function fail(message: string, code: number): never {
   console.error(`error: ${message}`);
-  Deno.exit(code);
+  process.exit(code);
 }
 
-if (import.meta.main) {
-  const argv = Deno.args;
+/** The whole CLI, exported so a test can run a command in-process. */
+export async function main(argv: string[]): Promise<void> {
   const [name, ...rest] = argv;
 
   if (!name || name === "help" || name === "--help" || name === "-h") {
@@ -94,3 +98,5 @@ if (import.meta.main) {
     }
   }
 }
+
+if (import.meta.main) await main(process.argv.slice(2));

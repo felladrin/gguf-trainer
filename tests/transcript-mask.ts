@@ -4,7 +4,7 @@
 // what stops the model from writing the human's side of the conversation, which
 // is the failure mode this format exists to avoid.
 //
-// Run:  deno run tests/transcript-mask.ts
+// Run:  bun tests/transcript-mask.ts
 import { renderTranscript, transcriptLossMask } from "../src/data/transcript.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 

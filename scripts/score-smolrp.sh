@@ -24,7 +24,7 @@ hold="${HOLD:-data/rpx-hold.tokens}"
 score() {
   [ -f "$1" ] || return 0
   echo "########## $1" >>"$log"
-  deno run -A cli.ts eval-loss --model "$1" --data "$hold" \
+  bun --no-install cli.ts eval-loss --model "$1" --data "$hold" \
     --holdout 1 --windows 64 --seq-len 1024 --seed 1234 2>&1 | tail -1 >>"$log"
 }
 

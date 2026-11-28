@@ -1,5 +1,15 @@
-// File I/O via node:fs, which Deno implements, so the size and chunking rules
-// below live in one place instead of at every call site.
+// File I/O via node:fs, so the size and chunking rules below live in one place
+// instead of at every call site.
+
+import { sep } from "node:path";
+
+/**
+ * `dir` ending in a separator, ready for a filename to be appended. Either
+ * separator counts on Windows, where `path.sep` is `\` and `/` also works.
+ */
+export function withTrailingSep(dir: string): string {
+  return dir.endsWith(sep) || dir.endsWith("/") ? dir : dir + sep;
+}
 
 /**
  * Largest buffer handed to a single write call.

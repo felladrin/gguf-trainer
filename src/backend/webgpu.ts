@@ -25,6 +25,7 @@
 // batch micro-steps happens by `+=` into a gradient buffer that is zeroed
 // once per step, matching the reference semantics.
 
+import { freemem, totalmem } from "node:os";
 import { setOpsBackend, Tensor } from "../model/autograd.ts";
 import type { OpsBackend } from "../model/autograd.ts";
 import {
@@ -838,7 +839,7 @@ export class WebGPUBackend implements OpsBackend {
 
   /**
    * Startup-banner lines describing the resolved device: adapter identity, the
-   * granted limits, optional features, and (under Deno) the system-memory
+   * granted limits, optional features, and the system-memory
    * pool (on a unified-memory APU this is the shared GPU/CPU pool). Printed once
    * so a headless run has a visible record of what it actually bound to, instead
    * of silently probing capabilities.
@@ -860,17 +861,8 @@ export class WebGPUBackend implements OpsBackend {
       `  features   : timestamp-query ${this.timestampSupported ? "yes" : "no"}, ` +
       `shader-f16 ${c.f16 ? "yes" : "no"}`,
     ];
-    // deno-lint-ignore no-explicit-any
-    const deno = (globalThis as any).Deno;
-    try {
-      const m = deno?.systemMemoryInfo?.();
-      if (m) {
-        const gib = (n: number) => (n / (1024 * 1024 * 1024)).toFixed(1);
-        lines.push(`  system mem : ${gib(m.free)} GiB free / ${gib(m.total)} GiB (unified pool)`);
-      }
-    } catch {
-      // systemMemoryInfo unavailable/denied: the device lines above still stand.
-    }
+    const gib = (n: number) => (n / (1024 * 1024 * 1024)).toFixed(1);
+    lines.push(`  system mem : ${gib(freemem())} GiB free / ${gib(totalmem())} GiB (unified pool)`);
     return lines;
   }
 

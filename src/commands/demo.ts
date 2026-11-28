@@ -1,7 +1,7 @@
 // End-to-end demo: train a tiny Gemma3 from scratch in TypeScript and write a
 // llama.cpp-loadable GGUF, no HF, no Python, no PyTorch.
 //
-// Run:  deno run -A cli.ts demo
+// Run:  bun cli.ts demo
 //
 // It trains through trainLMGpuResident and MuonGpu, which is the path pretrain
 // and finetune take, so a pass means the WebGPU training path works on this
@@ -10,7 +10,7 @@
 import type { Command, Values } from "../cli/args.ts";
 import { readGGUF } from "../gguf/gguf.ts";
 import { dequantize, GGMLType } from "../gguf/quantize.ts";
-import { writeFileBytes } from "../io.ts";
+import { withTrailingSep, writeFileBytes } from "../io.ts";
 import { mulberry32 } from "../model/autograd.ts";
 import { gemma3, tinyGemma3Config } from "../arch/gemma3.ts";
 import type { LanguageModel } from "../model/arch.ts";
@@ -126,7 +126,7 @@ async function run(v: Values) {
 
   // 5. Export GGUF in F16 and Q8_0. Write to disk.
   // Artifacts go to a working directory, never into the source tree.
-  const outDir = v.str("out-dir").replace(/\/?$/, "/");
+  const outDir = withTrailingSep(v.str("out-dir"));
   (await import("node:fs")).mkdirSync(outDir, { recursive: true });
   let f16Bytes: Uint8Array | null = null;
   for (const quant of ["f16", "q8_0", "q4_0"] as const) {

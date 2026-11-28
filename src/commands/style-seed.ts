@@ -19,6 +19,7 @@
 // sequences short): 2-12 messages, assistant turns 20-900 chars, user turns
 // <=700, whole conversation <=2500, near-ASCII, no code fences or LaTeX.
 
+import { dirname } from "node:path";
 import { fetchParquetUrls } from "../data/hf.ts";
 import { parseDataFile } from "../data/parse.ts";
 import { detectMapping, rowToMessages } from "../data/chat.ts";
@@ -153,8 +154,7 @@ async function run(v: Values) {
   shuffle(out, mulberry32(seed));
 
   const fs = await import("node:fs");
-  const dir = outPath.slice(0, outPath.lastIndexOf("/"));
-  if (dir) fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, out.map((r) => JSON.stringify(r)).join("\n") + "\n");
 
   const assistantChars = out.reduce(

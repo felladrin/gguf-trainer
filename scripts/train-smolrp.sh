@@ -33,7 +33,7 @@ BASE="${BASE:-out/smollm2-heretic.f32.gguf}"
 OUT="${OUT:-out/smolrp.gguf}"
 STEPS="${STEPS:-1300}"
 
-deno run -A cli.ts finetune \
+bun --no-install cli.ts finetune \
   --data data/rpx.tokens --mask data/rpx.mask --template data/rpx.template.txt \
   --resume "$BASE" --out "$OUT" \
   --arch llama --hidden 576 --layers 30 --head-dim 64 --heads 9 --kv-heads 3 \

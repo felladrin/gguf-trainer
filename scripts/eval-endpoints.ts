@@ -2,8 +2,8 @@
 // of llama.cpp's endpoints?
 //
 //   llama-server -m out/model.gguf -c 4096 -ngl 99 --port 8080 --jinja
-//   deno run -A scripts/eval-endpoints.ts --url http://127.0.0.1:8080 --label mine
-//   deno run -A scripts/eval-endpoints.ts --url http://127.0.0.1:8080 --label mine \
+//   bun scripts/eval-endpoints.ts --url http://127.0.0.1:8080 --label mine
+//   bun scripts/eval-endpoints.ts --url http://127.0.0.1:8080 --label mine \
 //     --sampler '{"temperature":0.6,"top_k":30,"repeat_penalty":1.1}'
 //
 // `/v1/chat/completions` renders the model's own embedded chat template, so this
@@ -225,6 +225,8 @@ export function scoreRaw(text: string, character: string, userName: string): Ver
 
 // ---------------------------------------------------------------------------
 
+import process from "node:process";
+
 const N_PREDICT = 120;
 // Fixed and deterministic by default: this measures the model, not the sampler.
 // Lever 15 found the sampler moves reply length by 20 points, which would swamp
@@ -238,10 +240,11 @@ const N_PREDICT = 120;
 const DETERMINISTIC = { temperature: 0, seed: 1234, n_predict: N_PREDICT };
 
 function arg(name: string, fallback: string): string {
-  const hit = Deno.args.find((a) => a.startsWith(`--${name}=`));
+  const argv = process.argv.slice(2);
+  const hit = argv.find((a) => a.startsWith(`--${name}=`));
   if (hit) return hit.slice(name.length + 3);
-  const i = Deno.args.indexOf(`--${name}`);
-  return i >= 0 && Deno.args[i + 1] ? Deno.args[i + 1] : fallback;
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
 }
 
 async function post(url: string, body: unknown): Promise<Record<string, unknown>> {
@@ -257,7 +260,7 @@ async function post(url: string, body: unknown): Promise<Record<string, unknown>
 async function main(): Promise<void> {
   const url = arg("url", "http://127.0.0.1:8080").replace(/\/$/, "");
   const label = arg("label", "model");
-  const verbose = Deno.args.includes("--verbose");
+  const verbose = process.argv.slice(2).includes("--verbose");
   const preset = arg("sampler", "");
   const SAMPLING = preset
     ? { ...DETERMINISTIC, ...JSON.parse(preset) as Record<string, unknown> }

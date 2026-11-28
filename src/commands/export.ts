@@ -16,7 +16,8 @@
 // resumable, since only the f32 export can continue training.
 
 import { readGGUF } from "../gguf/gguf.ts";
-import { readFileBytes, writeFileBytes } from "../io.ts";
+import { dirname } from "node:path";
+import { readFileBytes, withTrailingSep, writeFileBytes } from "../io.ts";
 import { loadModelFromGGUF } from "../export/load-gguf.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
 import type { Command, Values } from "../cli/args.ts";
@@ -29,7 +30,7 @@ function die(msg: string): never {
 async function run(v: Values) {
   const inPath = v.str("model");
   const name = v.str("name");
-  const outDir = v.opt("out-dir") ?? (inPath.slice(0, inPath.lastIndexOf("/") + 1) || "./");
+  const outDir = withTrailingSep(v.opt("out-dir") ?? dirname(inPath));
   const quants = parseQuantList(v.str("quants"));
 
   const bytes = await readFileBytes(inPath).catch(() => die(`cannot read ${inPath}`));
@@ -42,7 +43,7 @@ async function run(v: Values) {
   );
 
   for (const quant of quants) {
-    const path = `${outDir.replace(/\/?$/, "/")}${name}.${quant.toUpperCase()}.gguf`;
+    const path = `${outDir}${name}.${quant.toUpperCase()}.gguf`;
     const out = arch.exportGGUF(model, tokenizer.export(), cfg, { quant, name, chatTemplate });
     await writeFileBytes(path, out);
 

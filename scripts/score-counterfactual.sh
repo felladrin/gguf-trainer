@@ -17,7 +17,7 @@ for step in 1817 1867 1917 1967 2017 2067 2117 2167; do
     m="out/cf-$arm-step$step.gguf"
     [ -f "$m" ] || { echo "missing $m" >&2; continue; }
     echo "########## $m" >>"$log"
-    deno run -A cli.ts eval-loss --model "$m" --data data/lambrp-hold.tokens \
+    bun --no-install cli.ts eval-loss --model "$m" --data data/lambrp-hold.tokens \
       --holdout 1 --windows 64 --seq-len 1024 --seed 1234 2>&1 | tail -1 >>"$log"
   done
 done

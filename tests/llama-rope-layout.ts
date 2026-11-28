@@ -11,7 +11,7 @@
 // it. The way it showed up was a base checkpoint scoring ppl 5.73 on "The cat sat
 // on the mat." repeated 400 times, against llama.cpp's 1.006 on the same file.
 //
-// Run:  deno run -A tests/llama-rope-layout.ts
+// Run:  bun tests/llama-rope-layout.ts
 import { llama, llamaConfig, LlamaModel } from "../src/arch/llama.ts";
 import { readGGUF } from "../src/gguf/gguf.ts";
 import type { TokenizerData } from "../src/tokenizer/bpe.ts";

@@ -21,3 +21,6 @@
 /.consult/
 # Agent worktrees live here, so this holds whole checkouts of the repo.
 /.claude/
+
+# Bun installs here; package.json and bun.lock are the record.
+node_modules/

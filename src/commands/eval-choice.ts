@@ -20,6 +20,7 @@
 // A full run takes thousands of forwards, so run it when the trainer is idle; a
 // small --limit is enough to smoke the pipeline.
 
+import { basename } from "node:path";
 import { readFileBytes } from "../io.ts";
 import { loadModelFromGGUF } from "../export/load-gguf.ts";
 import {
@@ -356,7 +357,7 @@ async function run(v: Values) {
   const limit = v.num("limit");
   const shots = v.num("shots");
 
-  console.log(`=== eval-choice: ${taskName} on ${modelPath.split("/").pop()} ===`);
+  console.log(`=== eval-choice: ${taskName} on ${basename(modelPath)} ===`);
   const lossChunk = v.num("loss-chunk");
   // Before the checkpoint read: a typo'd width should not cost a multi-GB load.
   const badChunk = lossChunkValueError(lossChunk);

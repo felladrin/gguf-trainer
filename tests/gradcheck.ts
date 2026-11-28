@@ -9,8 +9,9 @@
 // forward + crossEntropy. A negative control with a deliberately wrong backward
 // proves the harness actually rejects bad gradients.
 //
-// Run:  deno run tests/gradcheck.ts
+// Run:  bun tests/gradcheck.ts
 
+import process from "node:process";
 import {
   add,
   attention,
@@ -1460,10 +1461,10 @@ async function main() {
   console.log(
     failures === 0 ? "\n=== all gradient checks passed ===" : `\n=== ${failures} FAILURES ===`,
   );
-  if (failures > 0) Deno.exit(1);
+  if (failures > 0) process.exit(1);
 }
 
 main().catch((e) => {
   console.error("GRADCHECK FAILED:", e);
-  Deno.exit(1);
+  process.exit(1);
 });

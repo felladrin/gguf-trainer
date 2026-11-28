@@ -1,6 +1,6 @@
 // Standalone assert check for the PTB detokenizer (importing the module must
 // not run main).
-// Run:  deno run tests/detokenize-corpus.ts
+// Run:  bun tests/detokenize-corpus.ts
 import { detokenize, detokenizeLine } from "../scripts/detokenize-corpus.ts";
 
 function eq(got: string, want: string, msg: string): void {

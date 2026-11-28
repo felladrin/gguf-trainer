@@ -18,10 +18,11 @@
 //
 // Watch a live run's curve (a new number as each checkpoint lands):
 //   while true; do
-//     deno run -A cli.ts eval-loss --model out/base.gguf --data data/blend.tokens --windows 64
+//     bun cli.ts eval-loss --model out/base.gguf --data data/blend.tokens --windows 64
 //     sleep 600
 //   done
 
+import { basename } from "node:path";
 import { readFileBytes } from "../io.ts";
 import { loadModelFromGGUF } from "../export/load-gguf.ts";
 import { mulberry32 } from "../model/autograd.ts";
@@ -135,7 +136,7 @@ async function run(v: Values) {
     : `in-distribution tail ${(holdout * 100).toFixed(1)}%`;
   console.log(
     `val loss ${mean.toFixed(4)}  ppl ${Math.exp(mean).toFixed(2)}  ` +
-      `(${windows} x ${seqLen} tok, ${kind}, seed ${seed})  ${modelPath.split("/").pop()}`,
+      `(${windows} x ${seqLen} tok, ${kind}, seed ${seed})  ${basename(modelPath)}`,
   );
 }
 

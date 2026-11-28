@@ -20,13 +20,14 @@
 // projection, so pretraining spends every step pushing them down as never-correct
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
+import { basename } from "node:path";
 import { readGGUF } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
 import { readFileBytes, readFileText, writeFileBytes } from "../io.ts";
-import { fmtEta } from "../eta.ts";
+import { formatCkptLine, formatMem, formatStepLine } from "../train/progress.ts";
 import { crossEntropy, mulberry32, setCheckpointing } from "../model/autograd.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { Architecture, LanguageModel } from "../model/arch.ts";
@@ -631,7 +632,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       // Gated on existence rather than on a once-flag so the log cannot claim a
       // removal that did not happen; `force` is for the usual case of no file.
       fs.rmSync(optStatePath, { force: true });
-      console.log(`Removed ${optStatePath.split("/").pop()} (stale: the weights were rewritten)`);
+      console.log(`Removed ${basename(optStatePath)} (stale: the weights were rewritten)`);
     }
     return b;
   };
@@ -663,12 +664,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // Peak resident GPU storage-buffer memory (pool + optimizer state). Both only
   // grow, so this is the peak, and the headroom-to-ceiling signal for sizing the
   // next run on a fixed-memory box.
-  const mem = () => {
-    const r = gpu.residentBytes();
-    return `${(r.total / 1e6).toFixed(0)}MB gpu (pool ${(r.pool / 1e6).toFixed(0)} + state ${
-      (r.state / 1e6).toFixed(0)
-    })`;
-  };
+  const mem = () => formatMem(gpu.residentBytes());
 
   const losses: number[] = [];
   let lastLoss = 0;
@@ -705,13 +701,16 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       }
       const el = (Date.now() - t0) / 1000;
       const rate = localStep / Math.max(1, el);
-      console.log(
-        `  [ckpt @ ${step}] ${outPath.split("/").pop()} ${(b.length / 1e6).toFixed(0)}MB ` +
-          `${lora ? "(no optstate: lora)" : `+ optstate ${(optBytes / 1e6).toFixed(0)}MB`}, ` +
-          `loss ${lastLoss.toFixed(3)}, ${rate.toFixed(3)} st/s, eta ${
-            fmtEta((steps - step) / rate)
-          }, mem ${mem()}`,
-      );
+      console.log(formatCkptLine({
+        step,
+        file: basename(outPath),
+        bytes: b.length,
+        optBytes: lora ? null : optBytes,
+        loss: lastLoss,
+        rate,
+        etaSec: (steps - step) / rate,
+        mem: gpu.residentBytes(),
+      }));
     },
     onLog: (localStep, loss) => {
       const step = startStep + localStep;
@@ -719,11 +718,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       lastLoss = loss;
       const el = (Date.now() - t0) / 1000;
       const rate = localStep / Math.max(1, el);
-      console.log(
-        `  step ${String(step).padStart(7)}  loss ${loss.toFixed(4)}  (${rate.toFixed(3)} st/s, ${
-          (el / 60).toFixed(1)
-        }min, eta ${fmtEta((steps - step) / rate)})`,
-      );
+      console.log(formatStepLine(step, loss, rate, el, (steps - step) / rate));
     },
   });
   src.close();
@@ -756,7 +751,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   console.log(
     `\nWrote ${outPath} (${(bytes.length / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
       `${arch.name} ✓, ctx ${cfg.maxSeq})${
-        lora ? "" : ` + ${optStatePath.split("/").pop()} (${(optBytes / 1e6).toFixed(0)} MB)`
+        lora ? "" : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
   );
 
@@ -764,10 +759,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // a run is copy-paste and the model can be tried at deploy precision without
   // re-training. Enc is reused for the small text write.
   const enc = new TextEncoder();
-  const base = outPath.split("/").pop()!;
+  const base = basename(outPath);
   const runScriptPath = `${outPath}.run.sh`;
   await writeFileBytes(runScriptPath, enc.encode(llamaRunScript(base, cfg)));
-  console.log(`Wrote ${runScriptPath.split("/").pop()} (run with: bash ${runScriptPath})`);
+  console.log(`Wrote ${basename(runScriptPath)} (run with: bash ${runScriptPath})`);
   for (const eq of exportQuants) {
     if (eq === quant) continue; // already the main artifact
     const variantPath = outPath.replace(/\.gguf$/i, `.${eq.toUpperCase()}.gguf`);
@@ -780,7 +775,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     }
     await writeFileBytes(variantPath, vb);
     console.log(
-      `Wrote ${variantPath.split("/").pop()} (${(vb.length / 1e6).toFixed(0)} MB, ${eq})`,
+      `Wrote ${basename(variantPath)} (${(vb.length / 1e6).toFixed(0)} MB, ${eq})`,
     );
   }
   console.log(`=== ${mode} complete ===`);

@@ -22,9 +22,10 @@
 // turns a runaway into a killed child and an ordinary FAIL line instead of a
 // full disk. No `ulimit` needed from the caller.
 //
-// Run:  deno run -A tests/large-file-write.ts
-//       GGUF_TRAINER_BIG_IO=1 deno run -A tests/large-file-write.ts
+// Run:  bun tests/large-file-write.ts
+//       GGUF_TRAINER_BIG_IO=1 bun tests/large-file-write.ts
 
+import process from "node:process";
 import { chunkSpans, readFileBytes, WRITE_CHUNK_BYTES, writeFileBytes } from "../src/io.ts";
 
 const fs = await import("node:fs");
@@ -35,7 +36,7 @@ const os = await import("node:os");
 const tmpDir = fs.mkdtempSync(`${os.tmpdir()}/gguf-trainer-io-`);
 let tmpSeq = 0;
 const tmpPath = () => `${tmpDir}/${tmpSeq++}.bin`;
-const envVar = (k: string): string | undefined => Deno.env.get(k);
+const envVar = (k: string): string | undefined => process.env[k];
 
 let failures = 0;
 
@@ -183,7 +184,7 @@ async function bigWrite(): Promise<void> {
   }
 }
 
-if (Deno.args.includes("--big-child")) {
+if (process.argv.slice(2).includes("--big-child")) {
   await bigWrite();
 } else if (envVar("GGUF_TRAINER_BIG_IO") !== "1") {
   console.log("  ..  large-write case skipped (set GGUF_TRAINER_BIG_IO=1 to run it)");
@@ -193,7 +194,7 @@ if (Deno.args.includes("--big-child")) {
   // fileURLToPath, not URL.pathname: the latter leaves percent-escapes in, so a
   // checkout under a path with a space would send the child somewhere else.
   const self = fileURLToPath(import.meta.url);
-  const cmd = [Deno.execPath(), "run", "-A", self, "--big-child"];
+  const cmd = [process.execPath, "--no-install", self, "--big-child"];
   // The command travels in argv via "$@" rather than interpolated into the
   // script, so quoting never enters into it; the shell is only here for
   // `ulimit`, which is a builtin. The unit is 512-byte blocks in dash and 1024

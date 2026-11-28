@@ -32,13 +32,13 @@ python3 -c "open('$work/repeat.txt','w').write('The cat sat on the mat. '*400)"
 
 # The probe has to go through the checkpoint's OWN vocab, or the comparison
 # measures the tokenizer instead of the forward pass.
-deno run -A cli.ts inspect --model "$MODEL" --dump-tokenizer "$work/repeat.tokenizer.json" >/dev/null
-deno run -A cli.ts tokenize --text "$work/repeat.txt" --out "$work/repeat" --vocab 49152 >/dev/null
+bun --no-install cli.ts inspect --model "$MODEL" --dump-tokenizer "$work/repeat.tokenizer.json" >/dev/null
+bun --no-install cli.ts tokenize --text "$work/repeat.txt" --out "$work/repeat" --vocab 49152 >/dev/null
 
 echo "model: $MODEL"
 echo
 echo "-- this trainer --"
-deno run -A cli.ts eval-loss --model "$MODEL" --data "$work/repeat.tokens" \
+bun --no-install cli.ts eval-loss --model "$MODEL" --data "$work/repeat.tokens" \
   --holdout 1 --windows 4 --seq-len 512 --seed 1 | tail -1
 echo
 echo "-- llama.cpp --"

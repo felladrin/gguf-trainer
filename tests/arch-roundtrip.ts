@@ -1,5 +1,5 @@
 // Every registered architecture, through the whole checkpoint path.
-// Run:  deno run -A tests/arch-roundtrip.ts
+// Run:  bun tests/arch-roundtrip.ts
 //
 // This is the test a new architecture has to pass, and it runs automatically as
 // soon as the architecture is in the registry. It checks the four things that

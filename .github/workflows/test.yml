@@ -16,16 +16,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Pinned rather than `latest`: Bun has no LTS line, so `latest` would turn
+      # this red on a release date rather than on a change. 1.4.5 is what
+      # @types/bun in package.json describes.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      # Deno stays only for the formatter and the linter until those move too.
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
       - name: Check formatting
         run: deno fmt --check
       - name: Lint
         run: deno lint
-      - name: Type-check the CLI and every command
-        run: deno check cli.ts src/cli/registry.ts src/model/registry.ts
-      # The GPU parity suite prints SKIP where no adapter is available, which is
-      # every CI runner; the gradient checks are the real coverage here.
+      # The GPU suites print SKIP where no adapter is available, which is every
+      # CI runner; the gradient checks are the real coverage here. The
+      # type-check is the first step of the script.
       - name: Tests
-        run: deno task test
+        run: bun run test

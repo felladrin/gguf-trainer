@@ -5,7 +5,7 @@
 // happens to draw, which is exactly how the roleplay battery was misread twice
 // (docs/evaluation.md, "Behavioural probes, and how they break").
 //
-// Run:  deno run tests/endpoint-score.ts
+// Run:  bun tests/endpoint-score.ts
 import { scoreChat, scoreRaw, stoppedOnEos } from "../scripts/eval-endpoints.ts";
 
 function ok(cond: boolean, msg: string): void {

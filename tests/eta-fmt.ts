@@ -1,5 +1,5 @@
 // Standalone assert check for the ETA duration formatter (src/eta.ts).
-// Run:  deno run tests/eta-fmt.ts
+// Run:  bun tests/eta-fmt.ts
 import { fmtEta } from "../src/eta.ts";
 
 function eq(got: string, want: string, msg: string): void {

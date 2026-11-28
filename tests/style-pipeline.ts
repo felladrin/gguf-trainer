@@ -1,11 +1,12 @@
 // Standalone assert check for the style-SFT data path: the seed filters and the
 // restyle driver's parsing/validation (no dataset downloaded, no pi spawned;
 // importing either module must not run main).
-// Run:  deno run tests/style-pipeline.ts
+// Run:  bun tests/style-pipeline.ts
 import { classify, shuffle } from "../src/commands/style-seed.ts";
 import {
   applyReplies,
   parseReplies,
+  piArgs,
   rejectReason,
   type SeedRecord,
   stripDashes,
@@ -96,5 +97,41 @@ ok(applied.messages[0].content === U, "user turns pass through untouched");
 ok(applied.messages[1].content === "one, two", "assistant turns are replaced and normalized");
 ok(applied.messages[3].content === "three", "replies are applied in order");
 ok(rec.messages[1].content === A, "the seed record is not mutated");
+
+// --- the pi command line ---------------------------------------------------
+// The flags are pi's, and a typo in one is not an error pi reports: it reaches
+// the model as part of the prompt. So the whole vector is pinned, not a subset.
+const fixed = [
+  "--thinking",
+  "off",
+  "--no-session",
+  "-nt",
+  "--no-extensions",
+  "--no-skills",
+  "--no-prompt-templates",
+  "-nc",
+  "--system-prompt",
+  "GUIDE",
+];
+const plain = piArgs("GUIDE", 3, "", "");
+ok(
+  JSON.stringify(plain.slice(0, -1)) === JSON.stringify(["-p", ...fixed]),
+  `with no provider or model, pi gets only the fixed flags: ${JSON.stringify(plain)}`,
+);
+ok(
+  plain.at(-1)!.includes("each of the 3 entries") && plain.at(-1)!.includes('"### REPLY 3"'),
+  "the last argument is the message, carrying the batch's reply count",
+);
+const both = piArgs("GUIDE", 1, "openai", "gpt-x");
+ok(
+  JSON.stringify(both.slice(0, 5)) ===
+    JSON.stringify(["-p", "--provider", "openai", "--model", "gpt-x"]),
+  `--provider and --model go right after -p: ${JSON.stringify(both)}`,
+);
+ok(
+  JSON.stringify(piArgs("GUIDE", 1, "", "m").slice(0, 3)) ===
+    JSON.stringify(["-p", "--model", "m"]),
+  "a model with no provider passes only --model",
+);
 
 console.log("style_pipeline: all assertions passed");

@@ -2,7 +2,7 @@
 // behind `parseDataFile` and @huggingface/jinja behind the exported chat
 // template. `deno check` proves their signatures still resolve; nothing else in
 // the suite proves they still behave, which is why renovate holds them back.
-// Run:  deno run -A tests/npm-deps.ts
+// Run:  bun tests/npm-deps.ts
 import { parseDataFile } from "../src/data/parse.ts";
 import { DEFAULT_CHAT_TEMPLATE, detectMapping } from "../src/data/chat.ts";
 import { readFileBytes } from "../src/io.ts";

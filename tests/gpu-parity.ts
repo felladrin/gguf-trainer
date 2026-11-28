@@ -9,8 +9,16 @@
 // composes on-device), a two-micro-batch gradient accumulation check, and a
 // whole-model forward/backward parity check.
 //
-// Run:  deno run tests/gpu-parity.ts     (prints SKIP where there is no adapter)
+// Run:  bun tests/gpu-parity.ts     (prints SKIP where there is no adapter)
+//
+// A WebGPU runtime that fails to load (dawn.node missing or broken) is a FAIL,
+// never a SKIP: it is a broken install, not a machine without a GPU. Set
+// GGUF_TRAINER_REQUIRE_GPU=1 to turn the no-adapter SKIP into a FAIL as well,
+// on a machine that is supposed to have one.
 
+import process from "node:process";
+// Also installs the lazy navigator.gpu that loads dawn.node on first use.
+import { gpuRuntimeLoadError } from "../src/cli/gpu.ts";
 import {
   add,
   attention,
@@ -648,7 +656,16 @@ async function specDefaultLimitsCheck(T: number, hd: number, why: string) {
 
 async function main() {
   const gpu = await initWebGPU();
+  const loadError = gpuRuntimeLoadError();
+  if (loadError) {
+    console.log(`FAIL: the WebGPU runtime did not load: ${loadError.message}`);
+    process.exit(1);
+  }
   if (!gpu) {
+    if (process.env.GGUF_TRAINER_REQUIRE_GPU === "1") {
+      console.log("FAIL: no GPU adapter found, and GGUF_TRAINER_REQUIRE_GPU=1 forbids a SKIP.");
+      process.exit(1);
+    }
     console.log("SKIP: no GPU adapter found, so there is nothing to compare against.");
     return;
   }
@@ -987,12 +1004,12 @@ async function main() {
   console.log(
     failures === 0 ? "\n=== all parity checks passed ===" : `\n=== ${failures} FAILURES ===`,
   );
-  if (failures > 0) Deno.exit(1);
+  if (failures > 0) process.exit(1);
 }
 
 main().catch((e) => {
   console.error("PARITY FAILED:", e);
-  Deno.exit(1);
+  process.exit(1);
 });
 
 // --- GPU-resident Muon cases (called at the end of main; declarations hoist) -----

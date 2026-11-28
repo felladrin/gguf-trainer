@@ -7,7 +7,7 @@
 //     drift between callers
 // These carry the non-trivial logic of the export-ergonomics + OOM-guard work;
 // importing webgpu.ts here is safe (no top-level GPU access).
-// Run:  deno run tests/export-extras.ts
+// Run:  bun tests/export-extras.ts
 import { dequantize, GGMLType, parseQuantList, serializeF32 } from "../src/gguf/quantize.ts";
 import { addMatrix, addVector, tensorLoader } from "../src/arch/common.ts";
 import { GGUFWriter, readGGUF } from "../src/gguf/gguf.ts";
