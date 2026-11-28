@@ -63,6 +63,7 @@ import {
   srcSoftCeBwdP,
   srcSoftCeBwdQ,
   srcSoftCeFwd,
+  TANH_PARTS,
 } from "./wgsl.ts";
 import type { AttnDims } from "./wgsl.ts";
 
@@ -1118,13 +1119,15 @@ export class WebGPUBackend implements OpsBackend {
     const ex = this.entryFor(x);
     const { t: out, e: eo } = this.makeOut(x.shape, [x]);
     const n = out.size;
-    // tanh-approx GELU (ggml GGML_UNARY_OP_GELU): 0.5·x·(1+tanh(K·(x+A·x³))).
+    // tanh-approx GELU (ggml GGML_UNARY_OP_GELU): 0.5·x·(1+tanh(K·(x+A·x³))),
+    // written with p = (1+tanh u)/2 and q = (1-tanh² u)/4 from TANH_PARTS:
+    // gelu = x·p, and its derivative 0.5(1+tanh) + 0.5x(1-tanh²)u' = p + 2x·q·u'.
     this.dispatch(
       srcElementwise(
         [bindF32(0, "XB", "read"), bindF32(1, "YB", "read_write")],
         n,
         "let x = XB[i]; let u = 0.7978845608028654 * (x + 0.044715 * x*x*x);" +
-          " YB[i] = 0.5 * x * (1.0 + tanh(u));",
+          ` ${TANH_PARTS} YB[i] = x * p;`,
       ),
       [ex.data, eo.data],
       ceilDiv(n, 256),
@@ -1137,8 +1140,8 @@ export class WebGPUBackend implements OpsBackend {
           [bindF32(0, "GB", "read"), bindF32(1, "XB", "read"), bindF32(2, "DX", "read_write")],
           n,
           "let x = XB[i]; let x2 = x*x; let u = 0.7978845608028654 * (x + 0.044715 * x*x2);" +
-            " let th = tanh(u); let dudx = 0.7978845608028654 * (1.0 + 0.134145 * x2);" +
-            " let g = 0.5 * (1.0 + th) + 0.5 * x * (1.0 - th*th) * dudx;" +
+            ` ${TANH_PARTS} let dudx = 0.7978845608028654 * (1.0 + 0.134145 * x2);` +
+            " let g = p + 2.0 * x * q * dudx;" +
             " DX[i] = DX[i] + GB[i] * g;",
         ),
         [eo.grad, ex.data, ex.grad],

@@ -105,6 +105,7 @@ async function opCase(
   name: string,
   inputs: Tensor[],
   fwd: () => Tensor,
+  tol: { fwd: typeof FWD; bwd: typeof BWD } = { fwd: FWD, bwd: BWD },
 ) {
   // Reference.
   for (const t of inputs) t.zeroGrad();
@@ -127,9 +128,9 @@ async function opCase(
     gpu.seedGradFromHost(gpuOut);
     gpuOut._backward();
     await gpu.sync([gpuOut]);
-    ok = compare(`${name}.out`, gpuOut.data, refData, FWD) && ok;
+    ok = compare(`${name}.out`, gpuOut.data, refData, tol.fwd) && ok;
     for (let k = 0; k < inputs.length; k++) {
-      ok = compare(`${name}.dInput${k}`, inputs[k].grad, refGrads[k], BWD) && ok;
+      ok = compare(`${name}.dInput${k}`, inputs[k].grad, refGrads[k], tol.bwd) && ok;
     }
   } finally {
     gpu.uninstall();
@@ -742,6 +743,24 @@ async function main() {
   {
     const x = randTensor([5, 7], rng, 1.5);
     await opCase(gpu, "gelu", [x], () => gelu(x));
+  }
+  {
+    // WGSL leaves tanh's accuracy to the implementation, and Windows CI's
+    // D3D12 adapter (WARP, software) returned tanh(4.99) = 1.0048: gelu(3.80)
+    // came out larger than 3.80. The random case above caught it only by luck
+    // of an input near 3.8, inside its loose tolerance by 20%. At x = -3.8 the
+    // old kernel also failed here on Metal, whose tanh is fine: 1 + tanh(u) is
+    // 9.3e-5 there, a difference of two numbers near 1 (TANH_PARTS in wgsl.ts).
+    // The inputs cover 0, tiny |u|, that bend, and |u| large enough that exp(2u)
+    // overflows f32 (x = ±50 gives |u| ~ 4500).
+    const v = [0, 1e-4, -1e-4, 3.8, -3.8, 10, -10, 50, -50, 100, -100];
+    const x = Tensor.zeros([v.length], true);
+    x.data.set(v);
+    const tight = { atol: 1e-7, rtol: 1e-5 };
+    await opCase(gpu, "gelu at tiny and large |x|", [x], () => gelu(x), {
+      fwd: tight,
+      bwd: tight,
+    });
   }
   {
     const x = randTensor([4, 6], rng);

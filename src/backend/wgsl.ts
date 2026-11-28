@@ -195,6 +195,23 @@ ${fragA}${fragB}${macs}    }
 ${stores}}`;
 }
 
+/**
+ * WGSL statements that set `p` = (1 + tanh(u)) / 2 and `q` = (1 - tanh(u)^2) / 4,
+ * for a `u` already in scope: the two quantities tanh-approx GELU needs.
+ *
+ * Not through the built-in tanh. WGSL leaves its accuracy to the implementation,
+ * and the D3D12 adapter on Windows CI (WARP, software) returned tanh(4.99) =
+ * 1.0048, past the function's own bound, so gelu(3.80) came out larger than
+ * 3.80. And even an exact tanh loses most of its digits in 1 + tanh(u) for
+ * negative u: at u = -4.99 that is 9.3e-5, the difference of two numbers near 1.
+ * With t = exp(-2|u|), which is in (0, 1] for every u and never overflows:
+ * 1 + tanh(u) = 2/(1 + t) for u >= 0 and 2t/(1 + t) below, and
+ * 1 - tanh(u)^2 = 4t/(1 + t)^2. No subtraction anywhere, so both keep full f32
+ * precision for every u, and p stays in [0, 1].
+ */
+export const TANH_PARTS = "let t = exp(-2.0 * abs(u)); let r = 1.0 / (1.0 + t);" +
+  " let p = select(t * r, r, u >= 0.0); let q = t * r * r;";
+
 /** Elementwise kernel over N threads; body sees index `i`. */
 export function srcElementwise(bindings: string[], n: number, body: string): string {
   return `
