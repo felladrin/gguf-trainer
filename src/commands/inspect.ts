@@ -79,6 +79,28 @@ async function run(v: Values) {
     } catch {
       resume = undefined;
     }
+    // The facts the text output prints in prose, as fields, so a caller (the
+    // desktop app's model page) need not parse prose. Each is undefined when the
+    // file cannot answer it, as resume is.
+    let architecture: string | undefined, summary: string | undefined;
+    let contextLength: number | undefined;
+    try {
+      const arch = archFromGGUF(g);
+      const cfg = arch.configFromGGUF(g);
+      architecture = arch.name;
+      summary = arch.describe(cfg);
+      contextLength = cfg.maxSeq;
+    } catch {
+      architecture = undefined;
+    }
+    let vocabSize: number | undefined, chatml: boolean | undefined;
+    try {
+      const t = tokenizerFromGGUF(g);
+      vocabSize = t.tokens.length;
+      chatml = CHATML_SPECIALS.every((x) => t.specials?.includes(x));
+    } catch {
+      vocabSize = undefined;
+    }
     console.log(JSON.stringify(
       {
         file: path,
@@ -86,6 +108,11 @@ async function run(v: Values) {
         ggufVersion: g.version,
         tensorCount: g.tensors.length,
         parameterCount: params,
+        architecture,
+        summary,
+        contextLength,
+        vocabSize,
+        chatml,
         metadata: meta,
         tensors: v.bool("tensors")
           ? g.tensors.map((t) => ({ name: t.name, dims: t.dims, type: t.type }))
@@ -159,6 +186,8 @@ export function resumeFlags(g: GGUFFile): string {
 
 export const inspectCommand: Command = {
   name: "inspect",
+  group: "ship a model",
+  gpu: false,
   summary: "Print a GGUF file's metadata, shape and resume flags; optionally extract its vocab.",
   details:
     `The "Resume with:" line is the point: it prints the exact architecture flags \`pretrain\`
@@ -179,6 +208,7 @@ tokenizer, then point \`chat-corpus --tokenizer\` at the result.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF file to read",
     },
@@ -187,6 +217,7 @@ tokenizer, then point \`chat-corpus --tokenizer\` at the result.`,
       name: "dump-tokenizer",
       type: "string",
       placeholder: "PATH",
+      path: "file-out",
       describe:
         "write the checkpoint's vocab as a .tokenizer.json, so `chat-corpus` and `finetune` can " +
         "encode a corpus against a downloaded model",

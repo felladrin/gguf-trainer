@@ -229,6 +229,8 @@ function typeName(t: number): string {
 
 export const demoCommand: Command = {
   name: "demo",
+  group: "check the install",
+  gpu: true,
   summary: "Train a tiny model on a toy corpus end to end. The install check.",
   details: `Runs the whole pipeline in under a minute: trains a small Gemma3 on a toy corpus,
 exports it at f16, q8_0 and q4_0, re-parses each file and verifies the structure. No
@@ -241,6 +243,7 @@ If this passes, the engine works and any later failure is about data, flags or h
       name: "out-dir",
       type: "string",
       placeholder: "DIR",
+      path: "dir-out",
       default: "demo-out",
       describe: "where to write the three GGUF files it builds",
     },

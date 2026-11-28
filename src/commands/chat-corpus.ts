@@ -290,6 +290,8 @@ async function run(v: Values) {
 
 export const chatCorpusCommand: Command = {
   name: "chat-corpus",
+  group: "prepare data",
+  gpu: false,
   summary: "Turn a chat dataset into SFT tokens plus an assistant-only loss mask.",
   details: `Renders every conversation through the exporter's own chat template, encodes it with
 the BASE MODEL'S tokenizer, and writes five files:
@@ -316,6 +318,7 @@ automatically.`,
       name: "data",
       type: "string",
       placeholder: "ID|PATH",
+      path: "file-in",
       required: true,
       describe: "Hugging Face dataset id, or a local .jsonl of conversations",
     },
@@ -323,6 +326,7 @@ automatically.`,
       name: "out",
       type: "string",
       placeholder: "PREFIX",
+      path: "prefix-out",
       required: true,
       describe:
         "output prefix for the .tokens, .tokens.id, .mask, .tokenizer.json and .template.txt",
@@ -331,6 +335,7 @@ automatically.`,
       name: "tokenizer",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the base model's tokenizer.json, reused verbatim",
     },

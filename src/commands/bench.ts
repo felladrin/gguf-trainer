@@ -299,6 +299,8 @@ async function run(v: Values) {
 
 export const benchCommand: Command = {
   name: "bench",
+  group: "check the install",
+  gpu: true,
   summary: "Time the WebGPU kernels at fixed shapes (attention, GEMM, cross-entropy, norm).",
   details:
     `Forward and backward per iteration, at the published 95M geometry by default, so a kernel

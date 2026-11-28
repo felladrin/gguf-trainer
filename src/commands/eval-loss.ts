@@ -141,6 +141,8 @@ async function run(v: Values) {
 
 export const evalLossCommand: Command = {
   name: "eval-loss",
+  group: "evaluate",
+  gpu: true,
   summary: "Held-out validation loss for a checkpoint, on a fixed set of windows.",
   details: `The trend signal the training loss cannot give you: per-step loss is one noisy batch,
 this is a fixed, seeded sample of held-out windows, so the number is directly comparable
@@ -160,6 +162,7 @@ optimistic; pass a separate token file with --holdout 1 for a true generalizatio
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF to score",
     },
@@ -167,6 +170,7 @@ optimistic; pass a separate token file with --holdout 1 for a true generalizatio
       name: "data",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: ".tokens file to sample windows from",
     },

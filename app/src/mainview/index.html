@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GGUF Trainer</title>
+    <link rel="stylesheet" href="index.css" />
+  </head>
+  <body>
+    <aside class="sidebar" aria-label="Navigation">
+      <div class="brand">GGUF Trainer</div>
+      <nav id="top-nav" class="side-group" aria-label="Main"></nav>
+      <section class="side-group" aria-labelledby="running-heading">
+        <h2 id="running-heading" class="group-heading">Now running</h2>
+        <div id="running"></div>
+      </section>
+      <section id="guides-section" class="side-group" aria-labelledby="guides-heading" hidden>
+        <h2 id="guides-heading" class="group-heading">Guides in progress</h2>
+        <div id="guides"></div>
+      </section>
+      <section class="side-group runs-section" aria-labelledby="runs-heading">
+        <h2 id="runs-heading" class="group-heading">Runs</h2>
+        <ul id="runs" class="runs"></ul>
+      </section>
+      <details class="side-group advanced">
+        <summary class="group-heading">Advanced: all commands</summary>
+        <nav id="commands" aria-label="All commands"></nav>
+      </details>
+      <footer class="workspace">
+        <div class="workspace-label">Workspace folder</div>
+        <div id="workspace-path" class="workspace-path"></div>
+        <button id="workspace-change" class="button small" type="button">Change…</button>
+      </footer>
+    </aside>
+    <main id="main" class="main" tabindex="-1">
+      <p class="empty">Loading the trainer's commands…</p>
+    </main>
+    <script type="module" src="index.js"></script>
+  </body>
+</html>

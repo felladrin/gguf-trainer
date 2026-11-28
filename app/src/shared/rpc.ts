@@ -1,0 +1,64 @@
+// The messages between the main process and the window. Types only: both sides
+// import it, and it emits no code.
+
+import type { RPCSchema } from "electrobun/view";
+import type { JobState } from "./jobs.ts";
+import type { RecipeState } from "./recipes.ts";
+import type { Checkpoint, Series } from "./runs.ts";
+import type { CliSchema, PathKind } from "./schema.ts";
+
+export interface AppInfo {
+  workspace: string;
+  runsDir: string;
+  engineDir: string;
+  /** "bundle" inside the packaged app, "repo" for a dev build run from the checkout. */
+  engineSource: "bundle" | "repo";
+  /** Where the children's PATH came from: the login shell, or the app's own environment. */
+  pathSource: string;
+}
+
+export interface LogLine {
+  stream: "out" | "err";
+  text: string;
+}
+
+export type AppRPC = {
+  bun: RPCSchema<{
+    requests: {
+      getSchema: { params: {}; response: CliSchema };
+      getInfo: { params: {}; response: AppInfo };
+      chooseWorkspace: { params: {}; response: AppInfo };
+      pickPath: { params: { kind: PathKind; current: string }; response: { path: string | null } };
+      startJob: { params: { command: string; argv: string[] }; response: { id: string } };
+      cancelJob: { params: { id: string }; response: { ok: boolean } };
+      listRuns: { params: {}; response: JobState[] };
+      /** The tail of a run's log, and how many lines the log had in total. */
+      getRunLog: {
+        params: { id: string; tail: number };
+        response: { lines: LogLine[]; total: number };
+      };
+      /** A training run's loss curve and checkpoints, from its whole log. */
+      getRunSeries: {
+        params: { id: string };
+        response: { series: Series; checkpoints: (Checkpoint & { at: number | null })[] };
+      };
+      /** A quick CLI query (inspect --json) that is not recorded as a run. Commands that need the GPU are refused. */
+      runQuick: {
+        params: { args: string[] };
+        response: { code: number | null; stdout: string; stderr: string };
+      };
+      listRecipes: { params: {}; response: RecipeState[] };
+      saveRecipe: { params: { state: RecipeState }; response: { ok: boolean } };
+      deleteRecipe: { params: { id: string }; response: { ok: boolean } };
+    };
+    messages: {};
+  }>;
+  webview: RPCSchema<{
+    requests: {};
+    messages: {
+      jobUpdate: JobState;
+      /** Lines `from` to `from + lines.length` of the job's log, counted from 0. */
+      jobLines: { id: string; from: number; lines: LogLine[] };
+    };
+  }>;
+};

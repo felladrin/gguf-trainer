@@ -43,6 +43,8 @@ async function run(v: Values) {
 
 export const generateCommand: Command = {
   name: "generate",
+  group: "ship a model",
+  gpu: true,
   summary: "Greedy-complete a prompt with a checkpoint, without llama.cpp.",
   details: `Greedy decoding only, which makes it reproducible: same model, same prompt, same
 output, every time. That is what you want from a smoke test.
@@ -60,6 +62,7 @@ repetition penalty.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF to run",
     },

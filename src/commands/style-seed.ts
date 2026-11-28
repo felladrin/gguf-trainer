@@ -172,6 +172,8 @@ async function run(v: Values) {
 
 export const styleSeedCommand: Command = {
   name: "style-seed",
+  group: "prepare data",
+  gpu: false,
   summary: "Sample a filtered chat corpus from smoltalk, ready to be rewritten.",
   details: `Optional workflow. Builds the input for \`style-restyle\`: a weighted, filtered,
 deduplicated sample of HuggingFaceTB/smoltalk, the SFT set built for models in the 135M to
@@ -192,6 +194,7 @@ Filters: 2-12 messages, strict user/assistant alternation ending on the assistan
       name: "out",
       type: "string",
       placeholder: "PATH",
+      path: "file-out",
       required: true,
       describe: "output .jsonl, one conversation per line",
     },

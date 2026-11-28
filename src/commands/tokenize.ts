@@ -175,6 +175,8 @@ async function run(v: Values) {
 
 export const tokenizeCommand: Command = {
   name: "tokenize",
+  group: "prepare data",
+  gpu: false,
   summary: "Turn a text corpus into the binary token stream the trainer reads.",
   details: `Trains a byte-level BPE vocab on a bounded sample of the corpus, then encodes the
 whole thing and writes three files:
@@ -199,6 +201,7 @@ multi-GB. The vocab is trained on a sample of the first part.`,
       name: "text",
       type: "string",
       placeholder: "PATH[,PATH]",
+      path: "file-in",
       required: true,
       describe: "raw UTF-8 corpus file(s), comma-separated; documents split on <|endoftext|>",
     },
@@ -206,6 +209,7 @@ multi-GB. The vocab is trained on a sample of the first part.`,
       name: "out",
       type: "string",
       placeholder: "PREFIX",
+      path: "prefix-out",
       required: true,
       describe:
         "output prefix; writes <prefix>.tokens, <prefix>.tokens.id and <prefix>.tokenizer.json",

@@ -1,0 +1,185 @@
+// What the run view derives from a stored run: the argv that resumes it, the
+// form values that rebuild it, where its checkpoints are, and the loss curve.
+
+import type { FormValues } from "./argv.ts";
+import type { CliCommand } from "./schema.ts";
+import { parseCkptLine, parseStepLine } from "../../../src/train/progress.ts";
+
+/** The value after `--name` in an argv, or null when the flag is absent. */
+export function flagValue(argv: string[], name: string): string | null {
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
+}
+
+/** `argv` with `--name value` set: an existing occurrence is replaced in place, never repeated. */
+export function setFlag(argv: string[], name: string, value: string): string[] {
+  const out: string[] = [];
+  let set = false;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === `--${name}`) {
+      if (!set) out.push(argv[i], value);
+      set = true;
+      i++;
+      continue;
+    }
+    out.push(argv[i]);
+  }
+  return set ? out : [...out, `--${name}`, value];
+}
+
+export type ResumePlan = { ok: true; argv: string[] } | { ok: false; reason: string };
+
+/**
+ * The argv that continues an interrupted training run from its last checkpoint.
+ * `--resume` points at the run's own `--out`, which every checkpoint overwrites,
+ * and `--start-step` moves to the checkpoint's step. `--steps` stays as it was:
+ * the LR schedule is derived from it (agents.md, invariant 6), so changing it
+ * would reshape the schedule mid-run.
+ */
+export function resumeArgv(
+  command: string,
+  argv: string[],
+  lastCkptStep: number | null,
+): ResumePlan {
+  if (command !== "pretrain" && command !== "finetune") {
+    return {
+      ok: false,
+      reason: `${command} does not write checkpoints, so there is nothing to resume.`,
+    };
+  }
+  const out = flagValue(argv, "out");
+  if (!out) {
+    return {
+      ok: false,
+      reason: "This run has no --out, so there is no checkpoint file to resume from.",
+    };
+  }
+  if (lastCkptStep === null) {
+    return {
+      ok: false,
+      reason:
+        "This run stopped before its first checkpoint, so there is nothing to resume from yet.",
+    };
+  }
+  return {
+    ok: true,
+    argv: setFlag(setFlag(argv, "resume", out), "start-step", String(lastCkptStep)),
+  };
+}
+
+/**
+ * Form values that rebuild a stored argv, for "Edit and run". The inverse of
+ * buildArgv for every argv buildArgv can produce. A flag the command does not
+ * have is an error, not a silently dropped value.
+ */
+export function argvToValues(command: CliCommand, argv: string[]): FormValues {
+  const byName = new Map(command.flags.map((f) => [f.name, f]));
+  const values: FormValues = {};
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith("--")) throw new Error(`unexpected argument "${token}" in a stored argv`);
+    const name = token.slice(2);
+    const flag = byName.get(name);
+    if (flag?.type === "boolean") {
+      values[name] = true;
+      continue;
+    }
+    const negated = name.startsWith("no-") ? byName.get(name.slice(3)) : undefined;
+    if (negated?.type === "boolean") {
+      values[negated.name] = false;
+      continue;
+    }
+    if (!flag) throw new Error(`${command.name} has no flag --${name}`);
+    if (i + 1 >= argv.length) throw new Error(`--${name} has no value in the stored argv`);
+    values[name] = argv[++i];
+  }
+  return values;
+}
+
+/** Where `pretrain --keep-checkpoints` writes step N. Mirrors stepCheckpointPath in src/commands/pretrain.ts. */
+export function stepCheckpointPath(out: string, step: number): string {
+  return out.replace(/(\.gguf)?$/, `-step${step}.gguf`);
+}
+
+export interface Checkpoint {
+  step: number;
+  /** The file holding this checkpoint now: its own file with --keep-checkpoints, else --out, which later checkpoints overwrite. */
+  path: string;
+  /** False when a later checkpoint has since overwritten the same file. */
+  current: boolean;
+  sizeMB: number;
+  loss: number;
+}
+
+/** Every checkpoint a training run's log reports, oldest first. */
+export function checkpointsFromLog(argv: string[], lines: string[]): Checkpoint[] {
+  const out = flagValue(argv, "out");
+  if (!out) return [];
+  const keep = argv.includes("--keep-checkpoints");
+  const found = lines.map(parseCkptLine).filter((c) => c !== null);
+  return found.map((c, i) => ({
+    step: c.step,
+    path: keep ? stepCheckpointPath(out, c.step) : out,
+    current: keep || i === found.length - 1,
+    sizeMB: c.sizeMB,
+    loss: c.loss,
+  }));
+}
+
+/** The loss curve, as parallel arrays: all points, kept for the hover readout and redraws. */
+export interface Series {
+  steps: number[];
+  losses: number[];
+}
+
+export function seriesFromLines(lines: string[], into: Series = { steps: [], losses: [] }): Series {
+  for (const line of lines) {
+    const s = parseStepLine(line);
+    if (s && Number.isFinite(s.loss)) {
+      into.steps.push(s.step);
+      into.losses.push(s.loss);
+    }
+  }
+  return into;
+}
+
+/**
+ * At most `buckets` points to draw, from the indices `[from, to)`: the first,
+ * lowest and highest loss of each bucket, in step order. A spike or a dip
+ * survives decimation, so the drawn curve never hides a divergence, and the
+ * drawing cost is bounded by the canvas width, not by the run's length.
+ */
+export function decimate(s: Series, from: number, to: number, buckets: number): number[] {
+  const n = to - from;
+  if (n <= buckets * 3) return Array.from({ length: Math.max(0, n) }, (_, i) => from + i);
+  const picked: number[] = [];
+  for (let b = 0; b < buckets; b++) {
+    const lo = from + Math.floor((b * n) / buckets);
+    const hi = from + Math.floor(((b + 1) * n) / buckets);
+    if (hi <= lo) continue;
+    let min = lo, max = lo;
+    for (let i = lo + 1; i < hi; i++) {
+      if (s.losses[i] < s.losses[min]) min = i;
+      if (s.losses[i] > s.losses[max]) max = i;
+    }
+    for (const i of [...new Set([lo, min, max])].sort((a, b) => a - b)) picked.push(i);
+  }
+  return picked;
+}
+
+/**
+ * Exponential moving average of the loss, the smoothed line drawn over the raw
+ * points. The factor follows the run's length, about a tenth of it: a fixed one
+ * either barely moves on a 30-step run or barely smooths a 100k-step one.
+ */
+export function smooth(
+  losses: number[],
+  alpha = Math.min(0.3, Math.max(0.005, 10 / Math.max(1, losses.length))),
+): number[] {
+  const out = new Array<number>(losses.length);
+  let v = losses[0] ?? 0;
+  for (let i = 0; i < losses.length; i++) {
+    out[i] = v = i === 0 ? losses[0] : v + alpha * (losses[i] - v);
+  }
+  return out;
+}

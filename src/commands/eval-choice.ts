@@ -468,6 +468,8 @@ async function run(v: Values) {
 
 export const evalChoiceCommand: Command = {
   name: "eval-choice",
+  group: "evaluate",
+  gpu: true,
   summary: "Score a model on a multiple-choice benchmark (ARC, HellaSwag, PIQA) or perplexity.",
   details: `Runs the trainer's own forward pass, so it scores a GGUF without llama.cpp. Each
 option is scored by its length-normalized log-likelihood and the highest wins, which is the
@@ -490,6 +492,7 @@ comparable to that board.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF to score",
     },

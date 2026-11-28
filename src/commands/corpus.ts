@@ -324,6 +324,8 @@ async function run(v: Values) {
 
 export const corpusCommand: Command = {
   name: "corpus",
+  group: "prepare data",
+  gpu: false,
   summary: "Download and shuffle a pretraining corpus from Hugging Face datasets.",
   details: `Writes one plain-text file (or several parts) of shuffled documents separated by
 <|endoftext|>, which is what \`tokenize\` expects.
@@ -345,6 +347,7 @@ and disk before starting a real multi-GB download.`,
       name: "out",
       type: "string",
       placeholder: "PATH",
+      path: "file-out",
       describe:
         "output text file; with --parts > 1, the part number is inserted before the extension",
     },

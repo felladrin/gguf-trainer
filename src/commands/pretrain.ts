@@ -791,6 +791,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "data",
     type: "string",
     placeholder: "PATH",
+    path: "file-in",
     required: true,
     describe: "training data: a .tokens file from `tokenize`/`chat-corpus`, or a raw .txt corpus",
   },
@@ -798,6 +799,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "out",
     type: "string",
     placeholder: "PATH",
+    path: "file-out",
     required: true,
     describe: "where to write the GGUF (checkpoints overwrite it in place)",
   },
@@ -844,6 +846,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "resume",
     type: "string",
     placeholder: "PATH",
+    path: "file-in",
     describe:
       "continue from an existing GGUF checkpoint; its architecture must match the flags above",
   },
@@ -937,6 +940,7 @@ const INJECT_FLAGS: Flag[] = [
     name: "inject",
     type: "string",
     placeholder: "PATH",
+    path: "file-in",
     describe:
       "second .tokens stream to mix in during the LR cooldown (the MiniCPM decay-phase trick)",
   },
@@ -956,6 +960,8 @@ const INJECT_FLAGS: Flag[] = [
 
 export const pretrainCommand: Command = {
   name: "pretrain",
+  group: "train",
+  gpu: true,
   summary: "Train a base model from scratch, or continue one with --resume.",
   details: `Full-sequence next-token loss on unlabeled text. Every token is a target.
 
@@ -978,6 +984,8 @@ you care about how much work an interruption costs rather than how many steps it
 
 export const finetuneCommand: Command = {
   name: "finetune",
+  group: "train",
+  gpu: true,
   summary: "Fine-tune a checkpoint on chat data, supervising only the assistant turns.",
   details: `The same training loop as \`pretrain\`, with two differences that make it SFT:
 --mask restricts the loss to assistant turns, and --template embeds the chat template in
@@ -999,6 +1007,7 @@ does not reshape it.`,
       name: "mask",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "assistant-only supervision mask from `chat-corpus` (this is what makes it SFT)",
     },
@@ -1006,6 +1015,7 @@ does not reshape it.`,
       name: "template",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       describe:
         "chat template to embed in the exported GGUF (the .template.txt from `chat-corpus`)",
     },

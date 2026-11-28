@@ -21,7 +21,7 @@ const BIN = "bun cli.ts";
 function commandList(): string {
   const groups = new Map<string, Command[]>();
   for (const c of COMMANDS) {
-    const group = c.name.startsWith("eval") ? "evaluate" : GROUP[c.name] ?? "other";
+    const group = c.group;
     groups.set(group, [...(groups.get(group) ?? []), c]);
   }
   const lines = [
@@ -44,22 +44,6 @@ function commandList(): string {
   );
   return lines.join("\n");
 }
-
-const GROUP: Record<string, string> = {
-  corpus: "prepare data",
-  tokenize: "prepare data",
-  "chat-corpus": "prepare data",
-  "style-seed": "prepare data",
-  "style-restyle": "prepare data",
-  pretrain: "train",
-  finetune: "train",
-  export: "ship a model",
-  inspect: "ship a model",
-  generate: "ship a model",
-  demo: "check the install",
-  bench: "check the install",
-  archs: "check the install",
-};
 
 function fail(message: string, code: number): never {
   console.error(`error: ${message}`);

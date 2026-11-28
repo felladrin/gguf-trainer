@@ -1,0 +1,315 @@
+// One run: its status, progress, loss chart, checkpoints and log, and the
+// actions that start it again.
+
+import { displayCommand } from "../../shared/argv.ts";
+import { type JobState, stepsAtRisk } from "../../shared/jobs.ts";
+import type { LogLine } from "../../shared/rpc.ts";
+import { argvToValues, type Checkpoint, flagValue, resumeArgv } from "../../shared/runs.ts";
+import { parseCkptLine, parseStepLine } from "../../../../src/train/progress.ts";
+import { go, listen, rpc, state } from "../app.ts";
+import { LossChart } from "../chart.ts";
+import { badge, basename, button, el, kids, note, when } from "../dom.ts";
+
+/** Log lines kept in the DOM. Older lines stay in the run's log.txt. */
+const LOG_LINES = 2000;
+const TRAINS = new Set(["pretrain", "finetune"]);
+
+export function statusText(r: JobState): string {
+  if (r.status === "failed" && r.exitCode !== null) {
+    const why = r.exitCode === 1
+      ? "a flag or an input was wrong"
+      : r.exitCode === 2
+      ? "it stopped partway"
+      : "";
+    return `failed (exit ${r.exitCode}${why ? `: ${why}` : ""})`;
+  }
+  if (r.status === "failed" && r.signal) return `failed (stopped by ${r.signal})`;
+  if (r.status === "queued") return r.gpu ? "waiting for the GPU" : "queued";
+  return r.status;
+}
+
+/** The step a training run is at, out of its --steps, for the progress bars. */
+export function progress(r: JobState): { step: number; total: number } | null {
+  const total = Number(flagValue(r.argv, "steps"));
+  if (!r.lastStep || !(total > 0)) return null;
+  return { step: r.lastStep.step, total };
+}
+
+export function progressBar(r: JobState): HTMLElement | null {
+  const p = progress(r);
+  if (!p) return null;
+  const bar = el("progress", { className: "progress", max: p.total, value: p.step });
+  bar.setAttribute("aria-label", `step ${p.step} of ${p.total}`);
+  return bar;
+}
+
+function stat(label: string, value: string) {
+  return el(
+    "div",
+    { className: "stat" },
+    el("div", { className: "stat-label", textContent: label }),
+    el("div", { className: "stat-value", textContent: value || "–" }),
+  );
+}
+
+export function renderRun(id: string, main: HTMLElement): () => void {
+  const head = el("div");
+  const actions = el("div", { className: "actions-row wrap" });
+  const chartBox = el("section", { className: "section" });
+  const ckptBox = el("section", { className: "section" });
+  const log = el("div", { className: "log mono", role: "log" });
+  const logState = { total: 0, loading: true };
+  let chart: LossChart | null = null;
+  // Points that arrive while the whole-log series loads; replayed after it, past its last step.
+  let early: { step: number; loss: number; ckpt: boolean }[] | null = [];
+  let checkpoints: (Checkpoint & { at: number | null })[] = [];
+
+  main.append(
+    el(
+      "div",
+      { className: "page" },
+      head,
+      actions,
+      chartBox,
+      ckptBox,
+      el("section", { className: "section" }, el("h2", { textContent: "Log" }), log),
+    ),
+  );
+
+  const r0 = state.runs.get(id);
+  if (!r0) {
+    head.append(
+      el("p", { className: "empty", textContent: "This run is not in the list any more." }),
+    );
+    return () => {};
+  }
+
+  const renderHead = (r: JobState) => {
+    const step = r.lastStep;
+    const active = r.status === "queued" || r.status === "running";
+    const risk = stepsAtRisk(r);
+    const p = progress(r);
+    const cancel = button(
+      r.cancelRequested ? "Stopping…" : "Cancel",
+      () => void rpc.request.cancelJob({ id: r.id }),
+      "button danger",
+    );
+    cancel.disabled = r.cancelRequested;
+    const riskText = r.cancelRequested
+      ? ""
+      : risk === null
+      ? ""
+      : risk === 0
+      ? "Nothing to lose: the latest step is saved."
+      : `Cancel now and ${risk} step${risk === 1 ? "" : "s"} since ${
+        r.lastCkpt ? `the checkpoint at step ${r.lastCkpt.step}` : "the start"
+      } are lost.`;
+    head.replaceChildren(...kids(
+      el(
+        "div",
+        { className: "page-head" },
+        el("h1", { textContent: r.command }),
+        badge(r.status, statusText(r)),
+      ),
+      el("p", {
+        className: "summary",
+        textContent: `Queued ${when(r.queuedAt)}${
+          r.startedAt ? `, started ${when(r.startedAt)}` : ""
+        }${r.endedAt ? `, ended ${when(r.endedAt)}` : ""}.${r.note ? ` ${r.note}.` : ""}`,
+      }),
+      el("code", {
+        className: "command-line",
+        textContent: displayCommand("bun cli.ts", r.command, r.argv),
+      }),
+      step
+        ? el(
+          "div",
+          { className: "stats" },
+          stat("step", p ? `${step.step} of ${p.total}` : String(step.step)),
+          stat("loss", step.loss.toFixed(4)),
+          stat("rate", `${step.rate.toFixed(3)} steps/s`),
+          stat("time left", step.eta),
+        )
+        : null,
+      active ? progressBar(r) : null,
+      active
+        ? el("div", { className: "cancel-row" }, cancel, el("span", { textContent: riskText }))
+        : null,
+      el(
+        "details",
+        { className: "section" },
+        el("summary", { textContent: "Files and folders" }),
+        el(
+          "dl",
+          { className: "paths" },
+          ...r.paths.flatMap((
+            x,
+          ) => [
+            el("dt", { textContent: `--${x.flag}` }),
+            el("dd", {
+              className: "mono",
+              textContent: x.value + (x.fromDefault ? "  (default)" : ""),
+            }),
+          ]),
+          el("dt", { textContent: "working folder" }),
+          el("dd", { className: "mono", textContent: r.cwd }),
+        ),
+      ),
+    ));
+    renderActions(r);
+  };
+
+  const renderActions = (r: JobState) => {
+    const cmd = state.schema?.commands.find((c) => c.name === r.command);
+    const ended = r.status !== "queued" && r.status !== "running";
+    const items: HTMLElement[] = [];
+    if (TRAINS.has(r.command) && (r.status === "cancelled" || r.status === "failed")) {
+      const plan = resumeArgv(r.command, r.argv, r.lastCkpt?.step ?? null);
+      const b = button("Resume from the last checkpoint", async () => {
+        if (!plan.ok) return;
+        const { id: next } = await rpc.request.startJob({ command: r.command, argv: plan.argv });
+        go({ kind: "run", id: next });
+      }, "button primary");
+      b.disabled = !plan.ok;
+      items.push(b);
+      if (!plan.ok) items.push(el("span", { className: "note", textContent: plan.reason }));
+    }
+    if (ended) {
+      items.push(button("Run again", async () => {
+        const { id: next } = await rpc.request.startJob({ command: r.command, argv: r.argv });
+        go({ kind: "run", id: next });
+      }));
+    }
+    if (cmd) {
+      items.push(
+        button(
+          "Edit and run",
+          () => go({ kind: "command", name: r.command, values: argvToValues(cmd, r.argv) }),
+        ),
+      );
+    }
+    const out = flagValue(r.argv, "out");
+    if (r.status === "succeeded" && TRAINS.has(r.command) && out) {
+      items.push(button("Open the model", () => go({ kind: "model", path: out })));
+    }
+    actions.replaceChildren(...items);
+  };
+
+  const renderCheckpoints = () => {
+    if (!TRAINS.has(r0.command)) return;
+    const rows = checkpoints.map((c) =>
+      el(
+        "tr",
+        {},
+        el("td", { textContent: String(c.step) }),
+        el("td", { className: "mono", textContent: basename(c.path), title: c.path }),
+        el("td", { textContent: `${c.sizeMB} MB` }),
+        el("td", { textContent: c.loss.toFixed(3) }),
+        el("td", { textContent: when(c.at) || "–" }),
+        el(
+          "td",
+          {},
+          c.current
+            ? button("Open", () => go({ kind: "model", path: c.path }), "button small")
+            : el("span", { className: "note", textContent: "overwritten by a later one" }),
+        ),
+      )
+    );
+    ckptBox.replaceChildren(...kids(
+      el("h2", { textContent: "Checkpoints" }),
+      rows.length
+        ? el(
+          "table",
+          { className: "table" },
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              ...["step", "file", "size", "loss", "time", ""].map((t) =>
+                el("th", { textContent: t })
+              ),
+            ),
+          ),
+          el("tbody", {}, ...rows),
+        )
+        : el("p", {
+          className: "note",
+          textContent: "No checkpoint yet. A run writes one every --checkpoint-every steps.",
+        }),
+      rows.length && !r0.argv.includes("--keep-checkpoints")
+        ? note(
+          "Each checkpoint overwrites the same file, so only the latest can be opened. Add --keep-checkpoints to keep every one.",
+        )
+        : null,
+    ));
+  };
+
+  const appendLog = (lines: LogLine[]) => {
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+    for (const l of lines) {
+      log.append(el("div", { className: l.stream === "err" ? "err" : "", textContent: l.text }));
+    }
+    while (log.childElementCount > LOG_LINES) log.firstElementChild!.remove();
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  };
+
+  renderHead(r0);
+  if (TRAINS.has(r0.command)) {
+    chart = new LossChart();
+    chartBox.append(el("h2", { textContent: "Loss" }), chart.element);
+    void rpc.request.getRunSeries({ id }).then((s) => {
+      checkpoints = s.checkpoints;
+      chart!.set(s.series, s.checkpoints.map((c) => c.step));
+      const last = s.series.steps.at(-1) ?? -Infinity;
+      const lastCkpt = s.checkpoints.at(-1)?.step ?? -Infinity;
+      for (const p of early ?? []) {
+        if (p.ckpt && p.step > lastCkpt) chart!.addCheckpoint(p.step);
+        if (!p.ckpt && p.step > last) chart!.add(p.step, p.loss);
+      }
+      early = null;
+      renderCheckpoints();
+    });
+  }
+
+  const stop = listen({
+    jobUpdate: (job) => {
+      if (job?.id !== id) return;
+      renderHead(job);
+      if (TRAINS.has(job.command) && job.checkpoints.length !== checkpoints.length) {
+        void rpc.request.getRunSeries({ id }).then((s) => {
+          checkpoints = s.checkpoints;
+          renderCheckpoints();
+        });
+      }
+    },
+    jobLines: (jobId, from, lines) => {
+      if (jobId !== id || logState.loading) return;
+      // Lines already in the tail fetched when the view opened are skipped.
+      const fresh = lines.slice(Math.max(0, logState.total - from));
+      logState.total = Math.max(logState.total, from + lines.length);
+      appendLog(fresh);
+      for (const l of fresh) {
+        const s = parseStepLine(l.text);
+        const c = parseCkptLine(l.text);
+        if (early && s) early.push({ step: s.step, loss: s.loss, ckpt: false });
+        else if (early && c) early.push({ step: c.step, loss: c.loss, ckpt: true });
+        else if (s) chart?.add(s.step, s.loss);
+        else if (c) chart?.addCheckpoint(c.step);
+      }
+    },
+  });
+
+  void rpc.request.getRunLog({ id, tail: LOG_LINES }).then(({ lines, total }) => {
+    appendLog(lines);
+    logState.total = total;
+    logState.loading = false;
+    log.scrollTop = log.scrollHeight;
+  });
+
+  return () => {
+    stop();
+    chart?.dispose();
+  };
+}

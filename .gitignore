@@ -24,3 +24,10 @@
 
 # Bun installs here; package.json and bun.lock are the record.
 node_modules/
+
+# The desktop app: the staged engine copy, Hutch's project files, and build output.
+/app/.engine/
+/app/.hutch/
+/app/build/
+/app/artifacts/
+/app/.cottontail-tmp/

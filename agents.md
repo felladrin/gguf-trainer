@@ -252,9 +252,11 @@ comparable.
 ### Publish
 
 ```
-bun cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4_0
-cp out/base.gguf.optstate out/My-Model-95M.F32.gguf.optstate   # so others can continue training
+bun cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4_0 --copy-optstate
 ```
+
+`--copy-optstate` puts the optimizer state beside the F32 file as `My-Model-95M.F32.gguf.optstate`,
+so others can continue training from the release.
 
 ## Architectures
 

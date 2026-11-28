@@ -11,11 +11,12 @@
 // round trip fails the run instead of shipping.
 //
 // Any chat template in the source is carried over (a base model has none; an
-// instruct checkpoint does). The optimizer sidecar is NOT touched: copy
-// <in.gguf>.optstate to <out>.optstate yourself if the release is meant to be
-// resumable, since only the f32 export can continue training.
+// instruct checkpoint does). The optimizer sidecar is copied only on request
+// (--copy-optstate), beside the f32 export, since only that one can continue
+// training.
 
 import { readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
+import { copyFileSync, existsSync, renameSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { withTrailingSep } from "../io.ts";
 import { modelFromGGUF } from "../export/load-gguf.ts";
@@ -32,6 +33,20 @@ async function run(v: Values) {
   const name = v.str("name");
   const outDir = withTrailingSep(v.opt("out-dir") ?? dirname(inPath));
   const quants = parseQuantList(v.str("quants"));
+  // Checked before any export work, so a release that cannot be made resumable
+  // stops here rather than after minutes of quantizing.
+  const sidecar = `${inPath}.optstate`;
+  if (v.bool("copy-optstate")) {
+    if (!quants.includes("f32")) {
+      die("--copy-optstate needs f32 in --quants: only the f32 export can continue training");
+    }
+    if (!existsSync(sidecar)) {
+      die(
+        `--copy-optstate: there is no optimizer state at ${sidecar}, so there is nothing to copy. ` +
+          `Drop the flag, or export a checkpoint that has its .optstate beside it`,
+      );
+    }
+  }
 
   const source = await readGGUFFile(inPath).catch(unreadable(`cannot read ${inPath}`));
   const { model, cfg, tokenizer, arch } = modelFromGGUF(source);
@@ -72,10 +87,24 @@ async function run(v: Values) {
       console.log(`  ${path} (${(written / 1e6).toFixed(0)} MB, ${quant})`);
     }
   }
+
+  if (v.bool("copy-optstate")) {
+    const target = `${outDir}${name}.F32.gguf.optstate`;
+    // Temp then rename, like every checkpoint write: an interrupted copy must
+    // not leave a truncated sidecar that a resume would accept.
+    copyFileSync(sidecar, `${target}.tmp`);
+    renameSync(`${target}.tmp`, target);
+    console.log(
+      `  ${target} (${(statSync(target).size / 1e6).toFixed(0)} MB, optimizer state copied from ` +
+        `${sidecar}, so others can continue training)`,
+    );
+  }
 }
 
 export const exportCommand: Command = {
   name: "export",
+  group: "ship a model",
+  gpu: false,
   summary: "Re-export a checkpoint under a release name, with deployment quants.",
   details: `A checkpoint carries whatever name the training run was launched with, which is a run
 label, not a model name. This reads the checkpoint back through the normal loader and
@@ -86,9 +115,9 @@ The f32 copy is byte-compared against the source tensor data before it is accept
 the resumable master, so a silent corruption in the round trip fails the command instead of
 shipping.
 
-The optimizer sidecar is not touched. Copy <model>.optstate to <release>.F32.gguf.optstate
-yourself if the release should be resumable, and note that only the f32 export can continue
-training.`,
+The optimizer sidecar is copied only with --copy-optstate, to <release>.F32.gguf.optstate
+beside the f32 file. Only the f32 export can continue training, so the flag needs f32 in
+--quants.`,
   examples: [
     "export --model out/run.gguf --name My-Model-95M",
     "export --model run.gguf --name My-Model --quants f32,q8_0 --out-dir release/",
@@ -98,6 +127,7 @@ training.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the checkpoint to re-export",
     },
@@ -118,7 +148,16 @@ training.`,
       name: "out-dir",
       type: "string",
       placeholder: "DIR",
+      path: "dir-out",
       describe: "output directory (default: alongside the input)",
+    },
+    {
+      name: "copy-optstate",
+      type: "boolean",
+      default: false,
+      describe:
+        "also copy <model>.optstate to <release>.F32.gguf.optstate, so others can continue " +
+        "training from the release; needs f32 in --quants",
     },
   ],
   run: run,

@@ -8,6 +8,22 @@
 
 export type FlagType = "string" | "number" | "boolean";
 
+/**
+ * What a path flag names, so a UI can offer the right picker: an existing file
+ * or folder to read, or a file, folder or filename prefix to write. A flag that
+ * also takes something else (a Hugging Face dataset id) still declares the path
+ * kind; the value stays free text.
+ */
+export type PathKind = "file-in" | "file-out" | "dir-in" | "dir-out" | "prefix-out";
+
+/** The headings `help` groups commands under, in the order they print. */
+export type CommandGroup =
+  | "prepare data"
+  | "train"
+  | "evaluate"
+  | "ship a model"
+  | "check the install";
+
 export interface Flag {
   name: string; // kebab-case, e.g. "seq-len"
   type: FlagType;
@@ -17,6 +33,7 @@ export interface Flag {
   default?: string | number | boolean;
   placeholder?: string; // shown in help, e.g. "PATH"
   choices?: string[];
+  path?: PathKind;
 }
 
 export interface Command {
@@ -24,6 +41,9 @@ export interface Command {
   summary: string; // one line, shown in the command list
   details?: string; // paragraphs shown under `<cmd> --help`
   examples?: string[];
+  group: CommandGroup;
+  /** Needs a GPU adapter. A caller running jobs side by side runs these one at a time. */
+  gpu: boolean;
   flags: Flag[];
   run: (v: Values) => Promise<void> | void;
 }
@@ -230,6 +250,8 @@ export function schema(commands: Command[], bin: string): unknown {
       summary: c.summary,
       details: c.details?.trim(),
       examples: c.examples ?? [],
+      group: c.group,
+      gpu: c.gpu,
       // Every key is always present, null when absent: a consumer can read
       // flag.default without checking whether the key exists.
       flags: c.flags.map((f) => ({
@@ -240,6 +262,8 @@ export function schema(commands: Command[], bin: string): unknown {
         required: !!f.required,
         default: f.default ?? null,
         choices: f.choices ?? null,
+        placeholder: f.placeholder ?? null,
+        path: f.path ?? null,
       })),
     })),
   };
