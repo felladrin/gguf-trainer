@@ -45,6 +45,15 @@ function specifiers(file: string): string[] {
   return [...text.matchAll(re)].map((m) => m[1] ?? m[2] ?? m[3]);
 }
 
+/**
+ * `f` relative to `base`, with forward slashes whatever the OS: every rule
+ * here compares against names written with "/" (WEBGPU_HOME, tsconfig's
+ * include), and Windows gives backslashes. `p` is a parameter so the win32
+ * form can be checked on any OS.
+ */
+const rel = (base: string, f: string, p: typeof path.posix = path) =>
+  p.relative(base, f).split(p.sep).join("/");
+
 const isPackage = (s: string) => !s.startsWith(".") && !s.startsWith("/") && !s.startsWith("node:");
 
 function tsFiles(dir: string): string[] {
@@ -60,15 +69,15 @@ function engineViolations(base: string): string[] {
   for (const dir of ENGINE_DIRS) {
     for (const f of tsFiles(path.join(base, dir))) {
       for (const s of specifiers(f).filter(isPackage)) {
-        out.push(`${path.relative(base, f)} imports "${s}"`);
+        out.push(`${rel(base, f)} imports "${s}"`);
       }
     }
   }
   for (const f of [...tsFiles(path.join(base, "src")), path.join(base, "cli.ts")]) {
-    if (!fs.existsSync(f) || path.relative(base, f) === WEBGPU_HOME) continue;
+    if (!fs.existsSync(f) || rel(base, f) === WEBGPU_HOME) continue;
     for (const s of specifiers(f)) {
       if (s === "webgpu" || s.startsWith("webgpu/")) {
-        out.push(`${path.relative(base, f)} imports "${s}" (only ${WEBGPU_HOME} may)`);
+        out.push(`${rel(base, f)} imports "${s}" (only ${WEBGPU_HOME} may)`);
       }
     }
   }
@@ -99,7 +108,7 @@ function reachesElectrobun(base: string): Map<string, boolean> {
     memo.set(f, hit);
     return hit;
   };
-  return new Map(files.map((f) => [path.relative(base, f), visit(f, new Set())]));
+  return new Map(files.map((f) => [rel(base, f), visit(f, new Set())]));
 }
 
 /** Rule 2, over a tree rooted at `base`. */
@@ -124,6 +133,14 @@ function check(what: string, ok: boolean, detail: string[] = []): void {
   if (!ok) throw new Error(`${what}:\n  ${detail.join("\n  ")}`);
   console.log(`  ok  ${what}`);
 }
+
+// The Windows CI run reported src/cli/gpu.ts as importing webgpu against itself,
+// because its relative path came back as src\cli\gpu.ts.
+check(
+  "a Windows relative path compares with forward slashes",
+  rel("C:\\repo", "C:\\repo\\src\\cli\\gpu.ts", path.win32) === WEBGPU_HOME,
+  [rel("C:\\repo", "C:\\repo\\src\\cli\\gpu.ts", path.win32)],
+);
 
 const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-imports-"));
 try {

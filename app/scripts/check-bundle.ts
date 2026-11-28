@@ -7,7 +7,8 @@
 // first run. This unpacks the engine and the Bun binary from it with Bun's own
 // zstd and tar, so no system tar or zstd is needed on any OS. A build with no
 // .tar.zst in it is searched as it is. CI runs this after the build on Linux,
-// macOS and Windows.
+// macOS and Windows. On Windows the build folder also holds the installer as a
+// .tar.zst; the app's own archive is the one under a Resources folder.
 
 import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +31,7 @@ function buildDir(): string {
 }
 
 /** Every file under `dir`, as paths with forward slashes. */
-function walk(dir: string, out: string[] = []): string[] {
+export function walk(dir: string, out: string[] = []): string[] {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, e.name);
     if (e.isDirectory()) walk(p, out);
@@ -39,52 +40,67 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-const dir = buildDir();
-let files = walk(dir);
-/** Where the .tar.zst was unpacked, removed at the end. */
-let unpacked: string | null = null;
-const packed = files.filter((f) => f.endsWith(".tar.zst"));
-if (packed.length > 1) throw new Error(`more than one .tar.zst in ${dir}: ${packed.join(", ")}`);
-if (packed.length === 1) {
-  const out = unpacked = mkdtempSync(join(tmpdir(), "gguf-trainer-bundle-"));
-  const tar = Bun.zstdDecompressSync(await Bun.file(packed[0]).bytes());
-  const n = await new Bun.Archive(tar).extract(out, {
-    glob: ["**/engine/**", "**/bun", "**/bun.exe"],
-  });
-  console.log(`unpacked ${n} entries of ${packed[0]} into ${out}`);
-  files = walk(out);
+/**
+ * The app's own .tar.zst among a build's files (forward slashes), or null when
+ * there is none. The app bundle sits under a Resources folder on every system
+ * (Contents/Resources on macOS, <name>/Resources on Windows); a Windows build
+ * also has its installer, "<name>-Setup.tar.zst", at the top. So an archive
+ * under Resources wins, and one elsewhere is used only when there is none.
+ */
+export function pickArchive(files: string[]): string | null {
+  const packed = files.filter((f) => f.endsWith(".tar.zst"));
+  const inResources = packed.filter((f) => f.includes("/Resources/"));
+  const pool = inResources.length ? inResources : packed;
+  if (pool.length > 1) throw new Error(`more than one app archive: ${pool.join(", ")}`);
+  return pool[0] ?? null;
 }
 
-const cli = files.filter((f) => f.endsWith("/engine/cli.ts"));
-const bun = files.filter((f) => /\/bun(\.exe)?$/.test(f) && !f.includes("/engine/"));
-if (cli.length !== 1 || bun.length !== 1) {
-  throw new Error(
-    `expected one engine/cli.ts and one bundled bun, found ${cli.length} and ${bun.length}: ` +
-      [...cli, ...bun].join(", "),
-  );
-}
-if (process.platform !== "win32" && !(statSync(bun[0]).mode & 0o100)) chmodSync(bun[0], 0o755);
-
-/** The job runner's own command line: bundled bun, --no-install, the bundled cli.ts. */
-async function run(args: string[]) {
-  const argv = [bun[0], "--no-install", cli[0], ...args];
-  const p = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(p.stdout).text(),
-    new Response(p.stderr).text(),
-    p.exited,
-  ]);
-  if (code !== 0) throw new Error(`${argv.join(" ")} exited ${code}: ${stderr.trim()}`);
-  return stdout;
-}
-
-try {
-  await check();
-} finally {
-  if (unpacked) rmSync(unpacked, { recursive: true, force: true });
+async function main() {
+  const dir = buildDir();
+  let files = walk(dir);
+  /** Where the .tar.zst was unpacked, removed at the end. */
+  let unpacked: string | null = null;
+  const packed = pickArchive(files);
+  if (packed) {
+    const out = unpacked = mkdtempSync(join(tmpdir(), "gguf-trainer-bundle-"));
+    const tar = Bun.zstdDecompressSync(await Bun.file(packed).bytes());
+    const n = await new Bun.Archive(tar).extract(out, {
+      glob: ["**/engine/**", "**/bun", "**/bun.exe"],
+    });
+    console.log(`unpacked ${n} entries of ${packed} into ${out}`);
+    files = walk(out);
+  }
+  try {
+    await check(files);
+  } finally {
+    if (unpacked) rmSync(unpacked, { recursive: true, force: true });
+  }
 }
 
-async function check() {
+async function check(files: string[]) {
+  const cli = files.filter((f) => f.endsWith("/engine/cli.ts"));
+  const bun = files.filter((f) => /\/bun(\.exe)?$/.test(f) && !f.includes("/engine/"));
+  if (cli.length !== 1 || bun.length !== 1) {
+    throw new Error(
+      `expected one engine/cli.ts and one bundled bun, found ${cli.length} and ${bun.length}: ` +
+        [...cli, ...bun].join(", "),
+    );
+  }
+  if (process.platform !== "win32" && !(statSync(bun[0]).mode & 0o100)) chmodSync(bun[0], 0o755);
+
+  /** The job runner's own command line: bundled bun, --no-install, the bundled cli.ts. */
+  const run = async (args: string[]) => {
+    const argv = [bun[0], "--no-install", cli[0], ...args];
+    const p = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(p.stdout).text(),
+      new Response(p.stderr).text(),
+      p.exited,
+    ]);
+    if (code !== 0) throw new Error(`${argv.join(" ")} exited ${code}: ${stderr.trim()}`);
+    return stdout;
+  };
+
   const version = (await Bun.$`${bun[0]} --version`.text()).trim();
   const schema = JSON.parse(await run(["help", "--json"])) as { commands?: { name: string }[] };
   const names = (schema.commands ?? []).map((c) => c.name);
@@ -98,3 +114,5 @@ async function check() {
       `archs lists ${archs.match(/^\s*(gemma3|llama|qwen3)\b/gm)?.length ?? 0} architectures ✓`,
   );
 }
+
+if (import.meta.main) await main();
