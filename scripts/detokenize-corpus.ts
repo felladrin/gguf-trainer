@@ -1,6 +1,6 @@
 // Undo Penn-Treebank tokenization damage in a plain-text corpus.
 //
-//   deno run -A scripts/detokenize-corpus.ts --in corpus/x.txt --out corpus/x.clean.txt
+//   bun scripts/detokenize-corpus.ts --in corpus/x.txt --out corpus/x.clean.txt
 //
 // Several public fiction corpora (euclaise/writingprompts among them) were
 // tokenized and then imperfectly detokenized, so they ship `` and '' where the
@@ -12,9 +12,11 @@
 // Prose only: it strips leading indentation, which is damage in a detokenized
 // story corpus and meaning in a code one.
 //
-//   deno run tests/detokenize-corpus.ts     # the rules, on fixtures
+//   bun tests/detokenize-corpus.ts     # the rules, on fixtures
 
 /** One line, damage undone. Every rule is idempotent, so a re-run is a no-op. */
+import process from "node:process";
+
 export function detokenizeLine(line: string): string {
   return line
     .replace(/``\s*/g, '"') // PTB open quote, plus the space it always trails
@@ -40,11 +42,12 @@ export function detokenize(text: string): string {
 }
 
 async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
   const argOf = (name: string, fallback = "") => {
-    const eq = Deno.args.find((a) => a.startsWith(`--${name}=`));
+    const eq = argv.find((a) => a.startsWith(`--${name}=`));
     if (eq) return eq.slice(name.length + 3);
-    const i = Deno.args.indexOf(`--${name}`);
-    return i >= 0 && Deno.args[i + 1] ? Deno.args[i + 1] : fallback;
+    const i = argv.indexOf(`--${name}`);
+    return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
   };
   const inPath = argOf("in");
   const outPath = argOf("out");

@@ -22,8 +22,8 @@
 // are fetched once; leftover docs roll into the next part). `tokenize --text`
 // accepts the whole part list and emits one token file.
 //
-//   deno run -A cli.ts corpus --size-mb 400 --out corpus/blend.txt --parts 1 --source id:config:field
-//   deno run -A cli.ts corpus --smoke                     # tiny end-to-end self-test
+//   bun cli.ts corpus --size-mb 400 --out corpus/blend.txt --parts 1 --source id:config:field
+//   bun cli.ts corpus --smoke                     # tiny end-to-end self-test
 //
 // --size-mb is PER PART. With --parts 1 the output is exactly --out; with more,
 // the files are --out with -p1 … -pN inserted before the extension.
@@ -324,6 +324,8 @@ async function run(v: Values) {
 
 export const corpusCommand: Command = {
   name: "corpus",
+  group: "prepare data",
+  gpu: false,
   summary: "Download and shuffle a pretraining corpus from Hugging Face datasets.",
   details: `Writes one plain-text file (or several parts) of shuffled documents separated by
 <|endoftext|>, which is what \`tokenize\` expects.
@@ -345,6 +347,7 @@ and disk before starting a real multi-GB download.`,
       name: "out",
       type: "string",
       placeholder: "PATH",
+      path: "file-out",
       describe:
         "output text file; with --parts > 1, the part number is inserted before the extension",
     },

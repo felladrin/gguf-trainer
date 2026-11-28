@@ -1,0 +1,3 @@
+# LF everywhere, on every OS. The formatter writes LF, and a Windows checkout
+# with core.autocrlf would otherwise hand it CRLF files it reports as changed.
+* text=auto eol=lf

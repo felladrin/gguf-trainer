@@ -1,7 +1,7 @@
 // Build the dual-format roleplay SFT corpus: one .jsonl that `chat-corpus` turns
 // into tokens plus a reply-only mask.
 //
-//   deno run -A scripts/build-rp-chats.ts --out data/rpx
+//   bun scripts/build-rp-chats.ts --out data/rpx
 //
 // Writes <out>.jsonl and <out>-hold.jsonl. The holdout is split HERE, before
 // tokenizing, because a slice carved afterwards is corpus the run has already
@@ -24,8 +24,9 @@
 //                                what keeps the chat endpoint from collapsing into
 //                                roleplay-only after the fine-tune
 //
-//   deno run tests/rp-chats.ts   the pure row-building logic, nothing downloaded
+//   bun tests/rp-chats.ts   the pure row-building logic, nothing downloaded
 
+import process from "node:process";
 import { fetchParquetUrls } from "../src/data/hf.ts";
 import { parseDataFile } from "../src/data/parse.ts";
 import { normalizeRole } from "../src/data/chat.ts";
@@ -305,10 +306,11 @@ async function* lines(path: string): AsyncGenerator<string> {
 }
 
 function arg(name: string, fallback: string): string {
-  const hit = Deno.args.find((a) => a.startsWith(`--${name}=`));
+  const argv = process.argv.slice(2);
+  const hit = argv.find((a) => a.startsWith(`--${name}=`));
   if (hit) return hit.slice(name.length + 3);
-  const i = Deno.args.indexOf(`--${name}`);
-  return i >= 0 && Deno.args[i + 1] ? Deno.args[i + 1] : fallback;
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
 }
 
 async function main(): Promise<void> {

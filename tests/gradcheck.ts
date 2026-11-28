@@ -9,8 +9,9 @@
 // forward + crossEntropy. A negative control with a deliberately wrong backward
 // proves the harness actually rejects bad gradients.
 //
-// Run:  deno run tests/gradcheck.ts
+// Run:  bun tests/gradcheck.ts
 
+import process from "node:process";
 import {
   add,
   attention,
@@ -1140,7 +1141,7 @@ async function main() {
 
     let ok = true;
     for (const [quant, wtol, ltol] of [["f32", 0, 0], ["q8_0", 0.05, 0.05]] as const) {
-      const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant });
+      const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant }).build();
       const { model: m2, cfg: loaded, tokenizer: tok2 } = loadModelFromGGUF(bytes);
       const cfg2 = loaded as Gemma3Config;
 
@@ -1219,7 +1220,7 @@ async function main() {
     const model = new Gemma3Model(cfg, mulberry32(9));
     const chat = "<|im_start|>assistant\n<think>ok</think>the cat<|im_end|>\n";
     const before = tok.encode(chat);
-    const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f16" });
+    const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f16" }).build();
 
     // token_type split: <|im_end|> is CONTROL (3), <think> is USER_DEFINED (4).
     const g = readGGUF(bytes);
@@ -1411,13 +1412,14 @@ async function main() {
   // u16 and u32 widths. Round-trips through writeTokenFile -> diskTokenSource.
   {
     const os = await import("node:os");
+    const { join } = await import("node:path");
     const fs = await import("node:fs");
     let ok = true;
     for (const [vocab, bpt] of [[300, 2], [70000, 4]] as const) {
       if (tokenBytes(vocab) !== bpt) ok = false;
       const rngT = mulberry32(vocab);
       const toks = Array.from({ length: 500 }, () => Math.floor(rngT() * vocab));
-      const path = `${os.tmpdir()}/gguf-trainer-tokens-${bpt}.bin`;
+      const path = join(os.tmpdir(), `gguf-trainer-tokens-${bpt}.bin`);
       await writeTokenFile(path, toks, bpt);
       const disk = await diskTokenSource(path, bpt);
       const mem = memTokenSource(toks);
@@ -1460,10 +1462,10 @@ async function main() {
   console.log(
     failures === 0 ? "\n=== all gradient checks passed ===" : `\n=== ${failures} FAILURES ===`,
   );
-  if (failures > 0) Deno.exit(1);
+  if (failures > 0) process.exit(1);
 }
 
 main().catch((e) => {
   console.error("GRADCHECK FAILED:", e);
-  Deno.exit(1);
+  process.exit(1);
 });

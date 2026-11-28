@@ -45,6 +45,8 @@ function run(v: Values) {
 
 export const archsCommand: Command = {
   name: "archs",
+  group: "check the install",
+  gpu: false,
   summary: "List the model architectures this build can train.",
   details: `Every architecture is one file in src/arch/ registered in src/model/registry.ts. The
 CLI flags, the tests and the checkpoint loader all read that registry, so this list is

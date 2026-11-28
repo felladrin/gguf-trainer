@@ -195,6 +195,26 @@ ${fragA}${fragB}${macs}    }
 ${stores}}`;
 }
 
+/**
+ * WGSL statements that set `p` = (1 + tanh(u)) / 2 and `q` = (1 - tanh(u)^2) / 4,
+ * for a `u` already in scope: the two quantities tanh-approx GELU needs.
+ *
+ * Not through the built-in tanh. WGSL leaves its accuracy to the implementation,
+ * and the D3D12 adapter on Windows CI (WARP, software) returned tanh(4.99) =
+ * 1.0048, past the function's own bound, so gelu(3.80) came out larger than
+ * 3.80. And even an exact tanh loses most of its digits in 1 + tanh(u) for
+ * negative u: at u = -4.99 that is 9.3e-5, the difference of two numbers near 1.
+ * With t = exp(-2|u|), which is in (0, 1] for every u and never overflows:
+ * 1 + tanh(u) = 2/(1 + t) for u >= 0 and 2t/(1 + t) below, and
+ * 1 - tanh(u)^2 = 4t/(1 + t)^2. No subtraction anywhere, so nothing cancels:
+ * the error is exp's plus a few roundings. WGSL allows exp 3 + 2|x| ULP at
+ * x = -2|u|, a relative error under 1e-5 in p and q for |u| up to 20, and
+ * past that t is under 4.3e-18, so p and q are within that of their limits.
+ * p stays in [0, 1] for every u.
+ */
+export const TANH_PARTS = "let t = exp(-2.0 * abs(u)); let r = 1.0 / (1.0 + t);" +
+  " let p = select(t * r, r, u >= 0.0); let q = t * r * r;";
+
 /** Elementwise kernel over N threads; body sees index `i`. */
 export function srcElementwise(bindings: string[], n: number, body: string): string {
   return `
@@ -800,8 +820,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
  * at HD=32 that is 32 rows and 8.3 KiB, at HD=64 it is 16 rows and 8.1 KiB.
  * Tail threads (s >= T) still run the cooperative loads: barriers must stay
  * uniform.
+ *
+ * `kvShared` is for k and v being one tensor: WebGPU forbids binding its single
+ * gradient as both DK and DV, so DV is dropped and DK takes dK + dV.
  */
-export function srcAttnBwdDkv(a: AttnDims): string {
+export function srcAttnBwdDkv(a: AttnDims, kvShared = false): string {
   const L = attnLanes(a);
   // Two independent accumulation chains through the head dimension. Unlike the
   // forward and dQ kernels (where it measured neutral), this one reads both dot
@@ -838,7 +861,7 @@ ${bindLane(3, "GB", "read", L)}
 ${bindF32(4, "LSE", "read")}
 ${bindF32(5, "DB", "read")}
 ${bindLane(6, "DK", "read_write", L)}
-${bindLane(7, "DV", "read_write", L)}
+${kvShared ? "" : bindLane(7, "DV", "read_write", L)}
 ${attnConsts(a)}
 const BT: u32 = ${BT}u;
 var<workgroup> Qs: array<${L.ty}, ${BT * L.hdv}>;
@@ -910,8 +933,12 @@ ${dots}
   }
   if (live) {
     for (var d = 0u; d < HDV; d++) {
-      DK[s * KSV + kv * HDV + d] = DK[s * KSV + kv * HDV + d] + dk[d];
-      DV[s * KSV + kv * HDV + d] = DV[s * KSV + kv * HDV + d] + dv[d];
+${
+    kvShared
+      ? "      DK[s * KSV + kv * HDV + d] = DK[s * KSV + kv * HDV + d] + dk[d] + dv[d];"
+      : `      DK[s * KSV + kv * HDV + d] = DK[s * KSV + kv * HDV + d] + dk[d];
+      DV[s * KSV + kv * HDV + d] = DV[s * KSV + kv * HDV + d] + dv[d];`
+  }
     }
   }
 }`;

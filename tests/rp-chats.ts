@@ -2,7 +2,7 @@
 // PIPPA row can become, and the identity scrubbing. Nothing is downloaded;
 // importing the module must not run main.
 //
-// Run:  deno run tests/rp-chats.ts
+// Run:  bun tests/rp-chats.ts
 import {
   type ChatRow,
   mulberry32,

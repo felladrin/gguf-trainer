@@ -12,12 +12,14 @@ so a checkpoint is already a file llama.cpp can load.
 Training runs on **WebGPU** (WGSL compute shaders, forward and backward). There is no CPU
 execution path: every command that computes needs a GPU adapter.
 
-Everything is one CLI. There is no web UI, no notebook, no library-only workflow.
+Every workflow is a CLI command. The desktop app in `app/` only runs those commands; it adds no
+workflow of its own. There is no web UI, no notebook, no library-only workflow.
 
 ```
-deno run -A cli.ts help              # every command
-deno run -A cli.ts help --json       # the same, machine-readable: parse this, do not scrape help text
-deno run -A cli.ts <command> --help  # one command's flags, with defaults and examples
+bun install                  # once: the dependencies, including the native WebGPU addon
+bun cli.ts help              # every command
+bun cli.ts help --json       # the same, machine-readable: parse this, do not scrape help text
+bun cli.ts <command> --help  # one command's flags, with defaults and examples
 ```
 
 ## Which document answers what
@@ -46,8 +48,32 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file.
-- **Checkpoints are atomic.** Written to a temp file and renamed, so an interrupted run always
-  leaves a loadable GGUF plus its `.optstate` sidecar.
+- **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
+  a temp file, and the two renames run back to back. What an interruption leaves:
+  - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
+    step it stopped on.
+  - SIGKILL or a power loss: the last completed pair, intact. A hard kill exactly between the
+    two renames can still pair the new weights with the older momentum.
+  - A `--lora-rank` run writes no sidecar, so it leaves the GGUF alone.
+  - A kill before the first checkpoint leaves nothing.
+- **A stop request ends a training run cleanly.** On the first request, `pretrain` and
+  `finetune` print a line that starts with `Stop requested`, finish the current step, write a
+  checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N`
+  and the same `--steps`. A stop that lands on the last step, or after it, finishes the run as
+  usual (sample, final export, exit 0): nothing is left to resume. A second request exits at once
+  and keeps the last checkpoint that was fully written. A request before training starts exits at
+  once, with nothing to save.
+- **Two ways to ask, the same meaning.** Ctrl+C (SIGINT) is one. The other works on every OS,
+  Windows included, where a process cannot send another one a signal: set
+  `GGUF_TRAINER_STOP_FILE=<path>` to a file that does not exist yet. Creating the file is the
+  first request, and writing `now` into it is the second; the run checks it every 250 ms. A file
+  already there at start counts by its time: newer than the run, it is a stop that came early
+  (exit 2, nothing saved); older, it is a leftover from another run and is refused (exit 1). The desktop app gives every job a stop file in its run folder and
+  stops training runs only through it: Cancel creates it, Stop now writes `now`, and quitting the
+  app creates it too, after which the next launch adopts a run that is still saving. Other
+  commands have nothing to save and get SIGINT, as do runs an older version of the app started.
+  The app signals each job's whole process group; on Windows, which has no process groups, it
+  signals the job's own process only, and a SIGINT there ends the process at once.
 
 ## Invariants
 
@@ -67,7 +93,7 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    base weights on every export and folded back out afterwards, so the GGUF is an ordinary dense
    checkpoint with the usual tensor names and resuming from it needs no adapter file and no extra
    flag. What it does change is the optimizer state, which shrinks with the trainable count
-   (measured 4495 MB to 63 MB at rank 16 on a 293M qwen3), and throughput, which drops ~14%
+   (measured 4495 MB to 63 MB at rank 16 on a 293M qwen3), and throughput, which drops ~14% on Deno
    because each adapted projection becomes three matmuls. It trains the adapters only: embeddings,
    norms and the readout are frozen. Requires `--resume`, and neither reads nor writes an
    `.optstate` sidecar, because that file describes the full parameter set. It also DELETES one
@@ -77,7 +103,7 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    cold optimizer, which re-warms momentum over the first few hundred steps rather than failing. A
    `--lora-rank` run neither writes one nor keeps one: see 2b.
 4. **Compute is f32.** f16 operands overflow to NaN at these sizes (it reproduced at exactly the
-   same step under two different learning rates), and they buy no wall-clock: measured, f16 compute
+   same step under two different learning rates), and they buy no wall-clock: on wgpu, f16 compute
    is 0.98x on attention itself, so it is not a matter of which kernel dominates.
    `--checkpoint-precision f16` only affects stored checkpoints.
 5. **Tokens seen = steps x batch x seq-len.** One epoch means `corpus_tokens / (batch * seq-len)`
@@ -91,15 +117,18 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    What `maxStorageBufferBindingSize` still caps is every single buffer that grows with context:
    the per-micro-batch logits `[T, vocab]` and their gradient, and the embedding-weight gradients.
    At vocab 32768 the logits are `T x 32768 x 4` bytes, so 8192 needs 1 GiB and fits an adapter
-   that grants its full limit (2 GiB measured); one that falls back to the WebGPU default of
+   that grants its full limit (2 GiB on Deno's wgpu); one that falls back to the WebGPU default of
    128 MiB stops at 1024. The error names the buffer.
    **`--loss-chunk N` removes the CONTEXT half of this cap**: it fuses the readout
    matmul into the loss and streams the vocab N columns at a time, so no buffer scales with
    context and vocab together. The `[vocab, hidden]` readout weight and its gradient survive
    untouched and are the next ceiling: 315 MiB each at vocab 151936 x hidden 544, but 2374 MiB
-   at hidden 4096, over the limit again with the flag already on. Measured: qwen3 293M at vocab
-   151936 and `--seq-len 4096` aborts on the dense path (2374 MiB against a 2048 MiB limit) and
-   trains with `--loss-chunk 8192`.
+   at hidden 4096, over a 2048 MiB limit again with the flag already on. Measured on Deno (wgpu)
+   on the Strix Halo: qwen3 293M at vocab 151936 and `--seq-len 4096` aborts on the dense path
+   (2374 MiB against a 2048 MiB limit) and trains with `--loss-chunk 8192`. That example is
+   Deno-era: on the same machine Dawn grants 4294967292 bytes (4 GiB minus 4), so a 2374 MiB
+   buffer is under the limit there. The limit belongs to the adapter and the runtime, and
+   `pretrain` prints the one it got at startup.
    `pretrain`, `finetune`, `eval-loss` and `eval-choice` all take the flag, so a checkpoint can be
    scored at the context it was trained at.
 
@@ -108,7 +137,8 @@ Violating any of these wastes a run. They are checked where possible; a few cann
 ### Verify the install
 
 ```
-deno run -A cli.ts demo
+bun install
+bun cli.ts demo
 ```
 
 Under a minute. Trains a tiny model on the GPU, exports f16/q8_0/q4_0, re-parses each. If this
@@ -124,18 +154,18 @@ and train it on more data.
 hf download Felladrin/Minueza-3-95M-Base --local-dir base/
 
 # 2. Find the architecture flags the checkpoint needs
-deno run -A cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
+bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
 
 # 3. Build a corpus (or bring your own .txt)
-deno run -A cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
+bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
 
 # 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER
 cp base/tokenizer.json data/more.tokenizer.json
-deno run -A cli.ts tokenize --text corpus/more.txt --out data/more --vocab 32768
+bun cli.ts tokenize --text corpus/more.txt --out data/more --vocab 32768
 
 # 5. Train, repeating the flags inspect printed
-deno run -A cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
+bun cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
   --resume base/Minueza-3-95M-Base.F32.gguf \
   --hidden 640 --layers 12 --head-dim 64 --window 1024 --max-seq 8192 \
   --steps 5000 --seq-len 2048 --batch 8 --lr 0.01 --checkpoint-every 500
@@ -154,12 +184,12 @@ extra step versus continuing a model trained here:
 # 1. Convert the HF checkpoint to GGUF (llama.cpp's convert_hf_to_gguf.py)
 # 2. Read its shape, and write its vocab where the corpus commands can find it
 mkdir -p data
-deno run -A cli.ts inspect --model base.gguf --dump-tokenizer data/base.tokenizer.json
+bun cli.ts inspect --model base.gguf --dump-tokenizer data/base.tokenizer.json
 # 3. Build the SFT corpus against THAT vocab
-deno run -A cli.ts chat-corpus --data chats.jsonl --tokenizer data/base.tokenizer.json --out data/sft
+bun cli.ts chat-corpus --data chats.jsonl --tokenizer data/base.tokenizer.json --out data/sft
 # 4. Fine-tune, repeating the architecture flags step 2 printed. They are not
 #    optional: without them the config is built from defaults and the resume aborts.
-deno run -A cli.ts finetune --data data/sft.tokens --mask data/sft.mask \
+bun cli.ts finetune --data data/sft.tokens --mask data/sft.mask \
   --template data/sft.template.txt --resume base.gguf --out out/tuned.gguf --steps 400 \
   --arch llama --hidden 576 --layers 30 --head-dim 64 --heads 9 --kv-heads 3 \
   --ffn-dim 1536 --max-seq 8192
@@ -180,10 +210,10 @@ not have to match ours.
 ### Train a new base model from scratch
 
 ```
-deno run -A cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
-deno run -A cli.ts tokenize --text corpus/blend-p1.txt,corpus/blend-p2.txt --out data/blend \
+bun cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
+bun cli.ts tokenize --text corpus/blend-p1.txt,corpus/blend-p2.txt --out data/blend \
   --vocab 32768 --curriculum-specials
-deno run -A cli.ts pretrain --data data/blend.tokens --out out/base.gguf \
+bun cli.ts pretrain --data data/blend.tokens --out out/base.gguf \
   --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01
 ```
 
@@ -193,9 +223,9 @@ Adding a special token later is impossible without discarding the trained embedd
 ### Fine-tune for chat
 
 ```
-deno run -A cli.ts chat-corpus --data HuggingFaceTB/smol-smoltalk \
+bun cli.ts chat-corpus --data HuggingFaceTB/smol-smoltalk \
   --tokenizer data/blend.tokenizer.json --out data/chat
-deno run -A cli.ts finetune --data data/chat.tokens --mask data/chat.mask \
+bun cli.ts finetune --data data/chat.tokens --mask data/chat.mask \
   --template data/chat.template.txt --resume out/base.gguf --out out/instruct.gguf \
   --hidden 640 --layers 12 --steps 300 --seq-len 1024 --batch 8 --lr 0.001
 ```
@@ -206,9 +236,9 @@ rate it overwrites it.
 ### Evaluate
 
 ```
-deno run -A cli.ts eval-loss --model out/base.gguf --data data/blend.tokens   # trend across checkpoints
-deno run -A cli.ts eval-choice --model out/base.gguf --task hellaswag --limit 500
-deno run -A cli.ts generate --model out/base.gguf --prompt "Once upon a time"
+bun cli.ts eval-loss --model out/base.gguf --data data/blend.tokens   # trend across checkpoints
+bun cli.ts eval-choice --model out/base.gguf --task hellaswag --limit 500
+bun cli.ts generate --model out/base.gguf --prompt "Once upon a time"
 ```
 
 `eval-loss` is the one to watch during a run: fixed seed, fixed windows, directly comparable across
@@ -218,7 +248,8 @@ number.
 `eval-loss`, `eval-choice` and `generate` freeze every parameter before the first forward
 (`freezeForScoring`). Nothing there runs backward, and on the GPU an unfrozen parameter costs a
 gradient buffer allocated per run and copied back to the host on every `sync()`: 14.8% of
-`eval-loss` wall clock on a 293M checkpoint and 39.0% of `generate`'s, which syncs per token.
+`eval-loss` wall clock on a 293M checkpoint and 39.0% of `generate`'s, which syncs per token;
+both were measured on Deno (wgpu).
 Any new forward-only command wants the same line, in the command rather than in `greedyComplete` or
 `sequenceLoss`: those are shared, and the freeze is a one-way mutation of a model the caller owns.
 
@@ -246,9 +277,33 @@ comparable.
 ### Publish
 
 ```
-deno run -A cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4_0
-cp out/base.gguf.optstate out/My-Model-95M.F32.gguf.optstate   # so others can continue training
+bun cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4_0 --copy-optstate
 ```
+
+`--copy-optstate` puts the optimizer state beside the F32 file as `My-Model-95M.F32.gguf.optstate`,
+so others can continue training from the release.
+
+### Run the desktop app
+
+```
+cd app
+bun install                          # the app's own dev dependencies, Electrobun and its types
+bunx electrobun dev                  # builds the app and opens its window
+bunx electrobun build --env=stable   # the packaged app, in app/build/stable-macos-arm64/
+```
+
+Run `bun install` at the repository root first: the build copies the engine and its runtime packages
+into the app (`app/scripts/stage-engine.ts`). A dev build runs the checkout's `cli.ts`; the packaged
+app runs the copy inside its bundle.
+
+`bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
+it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
+page and Chat, Cancel and Resume), clicking what a person clicks, in a temporary workspace, then
+quits and prints each step's result. It needs a GPU and a display.
+
+The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
+child process, so every invariant in this file applies to what it runs, and its guides follow the
+recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
 
 ## Architectures
 
@@ -273,12 +328,12 @@ explicitly:
 
 ```
 # SmolLM2-135M's shape: 576 hidden, 30 layers, 9 heads of 64 over 3 KV heads
-deno run -A cli.ts pretrain --arch llama --data data/corpus.tokens --out out/smol.gguf \
+bun cli.ts pretrain --arch llama --data data/corpus.tokens --out out/smol.gguf \
   --hidden 576 --layers 30 --heads 9 --kv-heads 3 --head-dim 64 --ffn-dim 1536 \
   --steps 20000 --seq-len 2048 --batch 8
 
 # Qwen3-0.6B's shape: 1024 hidden, 28 layers, 16 heads of 128 over 8 KV heads
-deno run -A cli.ts pretrain --arch qwen3 --data data/corpus.tokens --out out/q3.gguf \
+bun cli.ts pretrain --arch qwen3 --data data/corpus.tokens --out out/q3.gguf \
   --hidden 1024 --layers 28 --heads 16 --kv-heads 8 --head-dim 128 --ffn-dim 3072 \
   --steps 20000 --seq-len 2048 --batch 8
 ```
@@ -297,9 +352,11 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 | `mask supervises nothing`                                                                                                 | the template rendered no assistant turns                                                                                                                            | check the dataset actually has `assistant` roles                                                                                                                                                                                                                                                                                                                                                           |
 | `no GPU adapter found, and <command> needs one`                                                                           | the machine has no usable GPU adapter                                                                                                                               | there is no CPU execution path, by decision rather than omission. For training on a CPU, use `transformers` with `peft`: readme.md, "If you only have a CPU"                                                                                                                                                                                                                                               |
 | `parity probe failed`                                                                                                     | the backend disagrees with the reference at init                                                                                                                    | a real bug; stop and report it, do not train through it                                                                                                                                                                                                                                                                                                                                                    |
+| `error: could not load the WebGPU runtime (dawn.node): <reason>`                                                          | the native WebGPU addon did not load: for example, the Vulkan loader is missing on Linux, or the `webgpu` package does not ship a build for this platform           | run `bun install`, check that the `webgpu` package ships a build for your platform, and on Linux install the Vulkan loader. A `no GPU adapter found` line follows it. Commands that need no GPU (`help`, `inspect`, `tokenize`, `archs`) still work, because dawn.node loads only when a command asks for an adapter                                                                                       |
+| `bindings I and J are the same buffer and K is read_write`, or `binding N is bound but no ... was parsed`                 | a kernel binds one buffer twice with a writable slot, which WebGPU section 14.1 forbids (`WritableBindingAliasError`), or a binding's access mode is unreadable     | a bug in the code, not in your data or flags: stop and report it. `docs/correctness.md`, "Device behaviour the suite pins"                                                                                                                                                                                                                                                                                 |
 | NaN loss partway into a run                                                                                               | f16 overflow, or a learning rate above 0.01                                                                                                                         | keep compute f32; `--lr 0.01` is the proven ceiling, 0.02 diverged                                                                                                                                                                                                                                                                                                                                         |
 | a loss far worse than the checkpoint deserves, on a model that still generates readable text                              | this engine and llama.cpp disagree about the forward pass                                                                                                           | score one file with both before blaming the corpus: `docs/correctness.md`, "The four instruments"                                                                                                                                                                                                                                                                                                          |
-| OOM at long context                                                                                                       | the activation pool, ~2.3 MB per token in flight                                                                                                                    | add `--recompute` first (activations ~12.1 GB to ~0.8 GB measured alongside `--reclaim`, not instead of it; faster on this host-bound step, expect the textbook ~30% slower on a GPU-bound one), then `--reclaim`, then lower `--seq-len` or `--batch`                                                                                                                                                     |
+| OOM at long context                                                                                                       | the activation pool, ~2.3 MB per token in flight                                                                                                                    | add `--recompute` first (activations ~12.1 GB to ~0.8 GB measured alongside `--reclaim`, not instead of it; faster on this host-bound step on Deno, expect the textbook ~30% slower on a GPU-bound one), then `--reclaim`, then lower `--seq-len` or `--batch`                                                                                                                                             |
 | `GPU storage buffer of N MiB exceeds this device's limit`                                                                 | a `[seq-len, vocab]` logits buffer past `maxStorageBufferBindingSize`                                                                                               | `--loss-chunk 8192`, taken by `pretrain`, `finetune`, `eval-loss` and `eval-choice`; `generate` still builds dense logits                                                                                                                                                                                                                                                                                  |
 | `an item's stem rendered to nothing` / `an item's choice rendered to nothing`                                             | an `eval-choice` task's render produced an empty half for some item                                                                                                 | a dataset or render bug, not a model one: the pair is printed. Raised before the first forward rather than hours into the run: `docs/correctness.md`, "Catch it when the file opens"                                                                                                                                                                                                                       |
 | `a choice takes N tokens and needs one more of context`, `a choice rendered to 0 tokens`, `the stem rendered to 0 tokens` | an `eval-choice` option, or the stem it follows, cannot be scored in this model's context                                                                           | for the first, score a checkpoint with a longer context; `--shots` does not reach it, the preamble is trimmed from the left and only the choice itself has to fit. The two zero-token messages are a render or dataset problem, not a context one: `docs/correctness.md`, "Numerical forms that hide a defect"                                                                                             |
@@ -316,11 +373,12 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 | `id N at position M is not an integer in [0,V)`                                                                           | the `.tokens` file was built with a different vocab than the checkpoint, caught on the input side                                                                   | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. This fires one step before the target check, since the inputs reach the embedding table first. Before it, the reference returned a NaN row and the GPU a row of zeros: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                |
 | `teacher id N at slot J of row T is not an integer in [0,V)`                                                              | the KL-anchor teacher file was built against a different vocab than the checkpoint                                                                                  | rebuild the teacher logits with the checkpoint's own tokenizer. Before this check the reference refused and the GPU did not: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                                                                                  |
 | `target N at position M is not -1 (ignore) or an integer in [0,V)`                                                        | the `.tokens` file was built with a different vocab than the checkpoint                                                                                             | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. Before this check both backends read the next row's logits and reported a plausible loss rather than stopping: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                        |
-| an export that never finishes, and a disk filling up                                                                      | fixed: `writeFileSync` wrote without bound past 2^31 bytes                                                                                                          | `writeFileBytes` chunks under that now; an f32 GGUF crosses it at ~537M params                                                                                                                                                                                                                                                                                                                             |
+| an export that never finishes, and a disk filling up                                                                      | fixed: `writeFileSync` wrote without bound past 2^31 bytes on Deno 2.9.1                                                                                            | `writeFileBytes` chunks under that now; an f32 GGUF crosses it at ~537M params. Under Bun a typed array also stops at 2^32 bytes, so checkpoints and optimizer sidecars are written and read in pieces and no single buffer reaches that size: `docs/correctness.md`, "Writing a large file"                                                                                                               |
 
 ## Hardware reality
 
-Measured on one AMD Strix Halo APU (128 GB unified memory), f32:
+Measured on Deno (wgpu), before the move to Bun, on one AMD Strix Halo APU (128 GB unified
+memory), f32. The two paragraphs after the table are Deno numbers too.
 
 | Model | Shape              | Throughput                              | Peak GPU |
 | ----- | ------------------ | --------------------------------------- | -------- |
@@ -339,13 +397,57 @@ of wall clock; at 1588 tok/s the same run is about 14.
 Plan in those units: a "quick experiment" is 100M tokens and a day. This is not a CUDA cluster and
 no flag makes it one. Sub-100M models are the honest target.
 
-Deno ships WebGPU natively and is the only runtime this repo supports.
+The first numbers on Bun with Dawn, against Deno with wgpu. On the Strix Halo: 94.7M at batch 8 x
+seq 2048, 60 steps per arm, the arms alternating, the rate read at step 59. Other processes shared
+the GPU during both pairs, so these numbers are contaminated:
+
+| Pair | Deno (wgpu) | Bun (Dawn) |
+| ---- | ----------- | ---------- |
+| 1    | 0.061 st/s  | 0.185 st/s |
+| 2    | 0.070 st/s  | 0.088 st/s |
+
+The loss was the same to four decimals at all 60 steps, in both pairs. The sustained gain on an
+idle Strix GPU is not measured yet.
+
+On the M1 Max (32 GB): 94.7M at batch 8 x seq 2048, 25 steps, one pair of arms, on an idle GPU (no
+other GPU process). Each rate is from the run's own `Training: ... tok/s` summary line:
+
+| Runtime     | Throughput | Peak GPU |
+| ----------- | ---------- | -------- |
+| Deno (wgpu) | 192 tok/s  | 39278 MB |
+| Bun (Dawn)  | 181 tok/s  | 39278 MB |
+
+The peak is more than the machine's 32 GB in both arms, so both were memory-bound, and this is not
+a kernel comparison. The loss at step 0 was the same in both (10.4074), and the largest difference
+over the 25 steps was 0.0002.
+
+Per kernel, `bench` wall time, Bun with Dawn against Deno with wgpu (above 1.00x, Bun is faster).
+The M1 Max column is the minimum over two alternating runs. The Strix Halo column was measured on a
+GPU shared with other processes, so it is contaminated too:
+
+| Kernel          | M1 Max | Strix Halo (shared GPU) |
+| --------------- | -----: | ----------------------: |
+| attention-swa   |  1.09x |                   0.72x |
+| attention-dense |  1.08x |                   0.63x |
+| gemm-qkv        |  3.33x |                   1.01x |
+| gemm-ffn-up     |  2.52x |                   0.83x |
+| gemm-readout    |  1.56x |                   1.40x |
+| cross-entropy   |  1.36x |                   2.08x |
+| rmsnorm         |  5.68x |                   1.44x |
+
+The runtime is Bun, and WebGPU comes from dawn.node, the Dawn team's native addon in the `webgpu`
+npm package. `bun install` fetches it. `src/cli/gpu.ts` loads it the first time a command asks for
+a GPU adapter, so a command that needs no GPU never loads it. Bun is the only runtime this repo
+supports. Until November 2026 it was Deno, which ships WebGPU natively (wgpu). On 2026-10-09 the
+Deno team announced one more year of bug-fix releases for the runtime and then the end of its
+development ([deno.com](https://deno.com/blog/cloudflare)), so the repo moved.
 
 ## Repository map
 
 ```
 cli.ts              the only entry point
-src/cli/            flag parsing, help, the command registry
+app/                the desktop app (Electrobun): a window that runs the CLI, one child per job
+src/cli/            flag parsing, help, the command registry, the dawn.node loader
 src/commands/       one module per subcommand; the CLI is the only caller
 src/model/          autograd, the architecture contract, the registry
 src/arch/           one file per architecture: config, forward, GGUF names
@@ -363,7 +465,7 @@ scripts/            the eval batteries and corpus builders, plus the historical 
 
 ## Already measured and rejected
 
-Before optimizing a kernel, read the ruled-out table in `docs/performance.md`. It records what was tried, measured and abandoned, with the numbers: f16 compute (0.98x), f16 storage
+Before optimizing a kernel, read the ruled-out table in `docs/performance.md`. It records what was tried, measured (on Deno with wgpu) and abandoned, with the numbers: f16 compute (0.98x), f16 storage
 for Q/K/V (1.02-1.06x), split-K attention (0.4-0.7x), QT query-register tiling (0.80-0.94x at QT=2, 0.48-0.68x at QT=3), a
 larger GEMM tile (0.93x on an idle GPU), lazy host tensor storage (removes 98.9% of host allocation,
 moves throughput <1%), and why WMMA, subgroup matrices and bf16 are not reachable from WGSL here.
@@ -376,11 +478,15 @@ repo.
   WGSL kernel needs a parity check in `tests/gpu-parity.ts`. A kernel that declares
   `var<workgroup>` storage also needs an entry in `tests/kernel-limits.ts`, which asserts the
   emitted WGSL stays under WebGPU's 16 KiB portable floor: no runtime here validates that limit, so
-  nothing else will tell you. `deno task test` must pass; it type-checks the tree first
-  (`deno task check`) because `deno run` does not.
-- The engine stays dependency-free: the two npm packages belong to data fetching and chat
-  templating, and must not reach `src/model/`, `src/arch/`, `src/train/`, `src/gguf/`,
-  `src/tokenizer/` or `src/export/`.
+  nothing else will tell you. `bun run test` must pass; it type-checks the tree first
+  (`bun run check`) because `bun` runs a file without type-checking it. `bun run fmt:check` and
+  `bun run lint` must pass too. CI runs all three on Linux, macOS and Windows. Two environment
+  variables change the suite: `GGUF_TRAINER_REQUIRE_GPU=1` turns the GPU suites' no-adapter SKIP
+  into a FAIL, and `GGUF_TRAINER_BIG_IO=1` adds the file tests past 4 GiB (`docs/correctness.md`).
+- The engine stays dependency-free: two npm packages belong to data fetching and chat templating,
+  and the third, `webgpu`, is imported only by `src/cli/gpu.ts`. None of them may reach
+  `src/model/`, `src/arch/`, `src/train/`, `src/gguf/`, `src/tokenizer/`, `src/export/` or
+  `src/backend/`.
 - The `gemma3` tensor names and metadata keys are a contract with llama.cpp. Changing them breaks
   every published checkpoint.
 - New workflows are subcommands in `src/commands/`, registered in `src/cli/registry.ts`. Do not add

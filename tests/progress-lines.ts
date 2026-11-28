@@ -1,0 +1,132 @@
+// The step and `[ckpt @ N]` lines: format, parse, compare.
+//
+// Two claims, both needed. The round trip proves the parsers read what the
+// formatters write. The oracle proves the formatters write what pretrain wrote
+// before they were moved out of it: the old inline template literals are
+// copied here verbatim, so a byte of drift in the printed text fails this even
+// when the parser is changed to match it.
+//
+// Run:  bun tests/progress-lines.ts
+import { fmtEta } from "../src/eta.ts";
+import {
+  formatCkptLine,
+  formatMem,
+  formatStepLine,
+  parseCkptLine,
+  parseStepLine,
+} from "../src/train/progress.ts";
+
+let failures = 0;
+function check(name: string, cond: boolean, detail = "") {
+  if (!cond) failures++;
+  console.log(`  ${cond ? "ok " : "FAIL"} ${name}${detail ? `  ${detail}` : ""}`);
+}
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+// The pre-move text, verbatim from src/commands/pretrain.ts.
+function oldStep(step: number, loss: number, rate: number, el: number, etaSec: number) {
+  return `  step ${String(step).padStart(7)}  loss ${loss.toFixed(4)}  (${rate.toFixed(3)} st/s, ${
+    (el / 60).toFixed(1)
+  }min, eta ${fmtEta(etaSec)})`;
+}
+function oldCkpt(
+  step: number,
+  file: string,
+  bytes: number,
+  lora: boolean,
+  optBytes: number,
+  lastLoss: number,
+  rate: number,
+  etaSec: number,
+  r: { pool: number; state: number; total: number },
+) {
+  const mem = `${(r.total / 1e6).toFixed(0)}MB gpu (pool ${(r.pool / 1e6).toFixed(0)} + state ${
+    (r.state / 1e6).toFixed(0)
+  })`;
+  return `  [ckpt @ ${step}] ${file} ${(bytes / 1e6).toFixed(0)}MB ` +
+    `${lora ? "(no optstate: lora)" : `+ optstate ${(optBytes / 1e6).toFixed(0)}MB`}, ` +
+    `loss ${lastLoss.toFixed(3)}, ${rate.toFixed(3)} st/s, eta ${fmtEta(etaSec)}, mem ${mem}`;
+}
+
+const stepCases: [number, number, number, number, number][] = [
+  [1, 10.37421, 0, 3.2, Infinity], // first step of a resume: no rate yet
+  [500, 3.21987, 0.214, 2336.4, 405000],
+  [88000, 2.5, 0.2777, 316800, 0],
+  [12345678, NaN, 1.5, 61, 12], // wider than the pad, and a diverged loss
+];
+for (const [step, loss, rate, el, eta] of stepCases) {
+  const line = formatStepLine(step, loss, rate, el, eta);
+  check(`step ${step}: bytes unchanged`, line === oldStep(step, loss, rate, el, eta), line);
+  const p = parseStepLine(line);
+  const want = {
+    step,
+    loss: Number(loss.toFixed(4)),
+    rate: Number(rate.toFixed(3)),
+    minutes: Number((el / 60).toFixed(1)),
+    eta: fmtEta(eta),
+  };
+  check(`step ${step}: parses back`, same(p, want), JSON.stringify(p));
+  // JSON turns NaN into null on both sides, so the comparison above cannot see it.
+  if (Number.isNaN(loss)) check(`step ${step}: a NaN loss parses as NaN`, Number.isNaN(p?.loss));
+}
+
+const mem = { pool: 39_123_456_789, state: 1_204_000_000, total: 40_327_456_789 };
+const ckptCases = [
+  { step: 500, file: "base.gguf", bytes: 378_901_234, opt: 1_504_000_000, lora: false },
+  { step: 88000, file: "my model v2.gguf", bytes: 1_000, opt: 0, lora: true },
+];
+for (const c of ckptCases) {
+  const line = formatCkptLine({
+    step: c.step,
+    file: c.file,
+    bytes: c.bytes,
+    optBytes: c.lora ? null : c.opt,
+    loss: 2.71828,
+    rate: 0.25,
+    etaSec: 3600,
+    mem,
+  });
+  const old = oldCkpt(c.step, c.file, c.bytes, c.lora, c.opt, 2.71828, 0.25, 3600, mem);
+  check(`ckpt ${c.step}: bytes unchanged`, line === old, line);
+  const p = parseCkptLine(line);
+  const want = {
+    step: c.step,
+    file: c.file,
+    sizeMB: Number((c.bytes / 1e6).toFixed(0)),
+    optstateMB: c.lora ? null : Number((c.opt / 1e6).toFixed(0)),
+    loss: 2.718,
+    rate: 0.25,
+    eta: fmtEta(3600),
+    memMB: 40327,
+    poolMB: 39123,
+    stateMB: 1204,
+  };
+  check(`ckpt ${c.step}: parses back`, same(p, want), JSON.stringify(p));
+}
+check(
+  "formatMem matches the ckpt line's mem field",
+  formatMem(mem) === "40327MB gpu (pool 39123 + state 1204)",
+);
+
+// Each parser refuses the other's line and anything else a run prints, so a
+// caller can try both on every line without a false match.
+const stepLine = formatStepLine(1, 1, 1, 1, 1);
+const ckptLine = formatCkptLine({
+  step: 1,
+  file: "a.gguf",
+  bytes: 1,
+  optBytes: 1,
+  loss: 1,
+  rate: 1,
+  etaSec: 1,
+  mem,
+});
+check("parseStepLine refuses a ckpt line", parseStepLine(ckptLine) === null);
+check("parseCkptLine refuses a step line", parseCkptLine(stepLine) === null);
+check("parseStepLine refuses other output", parseStepLine("Training: 100 steps") === null);
+check("parseCkptLine refuses other output", parseCkptLine("Wrote out/base.gguf") === null);
+
+console.log(
+  failures === 0 ? "\n=== progress line checks passed ===" : `\n=== ${failures} FAILURES ===`,
+);
+if (failures > 0) throw new Error(`${failures} progress line failures`);

@@ -36,12 +36,12 @@ common=(
 )
 
 echo "=== arm A: cooldown, 433 steps to 2200 ==="
-deno run -A cli.ts finetune "${common[@]}" --steps 2200 \
+bun --no-install cli.ts finetune "${common[@]}" --steps 2200 \
   --out out/cf-cooldown.gguf --name LittleLamb-cf-cooldown >out/cf-cooldown.log 2>&1
 echo "arm A done"
 
 echo "=== arm B: flat LR, stopping at global $STOP_AT ==="
-deno run -A cli.ts finetune "${common[@]}" --steps 2760 \
+bun --no-install cli.ts finetune "${common[@]}" --steps 2760 \
   --out out/cf-flat.gguf --name LittleLamb-cf-flat >out/cf-flat.log 2>&1 &
 trainer=$!
 until [ -f "out/cf-flat-step$STOP_AT.gguf" ] || ! kill -0 "$trainer" 2>/dev/null; do sleep 60; done

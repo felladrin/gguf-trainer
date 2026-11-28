@@ -17,16 +17,16 @@ exactly that one thing plus the names it goes out under. That is the shape a goo
 cp src/arch/llama.ts src/arch/myarch.ts     # start from the closest existing one
 # edit the config fields, the forward pass, and the GGUF names
 # add `import { myarch } from "../arch/myarch.ts";` and put it in ARCHITECTURES
-deno run -A cli.ts archs                    # it should be listed
-deno run -A tests/arch-roundtrip.ts         # it should pass
-deno run -A tests/gradcheck.ts              # your forward pass is now gradient-checked
+bun cli.ts archs                            # it should be listed
+bun tests/arch-roundtrip.ts                 # it should pass
+bun tests/gradcheck.ts                      # your forward pass is now gradient-checked
 ```
 
 Then train something tiny and load it in llama.cpp:
 
 ```sh
-deno run -A cli.ts tokenize --text corpus/any.txt --out data/tiny --vocab 2048
-deno run -A cli.ts pretrain --arch myarch --data data/tiny.tokens \
+bun cli.ts tokenize --text corpus/any.txt --out data/tiny --vocab 2048
+bun cli.ts pretrain --arch myarch --data data/tiny.tokens \
   --out /tmp/t.gguf --hidden 128 --layers 2 --head-dim 32 --steps 20 --seq-len 128 --batch 2
 llama-completion -m /tmp/t.gguf -c 256 -n 20 -p "Once upon a time"
 ```
@@ -175,10 +175,10 @@ shift the forward uses. Budget the op, not the architecture.
 ## Checklist before you send it
 
 ```
-- [ ] `deno run -A cli.ts archs` lists it with a useful summary and a reference model
-- [ ] `deno run -A tests/arch-roundtrip.ts` passes
-- [ ] `deno run -A tests/gradcheck.ts` passes (it now includes your forward pass)
-- [ ] `deno task test` passes as a whole
+- [ ] `bun cli.ts archs` lists it with a useful summary and a reference model
+- [ ] `bun tests/arch-roundtrip.ts` passes
+- [ ] `bun tests/gradcheck.ts` passes (it now includes your forward pass)
+- [ ] `bun run test` passes as a whole
 - [ ] a tiny model trains for 20 steps and the loss goes down
 - [ ] llama.cpp loads the export and generates text
 - [ ] `inspect` on that checkpoint prints flags that actually resume it

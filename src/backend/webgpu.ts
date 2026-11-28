@@ -25,6 +25,7 @@
 // batch micro-steps happens by `+=` into a gradient buffer that is zeroed
 // once per step, matching the reference semantics.
 
+import { freemem, totalmem } from "node:os";
 import { setOpsBackend, Tensor } from "../model/autograd.ts";
 import type { OpsBackend } from "../model/autograd.ts";
 import {
@@ -62,6 +63,7 @@ import {
   srcSoftCeBwdP,
   srcSoftCeBwdQ,
   srcSoftCeFwd,
+  TANH_PARTS,
 } from "./wgsl.ts";
 import type { AttnDims } from "./wgsl.ts";
 
@@ -88,6 +90,66 @@ export interface GpuBuffer {
 interface GpuPipeline {
   getBindGroupLayout(index: number): unknown;
 }
+/** A compiled pipeline plus, per binding index, whether its WGSL declares it read_write. */
+interface CachedPipeline {
+  p: GpuPipeline;
+  writable: boolean[];
+}
+
+/**
+ * One buffer bound twice in one dispatch, with either binding writable.
+ *
+ * WebGPU forbids it: "Encoder bind groups alias a writable resource" (section
+ * 14.1, https://www.w3.org/TR/webgpu/#abstract-opdef-encoder-bind-groups-alias-a-writable-resource)
+ * holds whenever a writable buffer binding range overlaps any other binding
+ * range of the same buffer. Dawn enforces it and wgpu does not, so a kernel that
+ * aliases passes every test on Deno and fails on the first stricter runtime.
+ * Thrown on the host, before anything is recorded, so it fires on both.
+ */
+export class WritableBindingAliasError extends Error {
+  override name = "WritableBindingAliasError";
+}
+
+/**
+ * A dispatch binds a slot whose access mode was not parsed from its WGSL.
+ *
+ * The alias check can only clear a duplicate it knows is read-only, so an
+ * unknown mode is refused rather than assumed read-only: a binding the parser
+ * misses would otherwise make the check silently pass a writable alias.
+ */
+export class UnparsedBindingError extends Error {
+  override name = "UnparsedBindingError";
+}
+
+/** The access mode of every `@binding(N) var<...>` the source declares. */
+function parseWritableBindings(code: string): boolean[] {
+  const writable: boolean[] = [];
+  for (const m of code.matchAll(/@binding\((\d+)\)\s*var<([^>]*)>/g)) {
+    writable[Number(m[1])] = /\bread_write\b/.test(m[2]);
+  }
+  return writable;
+}
+
+function assertNoWritableAlias(writable: boolean[], buffers: GpuBuffer[], label: string) {
+  for (let i = 0; i < buffers.length; i++) {
+    if (writable[i] === undefined) {
+      throw new UnparsedBindingError(
+        `${label || "dispatch"}: binding ${i} is bound but no \`@binding(${i}) var<...>\` ` +
+          `declaration was parsed from its WGSL, so its access mode is unknown`,
+      );
+    }
+    for (let j = i + 1; j < buffers.length; j++) {
+      if (buffers[i] === buffers[j] && (writable[i] || writable[j])) {
+        throw new WritableBindingAliasError(
+          `${label || "dispatch"}: bindings ${i} and ${j} are the same buffer and ` +
+            `${writable[i] ? i : j} is read_write, which WebGPU forbids (section 14.1, ` +
+            `"Encoder bind groups alias a writable resource")`,
+        );
+      }
+    }
+  }
+}
+
 interface GpuComputePass {
   setPipeline(p: GpuPipeline): void;
   setBindGroup(index: number, group: unknown): void;
@@ -318,7 +380,7 @@ export class WebGPUBackend implements OpsBackend {
   // Bytes of optimizer/state buffers (allocated outside the pool, never freed
   // until destroy). Added to the pool footprint for the peak-memory readout.
   private stateAllocated = 0;
-  private pipelines = new Map<string, GpuPipeline>();
+  private pipelines = new Map<string, CachedPipeline>();
   private entries = new WeakMap<Tensor, Entry>();
   private touchedExternals = new Set<Tensor>();
   private gradKeptOnDevice = new WeakSet<Tensor>();
@@ -778,7 +840,7 @@ export class WebGPUBackend implements OpsBackend {
 
   /**
    * Startup-banner lines describing the resolved device: adapter identity, the
-   * granted limits, optional features, and (under Deno) the system-memory
+   * granted limits, optional features, and the system-memory
    * pool (on a unified-memory APU this is the shared GPU/CPU pool). Printed once
    * so a headless run has a visible record of what it actually bound to, instead
    * of silently probing capabilities.
@@ -800,17 +862,8 @@ export class WebGPUBackend implements OpsBackend {
       `  features   : timestamp-query ${this.timestampSupported ? "yes" : "no"}, ` +
       `shader-f16 ${c.f16 ? "yes" : "no"}`,
     ];
-    // deno-lint-ignore no-explicit-any
-    const deno = (globalThis as any).Deno;
-    try {
-      const m = deno?.systemMemoryInfo?.();
-      if (m) {
-        const gib = (n: number) => (n / (1024 * 1024 * 1024)).toFixed(1);
-        lines.push(`  system mem : ${gib(m.free)} GiB free / ${gib(m.total)} GiB (unified pool)`);
-      }
-    } catch {
-      // systemMemoryInfo unavailable/denied: the device lines above still stand.
-    }
+    const gib = (n: number) => (n / (1024 * 1024 * 1024)).toFixed(1);
+    lines.push(`  system mem : ${gib(freemem())} GiB free / ${gib(totalmem())} GiB (unified pool)`);
     return lines;
   }
 
@@ -921,19 +974,44 @@ export class WebGPUBackend implements OpsBackend {
     out._backward = () => {
       this.ensureBackwardBegun();
       this.curLabel = "add";
-      this.dispatch(
-        srcElementwise(
-          [
-            bindF32(0, "GB", "read"),
-            bindF32(1, "DA", "read_write"),
-            bindF32(2, "DB", "read_write"),
-          ],
-          n,
-          "DA[i] = DA[i] + GB[i]; DB[i] = DB[i] + GB[i];",
-        ),
-        [eo.grad, ea.grad, eb.grad],
-        ceilDiv(n, 256),
-      );
+      const wa = this.wantsGrad(a, ea);
+      const wb = this.wantsGrad(b, eb);
+      if (wa && wb && ea.grad === eb.grad) {
+        // add(t, t): one accumulator, so it is bound once (see WritableBindingAliasError).
+        this.dispatch(
+          srcElementwise(
+            [bindF32(0, "GB", "read"), bindF32(1, "DA", "read_write")],
+            n,
+            "DA[i] = DA[i] + 2.0 * GB[i];",
+          ),
+          [eo.grad, ea.grad],
+          ceilDiv(n, 256),
+        );
+      } else if (wa && wb) {
+        this.dispatch(
+          srcElementwise(
+            [
+              bindF32(0, "GB", "read"),
+              bindF32(1, "DA", "read_write"),
+              bindF32(2, "DB", "read_write"),
+            ],
+            n,
+            "DA[i] = DA[i] + GB[i]; DB[i] = DB[i] + GB[i];",
+          ),
+          [eo.grad, ea.grad, eb.grad],
+          ceilDiv(n, 256),
+        );
+      } else if (wa || wb) {
+        this.dispatch(
+          srcElementwise(
+            [bindF32(0, "GB", "read"), bindF32(1, "DA", "read_write")],
+            n,
+            "DA[i] = DA[i] + GB[i];",
+          ),
+          [eo.grad, wa ? ea.grad : eb.grad],
+          ceilDiv(n, 256),
+        );
+      }
     };
     return out;
   }
@@ -957,21 +1035,47 @@ export class WebGPUBackend implements OpsBackend {
     out._backward = () => {
       this.ensureBackwardBegun();
       this.curLabel = "mul";
-      this.dispatch(
-        srcElementwise(
-          [
-            bindF32(0, "GB", "read"),
-            bindF32(1, "AB", "read"),
-            bindF32(2, "BB", "read"),
-            bindF32(3, "DA", "read_write"),
-            bindF32(4, "DB", "read_write"),
-          ],
-          n,
-          "DA[i] = DA[i] + GB[i] * BB[i]; DB[i] = DB[i] + GB[i] * AB[i];",
-        ),
-        [eo.grad, ea.data, eb.data, ea.grad, eb.grad],
-        ceilDiv(n, 256),
-      );
+      const wa = this.wantsGrad(a, ea);
+      const wb = this.wantsGrad(b, eb);
+      if (wa && wb && ea.grad === eb.grad) {
+        // mul(t, t): one accumulator, so it is bound once (see WritableBindingAliasError).
+        this.dispatch(
+          srcElementwise(
+            [bindF32(0, "GB", "read"), bindF32(1, "AB", "read"), bindF32(2, "DA", "read_write")],
+            n,
+            "DA[i] = DA[i] + 2.0 * GB[i] * AB[i];",
+          ),
+          [eo.grad, ea.data, ea.grad],
+          ceilDiv(n, 256),
+        );
+      } else if (wa && wb) {
+        this.dispatch(
+          srcElementwise(
+            [
+              bindF32(0, "GB", "read"),
+              bindF32(1, "AB", "read"),
+              bindF32(2, "BB", "read"),
+              bindF32(3, "DA", "read_write"),
+              bindF32(4, "DB", "read_write"),
+            ],
+            n,
+            "DA[i] = DA[i] + GB[i] * BB[i]; DB[i] = DB[i] + GB[i] * AB[i];",
+          ),
+          [eo.grad, ea.data, eb.data, ea.grad, eb.grad],
+          ceilDiv(n, 256),
+        );
+      } else if (wa || wb) {
+        // The written side's gradient scales by the OTHER side's data.
+        this.dispatch(
+          srcElementwise(
+            [bindF32(0, "GB", "read"), bindF32(1, "XB", "read"), bindF32(2, "DA", "read_write")],
+            n,
+            "DA[i] = DA[i] + GB[i] * XB[i];",
+          ),
+          [eo.grad, wa ? eb.data : ea.data, wa ? ea.grad : eb.grad],
+          ceilDiv(n, 256),
+        );
+      }
     };
     return out;
   }
@@ -1015,13 +1119,15 @@ export class WebGPUBackend implements OpsBackend {
     const ex = this.entryFor(x);
     const { t: out, e: eo } = this.makeOut(x.shape, [x]);
     const n = out.size;
-    // tanh-approx GELU (ggml GGML_UNARY_OP_GELU): 0.5·x·(1+tanh(K·(x+A·x³))).
+    // tanh-approx GELU (ggml GGML_UNARY_OP_GELU): 0.5·x·(1+tanh(K·(x+A·x³))),
+    // written with p = (1+tanh u)/2 and q = (1-tanh² u)/4 from TANH_PARTS:
+    // gelu = x·p, and its derivative 0.5(1+tanh) + 0.5x(1-tanh²)u' = p + 2x·q·u'.
     this.dispatch(
       srcElementwise(
         [bindF32(0, "XB", "read"), bindF32(1, "YB", "read_write")],
         n,
         "let x = XB[i]; let u = 0.7978845608028654 * (x + 0.044715 * x*x*x);" +
-          " YB[i] = 0.5 * x * (1.0 + tanh(u));",
+          ` ${TANH_PARTS} YB[i] = x * p;`,
       ),
       [ex.data, eo.data],
       ceilDiv(n, 256),
@@ -1034,8 +1140,8 @@ export class WebGPUBackend implements OpsBackend {
           [bindF32(0, "GB", "read"), bindF32(1, "XB", "read"), bindF32(2, "DX", "read_write")],
           n,
           "let x = XB[i]; let x2 = x*x; let u = 0.7978845608028654 * (x + 0.044715 * x*x2);" +
-            " let th = tanh(u); let dudx = 0.7978845608028654 * (1.0 + 0.134145 * x2);" +
-            " let g = 0.5 * (1.0 + th) + 0.5 * x * (1.0 - th*th) * dudx;" +
+            ` ${TANH_PARTS} let dudx = 0.7978845608028654 * (1.0 + 0.134145 * x2);` +
+            " let g = p + 2.0 * x * q * dudx;" +
             " DX[i] = DX[i] + GB[i] * g;",
         ),
         [eo.grad, ex.data, ex.grad],
@@ -1165,9 +1271,14 @@ export class WebGPUBackend implements OpsBackend {
           ceilDiv(Hq * T, 64),
         );
         this.curLabel = "attention.bwdDkv";
+        // k and v sharing one accumulator (attention(q, k, k)) cannot bind it as
+        // both DK and DV, so that variant sums the two into a single binding.
+        const kvShared = ek.grad === ev.grad;
         this.dispatch(
-          srcAttnBwdDkv(a),
-          [eq.data, ek.data, ev.data, eo.grad, lse, dRow, ek.grad, ev.grad],
+          srcAttnBwdDkv(a, kvShared),
+          kvShared
+            ? [eq.data, ek.data, ev.data, eo.grad, lse, dRow, ek.grad]
+            : [eq.data, ek.data, ev.data, eo.grad, lse, dRow, ek.grad, ev.grad],
           ceilDiv(T, 64),
           Hkv,
         );
@@ -1510,7 +1621,10 @@ export class WebGPUBackend implements OpsBackend {
    * (measured: bind-group/source rebuilding was ~85% of the optimizer step).
    */
   prepareDispatch(code: string, buffers: GpuBuffer[], x: number, y = 1, label = ""): () => void {
-    const p = this.pipeline(code);
+    const { p, writable } = this.pipeline(code);
+    // Checked once here rather than per call: the buffers are fixed for the
+    // closure's life, so the per-step path pays nothing for it.
+    assertNoWritableAlias(writable, buffers, label);
     const group = this.bindGroup(p, buffers);
     return () => this.recordDispatch(p, group, x, y, 1, label);
   }
@@ -1600,6 +1714,16 @@ export class WebGPUBackend implements OpsBackend {
   private frozenGradStub(): GpuBuffer {
     if (!this.frozenStub) this.frozenStub = this.acquirePersistent(256);
     return this.frozenStub;
+  }
+
+  /**
+   * Whether backward should accumulate into `t`'s gradient. Not bare
+   * `requiresGrad`: graph outputs are built with it false and still carry the
+   * gradient backward. Only a frozen external has nothing to accumulate, and its
+   * grad may be the shared stub, which two frozen inputs would then both bind.
+   */
+  private wantsGrad(t: Tensor, e: Entry): boolean {
+    return !e.external || t.requiresGrad;
   }
 
   private acquirePersistent(bytes: number): GpuBuffer {
@@ -1700,16 +1824,17 @@ export class WebGPUBackend implements OpsBackend {
     return out;
   }
 
-  private pipeline(code: string): GpuPipeline {
-    let p = this.pipelines.get(code);
-    if (!p) {
-      p = this.device.createComputePipeline({
+  private pipeline(code: string): CachedPipeline {
+    let c = this.pipelines.get(code);
+    if (!c) {
+      const p = this.device.createComputePipeline({
         layout: "auto",
         compute: { module: this.device.createShaderModule({ code }), entryPoint: "main" },
       });
-      this.pipelines.set(code, p);
+      c = { p, writable: parseWritableBindings(code) };
+      this.pipelines.set(code, c);
     }
-    return p;
+    return c;
   }
 
   private bindGroup(p: GpuPipeline, buffers: GpuBuffer[]): unknown {
@@ -1720,7 +1845,8 @@ export class WebGPUBackend implements OpsBackend {
   }
 
   private dispatch(code: string, buffers: GpuBuffer[], x: number, y = 1, z = 1) {
-    const p = this.pipeline(code);
+    const { p, writable } = this.pipeline(code);
+    assertNoWritableAlias(writable, buffers, this.curLabel);
     this.recordDispatch(p, this.bindGroup(p, buffers), x, y, z, this.curLabel);
   }
 
@@ -1821,13 +1947,13 @@ export async function requireGPU(purpose: string): Promise<WebGPUBackend> {
  * which skips rather than fails where there is no device.
  */
 export async function initWebGPU(): Promise<WebGPUBackend | null> {
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const nav: any = (globalThis as any).navigator;
   // try/catch rather than `.catch`: a partial navigator.gpu polyfill can reject,
   // throw synchronously, be absent, or return a non-promise, and only the first
   // of those is a rejection. All four have to reach the "no adapter" message
   // rather than a stack trace.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   let adapter: any = null;
   try {
     adapter = await nav.gpu.requestAdapter();
@@ -1866,7 +1992,7 @@ export async function initWebGPU(): Promise<WebGPUBackend | null> {
   // Capture the GRANTED limits (device.limits), falling back to the adapter's
   // reported maxima, we request exactly those, so they normally coincide. Both
   // are read untyped: the structural GpuDevice type declares only one limit.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const dl: any = (device as any).limits ?? {};
   const al = adapter.limits ?? {};
   const num = (k: string) => Number(dl[k] ?? al[k] ?? 0);

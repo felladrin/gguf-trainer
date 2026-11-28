@@ -1,5 +1,5 @@
 // Qwen3 with an attention block wider than the model: nHeads * headDim != hiddenSize.
-// Run:  deno run -A tests/qwen3-wide-heads.ts
+// Run:  bun tests/qwen3-wide-heads.ts
 //
 // Published Qwen3 checkpoints do this routinely. LittleLamb-0.3B is 16 heads of
 // 128 over a width of 544, Qwen3-0.6B is 16 x 128 over 1024. `finetune --resume`
@@ -92,7 +92,9 @@ check(
 
 const ids = [1, 5, 2, 9, 5, 3, 8];
 const before = Float32Array.from(model.forward(ids).data);
-const loaded = loadModelFromGGUF(qwen3.exportGGUF(model, tok.export(), tiny, { quant: "f32" }));
+const loaded = loadModelFromGGUF(
+  qwen3.exportGGUF(model, tok.export(), tiny, { quant: "f32" }).build(),
+);
 const back = loaded.cfg as Qwen3Config;
 check(
   "the reloaded config keeps the wide head block",

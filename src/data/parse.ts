@@ -1,6 +1,6 @@
 // Parse downloaded dataset bytes into row objects. Supports the formats HF
 // datasets actually ship in: Parquet (the auto-converted default), JSONL/JSON,
-// plain text, and CSV/TSV. Parquet uses hyparquet (pure JS, runs under Deno),
+// plain text, and CSV/TSV. Parquet uses hyparquet (pure JS, no native code),
 // imported on demand so nothing else in the graph depends on it.
 
 export type Row = Record<string, unknown>;

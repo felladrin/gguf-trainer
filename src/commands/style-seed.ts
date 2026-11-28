@@ -19,6 +19,7 @@
 // sequences short): 2-12 messages, assistant turns 20-900 chars, user turns
 // <=700, whole conversation <=2500, near-ASCII, no code fences or LaTeX.
 
+import { dirname } from "node:path";
 import { fetchParquetUrls } from "../data/hf.ts";
 import { parseDataFile } from "../data/parse.ts";
 import { detectMapping, rowToMessages } from "../data/chat.ts";
@@ -95,7 +96,7 @@ async function sampleConfig(config: string, quota: number, seed: number): Promis
   const rejects = new Map<Reject, number>();
   const seenFirstUser = new Set<string>();
   let dupes = 0;
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   let mapping: any = null;
 
   for (const url of urls) {
@@ -153,8 +154,7 @@ async function run(v: Values) {
   shuffle(out, mulberry32(seed));
 
   const fs = await import("node:fs");
-  const dir = outPath.slice(0, outPath.lastIndexOf("/"));
-  if (dir) fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, out.map((r) => JSON.stringify(r)).join("\n") + "\n");
 
   const assistantChars = out.reduce(
@@ -172,6 +172,8 @@ async function run(v: Values) {
 
 export const styleSeedCommand: Command = {
   name: "style-seed",
+  group: "prepare data",
+  gpu: false,
   summary: "Sample a filtered chat corpus from smoltalk, ready to be rewritten.",
   details: `Optional workflow. Builds the input for \`style-restyle\`: a weighted, filtered,
 deduplicated sample of HuggingFaceTB/smoltalk, the SFT set built for models in the 135M to
@@ -192,6 +194,7 @@ Filters: 2-12 messages, strict user/assistant alternation ending on the assistan
       name: "out",
       type: "string",
       placeholder: "PATH",
+      path: "file-out",
       required: true,
       describe: "output .jsonl, one conversation per line",
     },

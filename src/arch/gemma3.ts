@@ -43,7 +43,7 @@ import type {
   LanguageModel,
   ModelConfig,
 } from "../model/arch.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
+import type { GGUFFile, GGUFInfo } from "../gguf/gguf.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import type { Flag, Values } from "../cli/args.ts";
 import {
@@ -356,7 +356,7 @@ export const gemma3: Architecture<Gemma3Config> = {
     };
   },
 
-  configFromGGUF(g: GGUFFile): Gemma3Config {
+  configFromGGUF(g: GGUFInfo): Gemma3Config {
     const a = "gemma3";
     // Tying is implicit: the exporter omits output.weight when embeddings are tied.
     const tieEmbeddings = !g.tensors.some((t) => t.name === "output.weight");
@@ -461,7 +461,7 @@ export const gemma3: Architecture<Gemma3Config> = {
       addMatrix(w, `${p}.ffn_down.weight`, L.down, q);
       addVector(w, `${p}.post_ffw_norm.weight`, L.postFfnNorm);
     });
-    return w.build();
+    return w;
   },
 
   loadWeights(model: LanguageModel, g: GGUFFile) {

@@ -7,7 +7,7 @@
 //
 // The on-disk round-trip at both widths is covered by gradcheck.ts; this file is
 // about picking the width and about what goes wrong when it is picked wrong.
-// Run:  deno run tests/large-vocab.ts
+// Run:  bun tests/large-vocab.ts
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";

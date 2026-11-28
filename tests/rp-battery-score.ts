@@ -1,5 +1,5 @@
 // The roleplay battery's label scorer: does it tell the three label kinds apart?
-// Run:  deno run -A tests/rp-battery-score.ts
+// Run:  bun tests/rp-battery-score.ts
 //
 // Two earlier scorers each merged a defect with correct behaviour and each
 // reversed a conclusion drawn from them. First, "everyone else" counted `Pell:`

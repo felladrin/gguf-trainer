@@ -20,8 +20,8 @@
 // A full run takes thousands of forwards, so run it when the trainer is idle; a
 // small --limit is enough to smoke the pipeline.
 
-import { readFileBytes } from "../io.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { basename } from "node:path";
+import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 import {
   freezeForScoring,
   lossChunkModelError,
@@ -64,7 +64,7 @@ interface Task {
 /** ARC choices arrive as a { text: [...], label: [...] } struct; answerKey is a label. */
 function arcItem(row: Row): MCItem | null {
   const q = row["question"];
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const ch = row["choices"] as any;
   const key = row["answerKey"];
   if (typeof q !== "string" || !ch || typeof key !== "string") return null;
@@ -97,7 +97,7 @@ export function hellaswagItem(row: Row): MCItem | null {
   const label = row["activity_label"];
   const ctxA = row["ctx_a"] ?? row["ctx"];
   const ctxB = row["ctx_b"] ?? "";
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const endings = row["endings"] as any;
   const gold = typeof row["label"] === "number" ? row["label"] : parseInt(String(row["label"]), 10);
   if (typeof label !== "string" || typeof ctxA !== "string" || typeof ctxB !== "string") {
@@ -356,12 +356,12 @@ async function run(v: Values) {
   const limit = v.num("limit");
   const shots = v.num("shots");
 
-  console.log(`=== eval-choice: ${taskName} on ${modelPath.split("/").pop()} ===`);
+  console.log(`=== eval-choice: ${taskName} on ${basename(modelPath)} ===`);
   const lossChunk = v.num("loss-chunk");
   // Before the checkpoint read: a typo'd width should not cost a multi-GB load.
   const badChunk = lossChunkValueError(lossChunk);
   if (badChunk) die(badChunk);
-  const { model, tokenizer: tok, cfg } = loadModelFromGGUF(await readFileBytes(modelPath));
+  const { model, tokenizer: tok, cfg } = await loadModelFromGGUFFile(modelPath);
   // Scoring never runs backward, and a gradient buffer per parameter would be
   // allocated once and staged back to the host on every scored choice.
   freezeForScoring(model);
@@ -468,6 +468,8 @@ async function run(v: Values) {
 
 export const evalChoiceCommand: Command = {
   name: "eval-choice",
+  group: "evaluate",
+  gpu: true,
   summary: "Score a model on a multiple-choice benchmark (ARC, HellaSwag, PIQA) or perplexity.",
   details: `Runs the trainer's own forward pass, so it scores a GGUF without llama.cpp. Each
 option is scored by its length-normalized log-likelihood and the highest wins, which is the
@@ -490,6 +492,7 @@ comparable to that board.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF to score",
     },

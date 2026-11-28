@@ -1,5 +1,5 @@
 // Every registered architecture, through the whole checkpoint path.
-// Run:  deno run -A tests/arch-roundtrip.ts
+// Run:  bun tests/arch-roundtrip.ts
 //
 // This is the test a new architecture has to pass, and it runs automatically as
 // soon as the architecture is in the registry. It checks the four things that
@@ -73,7 +73,7 @@ for (const arch of ARCHITECTURES) {
   const before = Float32Array.from(model.forward(ids).data);
 
   for (const [quant, tol] of [["f32", 0], ["q8_0", 0.05]] as const) {
-    const bytes = arch.exportGGUF(model, tok.export(), cfg, { quant });
+    const bytes = arch.exportGGUF(model, tok.export(), cfg, { quant }).build();
     const loaded = loadModelFromGGUF(bytes);
 
     // 2. the file says which architecture it is, and the registry finds it
@@ -111,7 +111,7 @@ for (const arch of ARCHITECTURES) {
 
   // 5. a shape difference is caught, and the message names the field
   const wider = { ...(cfg as ModelConfig), nLayers: cfg.nLayers + 1 };
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const mismatch = arch.configMatches(cfg as any, wider as any);
   check(
     "configMatches rejects a different shape",
@@ -120,24 +120,24 @@ for (const arch of ARCHITECTURES) {
   );
   check(
     "configMatches accepts an identical shape",
-    // deno-lint-ignore no-explicit-any
+    // oxlint-disable-next-line typescript/no-explicit-any
     arch.configMatches(cfg as any, cfg as any) === null,
   );
 
   // 6. the RoPE base, rms-eps and tied embeddings are part of the resume gate:
   //    a checkpoint with different values must be refused and named, not
   //    silently trained at the flag defaults.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const C = cfg as Record<string, any>;
   const withRope = { ...C, ropeBase: 12_345.6789 };
   const ropeModel = arch.build(withRope, mulberry32(8));
-  const ropeBytes = arch.exportGGUF(ropeModel, tok.export(), withRope, { quant: "f32" });
+  const ropeBytes = arch.exportGGUF(ropeModel, tok.export(), withRope, { quant: "f32" }).build();
   const ropeLoaded = loadModelFromGGUF(ropeBytes);
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const loadedBase = (ropeLoaded.cfg as any).ropeBase;
   check(
     "non-integer rope-base survives export and still matches (f32 rounding)",
-    // deno-lint-ignore no-explicit-any
+    // oxlint-disable-next-line typescript/no-explicit-any
     arch.configMatches(withRope as any, ropeLoaded.cfg as any) === null,
     `flag ${withRope.ropeBase} vs file ${loadedBase}`,
   );
@@ -180,7 +180,7 @@ for (const arch of ARCHITECTURES) {
   // refuses (#35, #36). vocab is the one exception: it comes from the tokenizer,
   // not from a flag.
   const gateLine = resumeFlags(
-    readGGUF(arch.exportGGUF(model, tok.export(), cfg, { quant: "f32" })),
+    readGGUF(arch.exportGGUF(model, tok.export(), cfg, { quant: "f32" }).build()),
   );
   const tokens = gateLine.split(" ");
   const printed = new Set(tokens.filter((p) => p.startsWith("--")));
@@ -215,7 +215,7 @@ for (const arch of ARCHITECTURES) {
   }
 
   // The gate is symmetric: it must name the flag whichever side is untied.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const untiedCfg = { ...C, tieEmbeddings: !C.tieEmbeddings } as any;
   const tieMismatch = arch.configMatches(C, untiedCfg);
   check(
@@ -253,7 +253,8 @@ for (const arch of ARCHITECTURES) {
       untiedGroups.muon.length + untiedGroups.aux.length
     } grouped of ${untiedModel.params().length} params`,
   );
-  const untiedBytes = arch.exportGGUF(untiedModel, tok.export(), untiedCfg, { quant: "f32" });
+  const untiedBytes = arch.exportGGUF(untiedModel, tok.export(), untiedCfg, { quant: "f32" })
+    .build();
   const untiedLine = resumeFlags(readGGUF(untiedBytes));
   check(
     "inspect prints --untied-embeddings for a checkpoint with its own output head",
@@ -263,7 +264,7 @@ for (const arch of ARCHITECTURES) {
   // The head must come back: the bit-exact reload check above only runs on the
   // tied config, so this is the one that loads an untied output.weight.
   const untiedReloaded = loadModelFromGGUF(untiedBytes);
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const untiedTie = (untiedReloaded.cfg as any).tieEmbeddings;
   check(
     "tieEmbeddings: false round-trips through configFromGGUF",
@@ -439,7 +440,7 @@ for (const arch of ARCHITECTURES) {
 for (const arch of ARCHITECTURES) {
   const cfg = arch.tinyConfig(tok.vocabSize);
   const ids = [3, 9, 1, 14, 7, 2];
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const model = arch.build(cfg as any, mulberry32(5));
   const baseLogits = Float32Array.from(model.forward(ids).data);
 
@@ -452,8 +453,8 @@ for (const arch of ARCHITECTURES) {
 
   const exported = (quant: "f32" | "q8_0") => {
     h.merge();
-    // deno-lint-ignore no-explicit-any
-    const bytes = arch.exportGGUF(model, tok.export(), cfg as any, { quant });
+    // oxlint-disable-next-line typescript/no-explicit-any
+    const bytes = arch.exportGGUF(model, tok.export(), cfg as any, { quant }).build();
     h.unmerge();
     return bytes;
   };

@@ -18,6 +18,7 @@
 // State buffers come from createStateBuffer(): outside the pool, so nothing
 // here is recycled at sync(), and momentum starts at guaranteed zero.
 
+import { openReader, writeFilePieces } from "../io.ts";
 import { Tensor } from "../model/autograd.ts";
 import type { AdamOpts } from "../train/adam.ts";
 import { AdamWGpu } from "./adamw-gpu.ts";
@@ -293,7 +294,10 @@ export interface OptState {
 const OPT_MAGIC = 0x4f505431; // "OPT1"
 
 /** Pack OptState into bytes: header (magic, adamT, per-array lengths) + f32 data
- * in order muonMomentum, adamM, adamV. No fs here: callers own the file. */
+ * in order muonMomentum, adamM, adamV. The in-memory form, kept as the reference
+ * the streaming writer is tested against: a 293M qwen3's state is 4495 MB, past
+ * the 2^32-byte typed-array ceiling under Bun, so checkpoints use
+ * writeOptStateFile. */
 export function serializeOptState(s: OptState): Uint8Array {
   const lens = [
     s.muonMomentum.map((a) => a.length),
@@ -305,21 +309,28 @@ export function serializeOptState(s: OptState): Uint8Array {
   const bytes = new Uint8Array(headerU32 * 4 + totalF32 * 4);
   const dv = new DataView(bytes.buffer);
   let o = 0;
-  dv.setUint32(o, OPT_MAGIC, true), o += 4;
-  dv.setUint32(o, s.adamT, true), o += 4;
+  dv.setUint32(o, OPT_MAGIC, true);
+  o += 4;
+  dv.setUint32(o, s.adamT, true);
+  o += 4;
   for (const g of lens) {
-    dv.setUint32(o, g.length, true), o += 4;
-    for (const L of g) dv.setUint32(o, L, true), o += 4;
+    dv.setUint32(o, g.length, true);
+    o += 4;
+    for (const L of g) {
+      dv.setUint32(o, L, true);
+      o += 4;
+    }
   }
   const f32 = new Float32Array(bytes.buffer, o);
   let fo = 0;
   for (const arr of [...s.muonMomentum, ...s.adamM, ...s.adamV]) {
-    f32.set(arr, fo), fo += arr.length;
+    f32.set(arr, fo);
+    fo += arr.length;
   }
   return bytes;
 }
 
-/** Inverse of serializeOptState. */
+/** Inverse of serializeOptState. In-memory, like it; files use readOptStateFile. */
 export function deserializeOptState(bytes: Uint8Array): OptState {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let o = 0;
@@ -332,7 +343,8 @@ export function deserializeOptState(bytes: Uint8Array): OptState {
     o += 4;
     const out: number[] = [];
     for (let i = 0; i < count; i++) {
-      out.push(dv.getUint32(o, true)), o += 4;
+      out.push(dv.getUint32(o, true));
+      o += 4;
     }
     return out;
   };
@@ -346,6 +358,62 @@ export function deserializeOptState(bytes: Uint8Array): OptState {
       return a;
     });
   return { muonMomentum: take(mmLens), adamM: take(amLens), adamV: take(avLens), adamT };
+}
+
+/** The bytes serializeOptState puts before the f32 data. */
+function optStateHeader(s: OptState): Uint8Array {
+  const groups = [s.muonMomentum, s.adamM, s.adamV];
+  const words = [OPT_MAGIC, s.adamT];
+  for (const g of groups) words.push(g.length, ...g.map((a) => a.length));
+  const bytes = new Uint8Array(words.length * 4);
+  const dv = new DataView(bytes.buffer);
+  words.forEach((w, i) => dv.setUint32(i * 4, w, true));
+  return bytes;
+}
+
+/**
+ * Write the sidecar serializeOptState describes, one array at a time, and
+ * return the bytes written. The arrays are written as they sit in memory, as
+ * serializeOptState copies them: little-endian on every host this runs on.
+ */
+export function writeOptStateFile(path: string, s: OptState): Promise<number> {
+  function* pieces() {
+    yield optStateHeader(s);
+    for (const a of [...s.muonMomentum, ...s.adamM, ...s.adamV]) {
+      yield new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    }
+  }
+  return writeFilePieces(path, pieces());
+}
+
+/** Read a sidecar from disk, each array into its own buffer. */
+export async function readOptStateFile(path: string): Promise<OptState> {
+  const r = await openReader(path);
+  try {
+    let o = 0;
+    const u32s = (n: number): number[] => {
+      const dv = new DataView(r.readAt(o, n * 4).buffer);
+      o += n * 4;
+      return Array.from({ length: n }, (_, i) => dv.getUint32(i * 4, true));
+    };
+    const [magic, adamT] = u32s(2);
+    if (magic !== OPT_MAGIC) throw new Error(`${path}: bad optstate magic`);
+    const lens = () => u32s(u32s(1)[0]);
+    const mmLens = lens(), amLens = lens(), avLens = lens();
+    const take = (ls: number[]): Float32Array[] =>
+      ls.map((L) => {
+        const a = new Float32Array(r.readAt(o, L * 4).buffer, 0, L);
+        o += L * 4;
+        return a;
+      });
+    const state = { muonMomentum: take(mmLens), adamM: take(amLens), adamV: take(avLens), adamT };
+    // A short file already failed in readAt; a long one would otherwise be
+    // accepted with its tail ignored, which is a sidecar for some other model.
+    if (o !== r.size) throw new Error(`${path}: ${r.size} bytes, but its header describes ${o}`);
+    return state;
+  } finally {
+    r.close();
+  }
 }
 
 export class MuonGpu {

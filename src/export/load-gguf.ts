@@ -4,7 +4,7 @@
 // (src/arch/*.ts). What lives here is what every checkpoint shares: the
 // tokenizer, and the dispatch that finds the right architecture for a file.
 
-import { readGGUF } from "../gguf/gguf.ts";
+import { readGGUF, readGGUFFile } from "../gguf/gguf.ts";
 import type { GGUFFile } from "../gguf/gguf.ts";
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
@@ -18,7 +18,7 @@ const TOKEN_TYPE_CONTROL = 3;
 const TOKEN_TYPE_USER_DEFINED = 4;
 
 /** Reconstruct the tokenizer from the GGUF's tokenizer.ggml.* metadata. */
-export function tokenizerFromGGUF(g: GGUFFile): TokenizerData {
+export function tokenizerFromGGUF(g: Pick<GGUFFile, "metadata">): TokenizerData {
   const tokens = g.metadata.get("tokenizer.ggml.tokens");
   const merges = g.metadata.get("tokenizer.ggml.merges");
   if (!Array.isArray(tokens) || !Array.isArray(merges)) {
@@ -47,19 +47,31 @@ export function tokenizerFromGGUF(g: GGUFFile): TokenizerData {
   };
 }
 
-/**
- * Full checkpoint resume, whatever the architecture: bytes to a model with its
- * trained weights, its config, its tokenizer, and the architecture itself (the
- * caller needs it to export again, or to check a resume is compatible).
- */
-export function loadModelFromGGUF(bytes: Uint8Array): {
+export interface LoadedModel {
   model: LanguageModel;
   cfg: ModelConfig;
   tokenizer: BPETokenizer;
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   arch: Architecture<any>;
-} {
-  const g = readGGUF(bytes);
+}
+
+/**
+ * Full checkpoint resume, whatever the architecture: a checkpoint on disk to a
+ * model with its trained weights, its config, its tokenizer, and the
+ * architecture itself (the caller needs it to export again, or to check a
+ * resume is compatible). Streams the file: see readGGUFFile.
+ */
+export async function loadModelFromGGUFFile(path: string): Promise<LoadedModel> {
+  return modelFromGGUF(await readGGUFFile(path));
+}
+
+/** loadModelFromGGUFFile for bytes already in memory. Small files only. */
+export function loadModelFromGGUF(bytes: Uint8Array): LoadedModel {
+  return modelFromGGUF(readGGUF(bytes));
+}
+
+/** The model in an already-parsed GGUF, for a caller that also needs the file. */
+export function modelFromGGUF(g: GGUFFile): LoadedModel {
   const arch = archFromGGUF(g);
   const cfg = arch.configFromGGUF(g);
   const model = arch.build(cfg, mulberry32(0)); // every weight is overwritten below

@@ -13,19 +13,95 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      # One OS failing says nothing about the others; see all three.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: denoland/setup-deno@v2
+      # Pinned rather than `latest`: Bun has no LTS line, so `latest` would turn
+      # this red on a release date rather than on a change. 1.4.5 is what
+      # @types/bun in package.json describes.
+      - uses: oven-sh/setup-bun@v2
         with:
-          deno-version: v2.x
+          bun-version: "1.4.5"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
       - name: Check formatting
-        run: deno fmt --check
+        run: bun run fmt:check
       - name: Lint
-        run: deno lint
-      - name: Type-check the CLI and every command
-        run: deno check cli.ts src/cli/registry.ts src/model/registry.ts
-      # The GPU parity suite prints SKIP where no adapter is available, which is
-      # every CI runner; the gradient checks are the real coverage here.
+        run: bun run lint
+      # The type-check is the first step of the script. bash only for the tee,
+      # which keeps the output for the check below; the script itself needs no
+      # shell (Git Bash is on the Windows runners). GitHub runs `shell: bash` with
+      # pipefail, so a failing suite still fails this step.
       - name: Tests
-        run: deno task test
+        shell: bash
+        run: bun run test 2>&1 | tee "$RUNNER_TEMP/test-output.log"
+      # Hosted runners have no GPU, so the GPU suites print SKIP and the gradient
+      # checks are the real coverage. That SKIP must be the no-adapter one: a
+      # dawn.node that cannot load (a missing Vulkan loader, an unsupported
+      # platform) is a broken install, which the suite reports as a FAIL. This
+      # step says which of the two happened, in words, instead of a bare red X.
+      # Runs after a failed Tests step too, since that is when it is needed.
+      - name: dawn.node loaded and the GPU suite skipped for lack of an adapter
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/test-output.log"
+          if grep -q "could not load the WebGPU runtime" "$log"; then
+            echo "::error::dawn.node did not load on this runner, so no GPU test ran:"
+            grep "could not load the WebGPU runtime" "$log"
+            exit 1
+          fi
+          if ! grep -q "^SKIP: no GPU adapter found" "$log"; then
+            echo "::error::gpu-parity printed no 'SKIP: no GPU adapter found' line. Either the suite stopped before it, or this runner exposed an adapter and the suite ran instead of skipping."
+            exit 1
+          fi
+          echo "dawn.node loaded, found no adapter, and gpu-parity skipped."
+
+  # The desktop app, built on each system the way the agents.md recipe builds
+  # it, then the command every job runs, run from inside the build: the bundled
+  # Bun on the bundled cli.ts. No window and no GPU needed. The builds are kept
+  # as artifacts, so a Windows or Linux build can be downloaded and tried.
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      # The runtime and development packages Electrobun's Linux docs list: GTK 3,
+      # WebKitGTK 4.1, Ayatana AppIndicator and librsvg (docs, "Linux Runtime
+      # Packages"), and the build packages its README names for Ubuntu.
+      - name: Install the Linux packages Electrobun needs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 librsvg2-2 \
+            build-essential cmake pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev libpipewire-0.3-dev librsvg2-dev
+      # The root install first: the build stages the engine and its runtime
+      # packages from it (app/scripts/stage-engine.ts).
+      - name: Install the engine's dependencies
+        run: bun install --frozen-lockfile
+      - name: Install the app's dependencies
+        working-directory: app
+        run: bun install --frozen-lockfile
+      - name: Build the app
+        working-directory: app
+        run: bunx electrobun build --env=stable
+      - name: Run the bundled engine with the bundled Bun
+        working-directory: app
+        run: bun scripts/check-bundle.ts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gguf-trainer-app-${{ matrix.os }}
+          path: app/artifacts/
+          if-no-files-found: error

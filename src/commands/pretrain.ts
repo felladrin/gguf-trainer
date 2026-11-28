@@ -20,13 +20,21 @@
 // projection, so pretraining spends every step pushing them down as never-correct
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
-import { readGGUF } from "../gguf/gguf.ts";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename } from "node:path";
+import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
-import { readFileBytes, readFileText, writeFileBytes } from "../io.ts";
-import { fmtEta } from "../eta.ts";
+import { readFileText, writeFileBytes } from "../io.ts";
+import {
+  formatCkptLine,
+  formatMem,
+  formatStepLine,
+  STOP_FILE_ENV,
+  STOP_LINE,
+} from "../train/progress.ts";
 import { crossEntropy, mulberry32, setCheckpointing } from "../model/autograd.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { Architecture, LanguageModel } from "../model/arch.ts";
@@ -58,10 +66,10 @@ import { parseQuantList } from "../gguf/quantize.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
-import { deserializeOptState, MuonGpu, serializeOptState } from "../backend/muon-gpu.ts";
+import { MuonGpu, readOptStateFile, writeOptStateFile } from "../backend/muon-gpu.ts";
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable, UsageError } from "../cli/args.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
@@ -278,17 +286,32 @@ export function stepCheckpointPath(outPath: string, step: number): string {
 }
 
 async function run(v: Values, mode: "pretrain" | "finetune") {
+  // From the start, so a request while the run still loads its data or its
+  // model ends it at once (nothing to save yet) rather than going unseen.
+  const stopFile = process.env[STOP_FILE_ENV] || undefined;
+  if (stopFile && existsSync(stopFile)) {
+    // Written after this process started: a stop that came before the run got
+    // this far (the app's Cancel, pressed right after the job started). Written
+    // before: a leftover from some earlier run, which would end this one at once
+    // for no reason this run can see. Both times come from the same clock.
+    if (statSync(stopFile).mtimeMs >= performance.timeOrigin) earlyStop();
+    die(
+      `the stop file ${stopFile} (${STOP_FILE_ENV}) is older than this run, so it is left over ` +
+        `from another one. Remove it, or point ${STOP_FILE_ENV} at a path that does not exist yet.`,
+    );
+  }
+  const stop = watchStopRequests(stopFile);
   const inputPath = v.str("data");
   const resumeFlag = v.opt("resume");
   // A checkpoint knows its own architecture, so --resume decides and --arch only
   // has to agree. Without a checkpoint, --arch decides.
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   let arch: Architecture<any>;
   if (resumeFlag) {
-    const head = readGGUF(
-      await readFileBytes(resumeFlag).catch(() => {
-        throw new UsageError(`cannot read --resume ${resumeFlag}`);
-      }),
+    // The header alone: only the architecture is needed here, and the weights
+    // are read once, further down, after the config check.
+    const head = await readGGUFFileHeader(resumeFlag).catch(
+      unreadable(`cannot read --resume ${resumeFlag}`),
     );
     arch = archFromGGUF(head);
     if (v.given("arch") && v.str("arch") !== arch.name) {
@@ -440,7 +463,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   // Resume weights from a prior GGUF (long-context phase, or crash recovery).
   if (resumePath) {
-    const g = readGGUF(await readFileBytes(resumePath));
+    const g = await readGGUFFile(resumePath);
     const mismatch = arch.configMatches(cfg, arch.configFromGGUF(g));
     if (mismatch) die(`--resume config mismatch (${mismatch}); build the same shape as the ckpt`);
     arch.loadWeights(model, g);
@@ -541,7 +564,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   } else if (resumePath && !flags.has("coldOpt")) {
     const optPath = `${resumePath}.optstate`;
     if (await fileExists(optPath)) {
-      opt.importState(deserializeOptState(await readFileBytes(optPath)));
+      opt.importState(await readOptStateFile(optPath));
       console.log(`Resumed optimizer state from ${optPath}`);
     } else {
       console.log(`No optimizer state at ${optPath}; optimizer cold-starts (momentum re-warms)`);
@@ -607,21 +630,48 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     : undefined;
   if (chatTemplate) console.log(`Chat template: ${templatePath} (embedded in every export)`);
   const optStatePath = `${outPath}.optstate`;
-  const exportGGUF = async (): Promise<Uint8Array> => {
-    // Fold the adapters in, write an ordinary dense checkpoint, fold them back
-    // out. Every checkpoint this run writes loads in llama.cpp with no adapter
-    // file beside it, and the run keeps training from where it was.
+  // Fold the adapters in, serialize an ordinary dense checkpoint, fold them back
+  // out. Every checkpoint this run writes loads in llama.cpp with no adapter
+  // file beside it, and the run keeps training from where it was. The writer
+  // holds its own copy of every tensor's bytes (serialize copies), so the file
+  // can be written after the unmerge.
+  const exportWriter = (q: QuantName): GGUFWriter => {
     lora?.merge();
-    let b: Uint8Array;
     try {
-      b = arch.exportGGUF(model, tok.export(), cfg, { quant, name, chatTemplate });
+      return arch.exportGGUF(model, tok.export(), cfg, { quant: q, name, chatTemplate });
     } finally {
       lora?.unmerge(); // an export that throws must not leave the fold applied
     }
-    await writeFileBytes(`${outPath}.tmp`, b);
-    const fs = await import("node:fs");
+  };
+  const fs = await import("node:fs");
+  /**
+   * Serialize the checkpoint to temp files beside its final names: the slow
+   * part, and safe to interrupt, since nothing a resume reads has changed yet.
+   * Returns the GGUF and sidecar sizes in bytes (the sidecar is 0 on LoRA).
+   */
+  const writeCheckpointTmp = async (): Promise<{ bytes: number; optBytes: number }> => {
+    const bytes = await writeGGUFFile(`${outPath}.tmp`, exportWriter(quant));
+    // A LoRA run must not leave a sidecar: it would hold adapter moments beside
+    // a merged dense GGUF, and the next full fine-tune resuming from that
+    // checkpoint would find a sidecar for a parameter set that is not its own.
+    // Both directions of the mismatch are closed by simply not writing one.
+    const optBytes = lora
+      ? 0
+      : await writeOptStateFile(`${optStatePath}.tmp`, await opt.exportState());
+    return { bytes, optBytes };
+  };
+  /**
+   * Move the pair into place. Synchronous on purpose, with nothing between the
+   * two renames: a signal handler only runs on the event loop, so a stop request
+   * (or a second Ctrl+C that exits at once) can never land between them and
+   * leave step-N weights beside an older step's optimizer state. `after` runs
+   * inside the same synchronous block, so the `[ckpt @ N]` line that tells a
+   * resume which step this is cannot be lost to an exit either.
+   */
+  const commitCheckpoint = (after: () => void = () => {}): void => {
     fs.renameSync(`${outPath}.tmp`, outPath);
-    if (lora && fs.existsSync(optStatePath)) {
+    if (!lora) fs.renameSync(`${optStatePath}.tmp`, optStatePath);
+    else if (fs.existsSync(optStatePath)) {
       // Coupled to the rename, which is the event that invalidates the file: a
       // sidecar beside a GGUF this run just rewrote is stale by construction.
       // Deleting it at startup instead would destroy a valid, matching sidecar
@@ -631,22 +681,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       // Gated on existence rather than on a once-flag so the log cannot claim a
       // removal that did not happen; `force` is for the usual case of no file.
       fs.rmSync(optStatePath, { force: true });
-      console.log(`Removed ${optStatePath.split("/").pop()} (stale: the weights were rewritten)`);
+      console.log(`Removed ${basename(optStatePath)} (stale: the weights were rewritten)`);
     }
-    return b;
-  };
-  // Optimizer-state sidecar next to the GGUF, so a resume continues with a warm
-  // optimizer (Muon momentum + Adam moments) instead of cold-starting. Atomic.
-  const writeOptState = async (): Promise<number> => {
-    // A LoRA run must not leave a sidecar: it would hold adapter moments beside
-    // a merged dense GGUF, and the next full fine-tune resuming from that
-    // checkpoint would find a sidecar for a parameter set that is not its own.
-    // Both directions of the mismatch are closed by simply not writing one.
-    if (lora) return 0;
-    const bytes = serializeOptState(await opt.exportState());
-    await writeFileBytes(`${optStatePath}.tmp`, bytes);
-    (await import("node:fs")).renameSync(`${optStatePath}.tmp`, optStatePath);
-    return bytes.length;
+    after();
   };
   const ckptEvery = flags.get("ckpt")
     ? Number(flags.get("ckpt"))
@@ -663,16 +700,24 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // Peak resident GPU storage-buffer memory (pool + optimizer state). Both only
   // grow, so this is the peak, and the headroom-to-ceiling signal for sizing the
   // next run on a fixed-memory box.
-  const mem = () => {
-    const r = gpu.residentBytes();
-    return `${(r.total / 1e6).toFixed(0)}MB gpu (pool ${(r.pool / 1e6).toFixed(0)} + state ${
-      (r.state / 1e6).toFixed(0)
-    })`;
-  };
+  const mem = () => formatMem(gpu.residentBytes());
 
   const losses: number[] = [];
   let lastLoss = 0;
   const t0 = Date.now();
+  stop.training = true;
+  // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_START=1 to
+  // have a stop request in place before the first step, which a one-step run
+  // then meets on its last step. Bounded, so a regression fails the test instead
+  // of hanging it. Inert without the variable; nothing else sets it.
+  if (process.env.GGUF_TRAINER_TEST_HOLD_START === "1") {
+    console.log("test hold: waiting for a stop request before the first step");
+    const until = Date.now() + 60_000;
+    while (!stop.requested) {
+      if (Date.now() > until) throw new Error("test hold expired: no stop request arrived");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
   await trainLMGpuResident(model, gpu, {
     tokens: src,
     supervised,
@@ -693,25 +738,55 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     rng: mulberry32(7 + startStep), // vary batches across resume segments
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
-    onCheckpoint: async (localStep) => {
-      const b = await exportGGUF();
-      const optBytes = await writeOptState();
-      const step = startStep + localStep;
-      // The canonical --out path is overwritten every time, so a finished run
-      // leaves one checkpoint and nothing to choose between. Reuse the bytes the
-      // export just produced rather than serializing the model twice.
-      if (v.bool("keep-checkpoints")) {
-        await writeFileBytes(stepCheckpointPath(outPath, step), b);
+    shouldStop: () => stop.requested,
+    onCheckpoint: async (localStep, stopping) => {
+      // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_STOP=1 so
+      // that a stop request does not reach the checkpoint, and its second SIGINT
+      // is certain to land first. Bounded, so a regression fails the test instead
+      // of hanging it. Inert without the variable; nothing else sets it.
+      if (stop.requested && process.env.GGUF_TRAINER_TEST_HOLD_STOP === "1") {
+        await new Promise((resolve) => setTimeout(resolve, 60_000));
+        throw new Error("test hold expired: the second SIGINT never ended the run");
       }
-      const el = (Date.now() - t0) / 1000;
-      const rate = localStep / Math.max(1, el);
-      console.log(
-        `  [ckpt @ ${step}] ${outPath.split("/").pop()} ${(b.length / 1e6).toFixed(0)}MB ` +
-          `${lora ? "(no optstate: lora)" : `+ optstate ${(optBytes / 1e6).toFixed(0)}MB`}, ` +
-          `loss ${lastLoss.toFixed(3)}, ${rate.toFixed(3)} st/s, eta ${
-            fmtEta((steps - step) / rate)
-          }, mem ${mem()}`,
-      );
+      const step = startStep + localStep;
+      // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_CKPT=<step>
+      // to have a stop request arrive during that step's scheduled checkpoint,
+      // after the step's own stop check: the window where a request on the last
+      // step, or just before it, used to be mistaken for a stop. Bounded, so a
+      // regression fails the test instead of hanging it. Inert without it.
+      if (process.env.GGUF_TRAINER_TEST_HOLD_CKPT === String(step)) {
+        console.log(`test hold: waiting for a stop request at the checkpoint of step ${step}`);
+        const until = Date.now() + 60_000;
+        while (!stop.requested) {
+          if (Date.now() > until) throw new Error("test hold expired: no stop request arrived");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      }
+      const { bytes, optBytes } = await writeCheckpointTmp();
+      commitCheckpoint(() => {
+        // The canonical --out path is overwritten every time, so a finished run
+        // leaves one checkpoint and nothing to choose between. Copy the file the
+        // export just wrote rather than serializing the model twice.
+        if (v.bool("keep-checkpoints")) {
+          fs.copyFileSync(outPath, stepCheckpointPath(outPath, step));
+        }
+        const el = (Date.now() - t0) / 1000;
+        const rate = localStep / Math.max(1, el);
+        console.log(formatCkptLine({
+          step,
+          file: basename(outPath),
+          bytes,
+          optBytes: lora ? null : optBytes,
+          loss: lastLoss,
+          rate,
+          etaSec: (steps - step) / rate,
+          mem: gpu.residentBytes(),
+        }));
+        // Only the checkpoint the loop stops on: a request that arrived during a
+        // scheduled one is acted on at the next step, or, with no step to go
+        // or only the last one, not at all (the last-step rule).
+        if (stopping) stop.savedAt = step;
+      });
     },
     onLog: (localStep, loss) => {
       const step = startStep + localStep;
@@ -719,15 +794,31 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       lastLoss = loss;
       const el = (Date.now() - t0) / 1000;
       const rate = localStep / Math.max(1, el);
-      console.log(
-        `  step ${String(step).padStart(7)}  loss ${loss.toFixed(4)}  (${rate.toFixed(3)} st/s, ${
-          (el / 60).toFixed(1)
-        }min, eta ${fmtEta((steps - step) / rate)})`,
-      );
+      console.log(formatStepLine(step, loss, rate, el, (steps - step) / rate));
     },
   });
   src.close();
   injectSource?.close();
+  if (stop.savedAt !== null) {
+    stop.dispose();
+    console.log(
+      `Stopped on request after step ${stop.savedAt}. Resume with --resume ${outPath} ` +
+        `--start-step ${stop.savedAt} and the same --steps.`,
+    );
+    throw new Error(
+      `stopped on request after step ${stop.savedAt} of ${steps}; its checkpoint is saved`,
+    );
+  }
+  if (stop.requested) {
+    // Asked to stop on the last step, or after it: there is nothing left to
+    // resume, so the run ends as usual rather than on a checkpoint that would
+    // have a resume retrain its last step and skip the sample and the export.
+    console.log(
+      `The run had already reached its last step (${steps - 1}), so it finishes as usual: ` +
+        `the sample and the final export, then exit 0. A second stop request exits at once.`,
+    );
+  }
+  stop.trainingDone = true;
   // Training is over, and the sample below is inference: no backward, so a
   // recompute boundary per layer per token buys nothing and costs a submit.
   setCheckpointing(false);
@@ -748,15 +839,16 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   console.log(`\nSample:\n${await generateGpu(gpu, model, tok, SAMPLE_PROMPTS, 60)}`);
 
-  const bytes = await exportGGUF();
-  const optBytes = await writeOptState();
-  const g = readGGUF(bytes);
+  const { bytes, optBytes } = await writeCheckpointTmp();
+  commitCheckpoint();
+  // Checked against the file on disk, not the writer that produced it.
+  const g = await readGGUFFileHeader(outPath);
   const wroteArch = g.metadata.get("general.architecture");
   if (wroteArch !== arch.name) die(`exported arch ${wroteArch} != ${arch.name}`);
   console.log(
-    `\nWrote ${outPath} (${(bytes.length / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
+    `\nWrote ${outPath} (${(bytes / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
       `${arch.name} ✓, ctx ${cfg.maxSeq})${
-        lora ? "" : ` + ${optStatePath.split("/").pop()} (${(optBytes / 1e6).toFixed(0)} MB)`
+        lora ? "" : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
   );
 
@@ -764,26 +856,95 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // a run is copy-paste and the model can be tried at deploy precision without
   // re-training. Enc is reused for the small text write.
   const enc = new TextEncoder();
-  const base = outPath.split("/").pop()!;
+  const base = basename(outPath);
   const runScriptPath = `${outPath}.run.sh`;
   await writeFileBytes(runScriptPath, enc.encode(llamaRunScript(base, cfg)));
-  console.log(`Wrote ${runScriptPath.split("/").pop()} (run with: bash ${runScriptPath})`);
+  console.log(`Wrote ${basename(runScriptPath)} (run with: bash ${runScriptPath})`);
   for (const eq of exportQuants) {
     if (eq === quant) continue; // already the main artifact
     const variantPath = outPath.replace(/\.gguf$/i, `.${eq.toUpperCase()}.gguf`);
-    lora?.merge(); // same fold as the main artifact: a quant variant is not a different model
-    let vb: Uint8Array;
-    try {
-      vb = arch.exportGGUF(model, tok.export(), cfg, { quant: eq, name, chatTemplate });
-    } finally {
-      lora?.unmerge();
-    }
-    await writeFileBytes(variantPath, vb);
+    // Same fold as the main artifact: a quant variant is not a different model.
+    const vb = await writeGGUFFile(variantPath, exportWriter(eq));
     console.log(
-      `Wrote ${variantPath.split("/").pop()} (${(vb.length / 1e6).toFixed(0)} MB, ${eq})`,
+      `Wrote ${basename(variantPath)} (${(vb / 1e6).toFixed(0)} MB, ${eq})`,
     );
   }
+  stop.dispose();
   console.log(`=== ${mode} complete ===`);
+}
+
+// STOP_FILE_ENV (progress.ts) names the stop file: a stop request that is not a
+// signal. Windows has no signals between processes (a kill with SIGINT there
+// terminates the process), and the desktop app stops training runs this way on
+// every OS.
+/** How often the stop file is checked: well inside one step, at the cost of one stat. */
+const STOP_POLL_MS = 250;
+
+/** A stop request before the training loop runs: nothing is saved yet, so exit at once. */
+function earlyStop(): never {
+  console.error("error: stop requested before training started: exiting, nothing to save");
+  process.exit(2);
+}
+
+/**
+ * Turn SIGINT, or the stop file, into a stop request. The first asks the
+ * training loop to finish its step and save a checkpoint; the second (another
+ * Ctrl+C, or `now` in the file) exits at once, for someone who means it.
+ * Before training starts there is nothing to save, so a request then exits at
+ * once too. Exiting at once cannot tear a checkpoint: the renames that publish
+ * one are synchronous, and both the signal handler and the file check run only
+ * between event-loop turns. Exit code 2 either way: the work started and did
+ * not finish.
+ */
+function watchStopRequests(stopFile: string | undefined) {
+  const state = {
+    requested: false,
+    /** The training loop is about to run, or runs: a request now saves a checkpoint. */
+    training: false,
+    /** The step whose checkpoint was written after the request, if any. */
+    savedAt: null as number | null,
+    trainingDone: false,
+    dispose: () => {},
+  };
+  const exitNow = (why: string) => {
+    console.error(
+      `error: ${why}: exiting now. The last [ckpt @ N] line names the checkpoint on disk`,
+    );
+    process.exit(2);
+  };
+  const request = (again: string) => {
+    if (!state.training) earlyStop();
+    state.requested = true;
+    console.log(
+      state.trainingDone
+        ? `${STOP_LINE}: training is done, finishing the final export. ${again}`
+        : `${STOP_LINE}: finishing this step and saving a checkpoint. ${again}`,
+    );
+  };
+  const onSigint = () =>
+    state.requested ? exitNow("interrupted again") : request("Press Ctrl+C again to exit at once.");
+  process.on("SIGINT", onSigint);
+  let timer: ReturnType<typeof setInterval> | undefined;
+  if (stopFile) {
+    timer = setInterval(() => {
+      if (!existsSync(stopFile)) return;
+      let text = "";
+      try {
+        text = readFileSync(stopFile, "utf8");
+      } catch {
+        // It exists, so it is a request either way; only `now` needs the text.
+      }
+      if (text.trim() === "now") exitNow(`${stopFile} says now`);
+      else if (!state.requested) request(`Write "now" to ${stopFile} to exit at once.`);
+    }, STOP_POLL_MS);
+    // A check that never keeps the process alive once the work is done.
+    timer.unref();
+  }
+  state.dispose = () => {
+    process.off("SIGINT", onSigint);
+    clearInterval(timer);
+  };
+  return state;
 }
 
 const SHARED_FLAGS: Flag[] = [
@@ -798,6 +959,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "data",
     type: "string",
     placeholder: "PATH",
+    path: "file-in",
     required: true,
     describe: "training data: a .tokens file from `tokenize`/`chat-corpus`, or a raw .txt corpus",
   },
@@ -805,6 +967,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "out",
     type: "string",
     placeholder: "PATH",
+    path: "file-out",
     required: true,
     describe: "where to write the GGUF (checkpoints overwrite it in place)",
   },
@@ -851,6 +1014,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "resume",
     type: "string",
     placeholder: "PATH",
+    path: "file-in",
     describe:
       "continue from an existing GGUF checkpoint; its architecture must match the flags above",
   },
@@ -944,6 +1108,7 @@ const INJECT_FLAGS: Flag[] = [
     name: "inject",
     type: "string",
     placeholder: "PATH",
+    path: "file-in",
     describe:
       "second .tokens stream to mix in during the LR cooldown (the MiniCPM decay-phase trick)",
   },
@@ -961,8 +1126,23 @@ const INJECT_FLAGS: Flag[] = [
   },
 ];
 
+const STOP_DETAILS = `Ctrl+C (SIGINT) stops the run cleanly: it finishes the current step, writes a
+checkpoint the same way a scheduled one is written, prints its [ckpt @ N] line and exits
+with code 2. Resume with --resume <out> --start-step N and the same --steps. A stop that
+lands on the last step, or after it, finishes the run as usual (sample, final export,
+exit 0), since nothing is left to resume. A second Ctrl+C exits at once and keeps the last
+checkpoint that was fully written. Before training starts, a stop exits at once.
+
+The same works without a signal, on every OS (Windows has no signals between processes):
+set ${STOP_FILE_ENV}=<path> to a file that does not exist yet. Creating that file is the
+first Ctrl+C; writing "now" into it is the second. It is checked every 250 ms. A stop file
+already there at start is a stop when it is newer than the run (exit 2, nothing to save)
+and a leftover when it is older (exit 1).`;
+
 export const pretrainCommand: Command = {
   name: "pretrain",
+  group: "train",
+  gpu: true,
   summary: "Train a base model from scratch, or continue one with --resume.",
   details: `Full-sequence next-token loss on unlabeled text. Every token is a target.
 
@@ -974,7 +1154,9 @@ the optimizer resumes warm.
 The run writes its GGUF every --checkpoint-every steps, atomically, so an interrupted run
 always leaves a loadable model plus an .optstate to resume from. Add
 --checkpoint-every-minutes to write on wall clock as well, which is the cadence to set when
-you care about how much work an interruption costs rather than how many steps it costs.`,
+you care about how much work an interruption costs rather than how many steps it costs.
+
+${STOP_DETAILS}`,
   examples: [
     "pretrain --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12",
     "pretrain --data more.tokens --out continued.gguf --steps 5000 --hidden 640 --layers 12 --resume Minueza-3-95M-Base.F32.gguf",
@@ -985,6 +1167,8 @@ you care about how much work an interruption costs rather than how many steps it
 
 export const finetuneCommand: Command = {
   name: "finetune",
+  group: "train",
+  gpu: true,
   summary: "Fine-tune a checkpoint on chat data, supervising only the assistant turns.",
   details: `The same training loop as \`pretrain\`, with two differences that make it SFT:
 --mask restricts the loss to assistant turns, and --template embeds the chat template in
@@ -995,7 +1179,9 @@ files come from \`chat-corpus\`.
 default (--no-cold-optimizer to inherit the base run's momentum instead).
 
 Use a learning rate around a tenth of the pretraining peak: SFT nudges a base model, it
-does not reshape it.`,
+does not reshape it.
+
+${STOP_DETAILS}`,
   examples: [
     "finetune --data chat.tokens --mask chat.mask --template chat.template.txt --resume base.gguf --out instruct.gguf --steps 300 --lr 0.001 --hidden 640 --layers 12",
   ],
@@ -1006,6 +1192,7 @@ does not reshape it.`,
       name: "mask",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "assistant-only supervision mask from `chat-corpus` (this is what makes it SFT)",
     },
@@ -1013,6 +1200,7 @@ does not reshape it.`,
       name: "template",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       describe:
         "chat template to embed in the exported GGUF (the .template.txt from `chat-corpus`)",
     },

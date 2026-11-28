@@ -17,6 +17,9 @@
 // llama.cpp's prompt cache on all of it and only pays for the conversation.
 // Parallel calls evict each other's cache and end up slower.
 
+import { spawn } from "node:child_process";
+import { Buffer } from "node:buffer";
+import { dirname } from "node:path";
 import { readFileText } from "../io.ts";
 import type { ChatMessage } from "../data/chat.ts";
 import type { Command, Values } from "../cli/args.ts";
@@ -147,7 +150,32 @@ export function applyReplies(rec: SeedRecord, rewritten: string[]): SeedRecord {
   };
 }
 
-async function runPi(
+/** The pi command line for one batch; the conversations go in on stdin. */
+export function piArgs(
+  systemPrompt: string,
+  count: number,
+  provider: string,
+  model: string,
+): string[] {
+  return [
+    "-p",
+    ...(provider ? ["--provider", provider] : []),
+    ...(model ? ["--model", model] : []),
+    "--thinking",
+    "off",
+    "--no-session",
+    "-nt",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "-nc",
+    "--system-prompt",
+    systemPrompt,
+    message(count),
+  ];
+}
+
+function runPi(
   systemPrompt: string,
   payload: string,
   count: number,
@@ -155,44 +183,24 @@ async function runPi(
   provider: string,
   model: string,
 ): Promise<string> {
-  // deno-lint-ignore no-explicit-any
-  const D = (globalThis as any).Deno;
-  if (!D?.Command) die("this script needs Deno (it spawns the pi CLI)");
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const child = new D.Command("pi", {
-      args: [
-        "-p",
-        ...(provider ? ["--provider", provider] : []),
-        ...(model ? ["--model", model] : []),
-        "--thinking",
-        "off",
-        "--no-session",
-        "-nt",
-        "--no-extensions",
-        "--no-skills",
-        "--no-prompt-templates",
-        "-nc",
-        "--system-prompt",
-        systemPrompt,
-        message(count),
-      ],
-      stdin: "piped",
-      stdout: "piped",
-      stderr: "piped",
-      signal: ctl.signal,
-    }).spawn();
-    const w = child.stdin.getWriter();
-    await w.write(new TextEncoder().encode(payload));
-    await w.close();
-    const { code, stdout, stderr } = await child.output();
-    const out = new TextDecoder().decode(stdout);
-    if (code !== 0) throw new Error(`pi exited ${code}: ${new TextDecoder().decode(stderr)}`);
-    return out;
-  } finally {
-    clearTimeout(timer);
-  }
+  return new Promise((resolve, reject) => {
+    const child = spawn("pi", piArgs(systemPrompt, count, provider, model), {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on("data", (c: Buffer) => out.push(c));
+    child.stderr.on("data", (c: Buffer) => err.push(c));
+    // A missing binary, the timeout's abort, and a pi that exits before reading
+    // its stdin (EPIPE) all arrive as errors rather than as an exit code.
+    child.on("error", reject);
+    child.stdin.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve(Buffer.concat(out).toString("utf8"));
+      else reject(new Error(`pi exited ${code}: ${Buffer.concat(err).toString("utf8")}`));
+    });
+    child.stdin.end(payload);
+  });
 }
 
 async function run(v: Values) {
@@ -217,8 +225,7 @@ async function run(v: Values) {
   const seed: SeedRecord[] = seedText.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 
   const fs = await import("node:fs");
-  const dir = outPath.slice(0, outPath.lastIndexOf("/"));
-  if (dir) fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dirname(outPath), { recursive: true });
   const done = new Set<string>();
   if (fs.existsSync(outPath)) {
     for (const line of fs.readFileSync(outPath, "utf8").split("\n")) {
@@ -290,6 +297,8 @@ async function run(v: Values) {
 
 export const styleRestyleCommand: Command = {
   name: "style-restyle",
+  group: "prepare data",
+  gpu: false,
   summary: "Rewrite a chat corpus's assistant turns in one author's voice, via the pi CLI.",
   details: `Optional workflow, and the only command here that shells out to something else: it
 drives the \`pi\` CLI against whatever model pi is configured with, using --style-guide as the
@@ -315,6 +324,7 @@ parallel calls evict each other.`,
       name: "in",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "seed .jsonl from `style-seed`",
     },
@@ -322,6 +332,7 @@ parallel calls evict each other.`,
       name: "out",
       type: "string",
       placeholder: "PATH",
+      path: "file-out",
       required: true,
       describe: "output .jsonl; rejects go to <out>.failed.jsonl",
     },
@@ -329,6 +340,7 @@ parallel calls evict each other.`,
       name: "style-guide",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "markdown file describing the target voice, used as the system prompt",
     },

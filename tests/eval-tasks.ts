@@ -1,7 +1,7 @@
 // Standalone assert check for the eval-choice task table: the PIQA row parser,
 // the label join that PIQA's split label file needs, and the dataset coordinates
 // each task is registered under (nothing downloaded).
-// Run:  deno run tests/eval-tasks.ts
+// Run:  bun tests/eval-tasks.ts
 import {
   argminPerChar,
   attachPiqaLabels,

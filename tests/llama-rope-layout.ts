@@ -11,7 +11,7 @@
 // it. The way it showed up was a base checkpoint scoring ppl 5.73 on "The cat sat
 // on the mat." repeated 400 times, against llama.cpp's 1.006 on the same file.
 //
-// Run:  deno run -A tests/llama-rope-layout.ts
+// Run:  bun tests/llama-rope-layout.ts
 import { llama, llamaConfig, LlamaModel } from "../src/arch/llama.ts";
 import { readGGUF } from "../src/gguf/gguf.ts";
 import type { TokenizerData } from "../src/tokenizer/bpe.ts";
@@ -46,7 +46,7 @@ const tok: TokenizerData = {
   specials: [],
 };
 
-const bytes = llama.exportGGUF(model, tok, cfg, { quant: "f32" });
+const bytes = llama.exportGGUF(model, tok, cfg, { quant: "f32" }).build();
 const g = readGGUF(bytes);
 
 // --- The export must NOT be a copy of what is in memory ----------------------
@@ -137,7 +137,7 @@ for (
 // tensor: 3 heads do not tile 4 heads' worth of rows.
 let threw = false;
 try {
-  llama.exportGGUF(model, tok, { ...cfg, nHeads: 3 }, { quant: "f32" });
+  llama.exportGGUF(model, tok, { ...cfg, nHeads: 3 }, { quant: "f32" }).build();
 } catch {
   threw = true;
 }

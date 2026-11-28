@@ -1,0 +1,4 @@
+# Never install a missing package at runtime. Every test invocation also passes
+# --no-install; this covers a plain `bun cli.ts` run from the repository root.
+[install]
+auto = "disable"

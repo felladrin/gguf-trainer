@@ -8,12 +8,12 @@
 import type { Architecture, ModelConfig } from "./arch.ts";
 import type { Flag, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
+import type { GGUFFile, GGUFInfo } from "../gguf/gguf.ts";
 import { gemma3 } from "../arch/gemma3.ts";
 import { llama } from "../arch/llama.ts";
 import { qwen3 } from "../arch/qwen3.ts";
 
-// deno-lint-ignore no-explicit-any
+// oxlint-disable-next-line typescript/no-explicit-any
 export const ARCHITECTURES: Architecture<any>[] = [gemma3, llama, qwen3];
 
 /** The default when no --arch is given: the one this project trained first. */
@@ -24,7 +24,7 @@ export function archNames(): string[] {
 }
 
 /** Look up an architecture, failing with the list of valid names. */
-// deno-lint-ignore no-explicit-any
+// oxlint-disable-next-line typescript/no-explicit-any
 export function getArch(name: string): Architecture<any> {
   const a = ARCHITECTURES.find((x) => x.name === name);
   if (!a) throw new Error(`unknown architecture "${name}". Available: ${archNames().join(", ")}`);
@@ -35,8 +35,8 @@ export function getArch(name: string): Architecture<any> {
  * The architecture a GGUF was written by. A checkpoint always knows its own
  * architecture, so resuming never needs the user to repeat it.
  */
-// deno-lint-ignore no-explicit-any
-export function archFromGGUF(g: GGUFFile): Architecture<any> {
+// oxlint-disable-next-line typescript/no-explicit-any
+export function archFromGGUF(g: Pick<GGUFFile, "metadata">): Architecture<any> {
   const name = g.metadata.get("general.architecture");
   if (typeof name !== "string") throw new Error("GGUF has no general.architecture");
   const a = ARCHITECTURES.find((x) => x.name === name);
@@ -50,7 +50,7 @@ export function archFromGGUF(g: GGUFFile): Architecture<any> {
 }
 
 /** Read a checkpoint's config without building the model. */
-export function configFromGGUF(g: GGUFFile): ModelConfig {
+export function configFromGGUF(g: GGUFInfo): ModelConfig {
   return archFromGGUF(g).configFromGGUF(g);
 }
 

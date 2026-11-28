@@ -5,22 +5,20 @@
 // whole window per token: fine for a 60-token smoke test, useless for serving.
 // Real generation is llama.cpp's job, on an exported GGUF.
 
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
-import { readFileBytes } from "../io.ts";
+import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 import { greedyComplete } from "../eval/generate.ts";
 import { freezeForScoring } from "../train/loss.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { Command, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable } from "../cli/args.ts";
 
 async function run(v: Values) {
   const path = v.str("model");
   const prompt = v.str("prompt");
   const maxNew = v.num("max-tokens");
-  const bytes = await readFileBytes(path).catch(() => {
-    throw new UsageError(`cannot read ${path}`);
-  });
-  const { model, tokenizer } = loadModelFromGGUF(bytes);
+  const { model, tokenizer } = await loadModelFromGGUFFile(path).catch(
+    unreadable(`cannot read ${path}`),
+  );
   // Generation never runs backward, and greedyComplete syncs once per token, so
   // an unfrozen parameter is a gradient buffer copied back on every one of them.
   // Here rather than inside greedyComplete: that helper is shared, and pretrain
@@ -45,6 +43,8 @@ async function run(v: Values) {
 
 export const generateCommand: Command = {
   name: "generate",
+  group: "ship a model",
+  gpu: true,
   summary: "Greedy-complete a prompt with a checkpoint, without llama.cpp.",
   details: `Greedy decoding only, which makes it reproducible: same model, same prompt, same
 output, every time. That is what you want from a smoke test.
@@ -62,6 +62,7 @@ repetition penalty.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF to run",
     },

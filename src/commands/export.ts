@@ -11,16 +11,18 @@
 // round trip fails the run instead of shipping.
 //
 // Any chat template in the source is carried over (a base model has none; an
-// instruct checkpoint does). The optimizer sidecar is NOT touched: copy
-// <in.gguf>.optstate to <out>.optstate yourself if the release is meant to be
-// resumable, since only the f32 export can continue training.
+// instruct checkpoint does). The optimizer sidecar is copied only on request
+// (--copy-optstate), beside the f32 export, since only that one can continue
+// training.
 
-import { readGGUF } from "../gguf/gguf.ts";
-import { readFileBytes, writeFileBytes } from "../io.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
+import { copyFileSync, existsSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname } from "node:path";
+import { withTrailingSep } from "../io.ts";
+import { modelFromGGUF } from "../export/load-gguf.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
 import type { Command, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable, UsageError } from "../cli/args.ts";
 
 function die(msg: string): never {
   throw new UsageError(msg);
@@ -29,12 +31,25 @@ function die(msg: string): never {
 async function run(v: Values) {
   const inPath = v.str("model");
   const name = v.str("name");
-  const outDir = v.opt("out-dir") ?? (inPath.slice(0, inPath.lastIndexOf("/") + 1) || "./");
+  const outDir = withTrailingSep(v.opt("out-dir") ?? dirname(inPath));
   const quants = parseQuantList(v.str("quants"));
+  // Checked before any export work, so a release that cannot be made resumable
+  // stops here rather than after minutes of quantizing.
+  const sidecar = `${inPath}.optstate`;
+  if (v.bool("copy-optstate")) {
+    if (!quants.includes("f32")) {
+      die("--copy-optstate needs f32 in --quants: only the f32 export can continue training");
+    }
+    if (!existsSync(sidecar)) {
+      die(
+        `--copy-optstate: there is no optimizer state at ${sidecar}, so there is nothing to copy. ` +
+          `Drop the flag, or export a checkpoint that has its .optstate beside it`,
+      );
+    }
+  }
 
-  const bytes = await readFileBytes(inPath).catch(() => die(`cannot read ${inPath}`));
-  const source = readGGUF(bytes);
-  const { model, cfg, tokenizer, arch } = loadModelFromGGUF(bytes);
+  const source = await readGGUFFile(inPath).catch(unreadable(`cannot read ${inPath}`));
+  const { model, cfg, tokenizer, arch } = modelFromGGUF(source);
   const chatTemplate = source.metadata.get("tokenizer.chat_template") as string | undefined;
   console.log(
     `${inPath}: ${source.tensors.length} tensors, name "${source.metadata.get("general.name")}" ` +
@@ -42,11 +57,14 @@ async function run(v: Values) {
   );
 
   for (const quant of quants) {
-    const path = `${outDir.replace(/\/?$/, "/")}${name}.${quant.toUpperCase()}.gguf`;
-    const out = arch.exportGGUF(model, tokenizer.export(), cfg, { quant, name, chatTemplate });
-    await writeFileBytes(path, out);
+    const path = `${outDir}${name}.${quant.toUpperCase()}.gguf`;
+    const written = await writeGGUFFile(
+      path,
+      arch.exportGGUF(model, tokenizer.export(), cfg, { quant, name, chatTemplate }),
+    );
 
-    const check = readGGUF(out);
+    // The file on disk, not the bytes that were meant to reach it.
+    const check = await readGGUFFile(path);
     if (check.metadata.get("general.name") !== name) die(`${path}: name did not round-trip`);
     if (check.tensors.length !== source.tensors.length) {
       die(`${path}: ${check.tensors.length} tensors, source has ${source.tensors.length}`);
@@ -63,16 +81,54 @@ async function run(v: Values) {
         }
       }
       console.log(
-        `  ${path} (${(out.length / 1e6).toFixed(0)} MB, ${quant}) tensor bytes identical`,
+        `  ${path} (${(written / 1e6).toFixed(0)} MB, ${quant}) tensor bytes identical`,
       );
+      settleSidecar(`${path}.optstate`);
     } else {
-      console.log(`  ${path} (${(out.length / 1e6).toFixed(0)} MB, ${quant})`);
+      console.log(`  ${path} (${(written / 1e6).toFixed(0)} MB, ${quant})`);
+    }
+  }
+
+  /**
+   * Make the sidecar beside the new F32 file match it, right after that file is
+   * written: the moment the F32 changes is the moment any older sidecar there
+   * stops describing it (agents.md, invariant 2b). Done here rather than after
+   * the other quants, so an export that dies in between leaves no mismatch.
+   */
+  function settleSidecar(target: string) {
+    // The F32 output can be the input itself: a downloaded release re-exported
+    // in place for its quants (the default --quants include f32, and --out-dir
+    // defaults to the input's folder). Its tensor bytes were just checked equal
+    // to the source's, so the sidecar beside it still belongs to it.
+    if (
+      existsSync(target) && existsSync(sidecar) &&
+      realpathSync.native(target) === realpathSync.native(sidecar)
+    ) {
+      console.log(`  ${basename(target)} kept: it is the source model's own optimizer state`);
+      return;
+    }
+    if (v.bool("copy-optstate")) {
+      // Temp then rename, like every checkpoint write: an interrupted copy must
+      // not leave a truncated sidecar that a resume would accept.
+      copyFileSync(sidecar, `${target}.tmp`);
+      renameSync(`${target}.tmp`, target);
+      console.log(
+        `  ${target} (${(statSync(target).size / 1e6).toFixed(0)} MB, optimizer state copied ` +
+          `from ${sidecar}, so others can continue training)`,
+      );
+    } else if (existsSync(target)) {
+      // An earlier export with --copy-optstate left it: a resume from the new
+      // F32 would load another checkpoint's optimizer state without a word.
+      rmSync(target);
+      console.log(`  Removed ${basename(target)} (stale: it belonged to an earlier export)`);
     }
   }
 }
 
 export const exportCommand: Command = {
   name: "export",
+  group: "ship a model",
+  gpu: false,
   summary: "Re-export a checkpoint under a release name, with deployment quants.",
   details: `A checkpoint carries whatever name the training run was launched with, which is a run
 label, not a model name. This reads the checkpoint back through the normal loader and
@@ -83,9 +139,12 @@ The f32 copy is byte-compared against the source tensor data before it is accept
 the resumable master, so a silent corruption in the round trip fails the command instead of
 shipping.
 
-The optimizer sidecar is not touched. Copy <model>.optstate to <release>.F32.gguf.optstate
-yourself if the release should be resumable, and note that only the f32 export can continue
-training.`,
+The optimizer sidecar is copied only with --copy-optstate, to <release>.F32.gguf.optstate
+beside the f32 file. Only the f32 export can continue training, so the flag needs f32 in
+--quants. Without the flag, a sidecar an earlier export left beside the f32 file is removed,
+since it no longer belongs to the weights there. The one exception is an export in place,
+where the f32 file IS the --model file (the default --quants and --out-dir do that for a
+release named as it already is): its sidecar is the source's own, and it is kept.`,
   examples: [
     "export --model out/run.gguf --name My-Model-95M",
     "export --model run.gguf --name My-Model --quants f32,q8_0 --out-dir release/",
@@ -95,6 +154,7 @@ training.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the checkpoint to re-export",
     },
@@ -115,7 +175,16 @@ training.`,
       name: "out-dir",
       type: "string",
       placeholder: "DIR",
+      path: "dir-out",
       describe: "output directory (default: alongside the input)",
+    },
+    {
+      name: "copy-optstate",
+      type: "boolean",
+      default: false,
+      describe:
+        "also copy <model>.optstate to <release>.F32.gguf.optstate, so others can continue " +
+        "training from the release; needs f32 in --quants",
     },
   ],
   run: run,

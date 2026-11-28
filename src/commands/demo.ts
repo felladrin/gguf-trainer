@@ -1,16 +1,16 @@
 // End-to-end demo: train a tiny Gemma3 from scratch in TypeScript and write a
 // llama.cpp-loadable GGUF, no HF, no Python, no PyTorch.
 //
-// Run:  deno run -A cli.ts demo
+// Run:  bun cli.ts demo
 //
 // It trains through trainLMGpuResident and MuonGpu, which is the path pretrain
 // and finetune take, so a pass means the WebGPU training path works on this
 // machine and not just the file formats around it.
 
 import type { Command, Values } from "../cli/args.ts";
-import { readGGUF } from "../gguf/gguf.ts";
+import { type GGUFFile, readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
 import { dequantize, GGMLType } from "../gguf/quantize.ts";
-import { writeFileBytes } from "../io.ts";
+import { withTrailingSep } from "../io.ts";
 import { mulberry32 } from "../model/autograd.ts";
 import { gemma3, tinyGemma3Config } from "../arch/gemma3.ts";
 import type { LanguageModel } from "../model/arch.ts";
@@ -20,7 +20,7 @@ import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import { requireGPU, type WebGPUBackend } from "../backend/webgpu.ts";
 import { greedyComplete } from "../eval/generate.ts";
 import { freezeForScoring } from "../train/loss.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 
 // A small, repetitive corpus so a tiny model shows clear learning fast.
 const CORPUS = `
@@ -126,21 +126,23 @@ async function run(v: Values) {
 
   // 5. Export GGUF in F16 and Q8_0. Write to disk.
   // Artifacts go to a working directory, never into the source tree.
-  const outDir = v.str("out-dir").replace(/\/?$/, "/");
+  const outDir = withTrailingSep(v.str("out-dir"));
   (await import("node:fs")).mkdirSync(outDir, { recursive: true });
-  let f16Bytes: Uint8Array | null = null;
+  // Each file is written the way a checkpoint is, streamed, and verified as read
+  // back from disk, so the demo checks the path real runs take.
   for (const quant of ["f16", "q8_0", "q4_0"] as const) {
-    const bytes = gemma3.exportGGUF(model, tok.export(), cfg, { quant, name: "tinygemma3" });
-    if (quant === "f16") f16Bytes = bytes;
     const path = `${outDir}tinygemma3-${quant}.gguf`;
-    await writeFileBytes(path, bytes);
-    console.log(`\nWrote ${path}  (${(bytes.length / 1024).toFixed(1)} KiB)`);
-    verify(bytes, cfg, quant);
+    const n = await writeGGUFFile(
+      path,
+      gemma3.exportGGUF(model, tok.export(), cfg, { quant, name: "tinygemma3" }),
+    );
+    console.log(`\nWrote ${path}  (${(n / 1024).toFixed(1)} KiB)`);
+    verify(await readGGUFFile(path), cfg, quant);
   }
 
   // 6. Resume from the F16 checkpoint: rebuild model + tokenizer straight from
-  //    the GGUF, check every weight survived the round trip, and sample again.
-  const resumed = loadModelFromGGUF(f16Bytes!);
+  //    the GGUF file, check every weight survived the round trip, and sample again.
+  const resumed = await loadModelFromGGUFFile(`${outDir}tinygemma3-f16.gguf`);
   assertRoundTrip(model.params(), resumed.model.params());
   const text = await sample(gpu, resumed.model, resumed.tokenizer, "the cat", 20);
   console.log(`\nResumed from GGUF -> greedy sample: "${text}"`);
@@ -188,8 +190,7 @@ function assertRoundTrip(before: { data: Float32Array }[], after: { data: Float3
   console.log(`\nRound trip: all ${before.length} tensors reloaded within tolerance ✓`);
 }
 
-function verify(bytes: Uint8Array, cfg: ReturnType<typeof tinyGemma3Config>, quant: string) {
-  const g = readGGUF(bytes);
+function verify(g: GGUFFile, cfg: ReturnType<typeof tinyGemma3Config>, quant: string) {
   const arch = g.metadata.get("general.architecture");
   if (arch !== "gemma3") throw new Error(`arch mismatch: ${arch}`);
 
@@ -228,6 +229,8 @@ function typeName(t: number): string {
 
 export const demoCommand: Command = {
   name: "demo",
+  group: "check the install",
+  gpu: true,
   summary: "Train a tiny model on a toy corpus end to end. The install check.",
   details: `Runs the whole pipeline in under a minute: trains a small Gemma3 on a toy corpus,
 exports it at f16, q8_0 and q4_0, re-parses each file and verifies the structure. No
@@ -240,6 +243,7 @@ If this passes, the engine works and any later failure is about data, flags or h
       name: "out-dir",
       type: "string",
       placeholder: "DIR",
+      path: "dir-out",
       default: "demo-out",
       describe: "where to write the three GGUF files it builds",
     },

@@ -9,7 +9,12 @@ engine is shaped this way.
 
 ## The four instruments
 
-`deno task test` runs all of them. None takes longer than a minute.
+`bun run test` runs all of them. None takes longer than a minute.
+
+Two environment variables change what the suite does. `GGUF_TRAINER_REQUIRE_GPU=1` turns the GPU
+suites' no-adapter SKIP into a FAIL, for a machine that should have an adapter. A dawn.node that
+does not load is a FAIL either way. `GGUF_TRAINER_BIG_IO=1` adds the file tests past 4 GiB: see
+"Writing a large file".
 
 | Instrument                | What it proves                                                                                                                                                                             |
 | :------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -137,6 +142,16 @@ the defects they cover leave every number correct:
   claimed otherwise was wrong, and the gate that checked it was asserting something else entirely
   until a backward was added to make the buffers actually overlap.
 - **An all-ignored batch runs through the device losses** without producing NaN.
+- **No dispatch binds one buffer twice when either binding is writable.** WebGPU forbids it
+  ([section 14.1](https://www.w3.org/TR/webgpu/#abstract-opdef-encoder-bind-groups-alias-a-writable-resource),
+  "Encoder bind groups alias a writable resource"); read-only duplicates stay legal. wgpu does not
+  enforce the rule and Dawn does, so `add(t, t)` and `mul(t, t)`, which bound their one gradient as
+  both `DA` and `DB`, passed every check on Deno and failed on the first run under Dawn. The backend
+  now parses each pipeline's access modes from its WGSL once and throws `WritableBindingAliasError`
+  on the host before recording the dispatch, so the rule holds where the runtime does not check it.
+  `writableAliasGate` proves the throw with a deliberately aliased dispatch, and a read-only
+  duplicate as the control. Two distinct frozen inputs alias the same way, through the shared
+  gradient stub, so backward skips a frozen side's write rather than binding the stub at all.
 
 ## Writing a large file
 
@@ -151,9 +166,21 @@ for a 293M model). Reported upstream as
 [denoland/deno#36810](https://github.com/denoland/deno/issues/36810); native `Deno.writeFileSync`
 handles the same buffer correctly, so it is specific to the `node:fs` layer.
 
+Bun adds a second ceiling. Its typed arrays stop at exactly 2^32 bytes: `new Uint8Array(2 ** 32)`
+works and one byte more throws `RangeError: Out of memory` (Bun 1.4.5). An f32 GGUF passes that at
+~1.07B parameters, and a 293M qwen3's optimizer sidecar is already 4495 MB. So no checkpoint or
+sidecar is ever one buffer: `writeGGUFFile` and `writeOptStateFile` write them piece by piece, and
+`readGGUFFile` and `readOptStateFile` read each tensor or array into its own buffer.
+`tests/gguf-stream.ts` and `tests/optstate-stream.ts` check that the bytes on disk are the same as
+the old in-memory format, and `tests/stream-guard.ts` keeps the whole-buffer functions out of
+`src/commands/`.
+
 `tests/large-file-write.ts` checks the span arithmetic exhaustively and does a real multi-chunk
-round trip at a small size. The genuine 4.10 GiB write is behind `GGUF_TRAINER_BIG_IO=1`, in a child
-process under `ulimit -f`, because a regression there does not fail an assertion, it runs away.
+round trip at a small size. Behind `GGUF_TRAINER_BIG_IO=1` are three real writes past 4 GiB: a plain
+4.10 GiB file with one 3 GiB piece, then an optimizer sidecar and an f32 GGUF, both read back
+through the streaming readers. Each runs in a child process under `ulimit -f`, because a regression
+in the first does not fail an assertion, it runs away. They need about 10 GB of RAM, 4.6 GB of disk
+and a POSIX shell, and on the M1 Max with Bun 1.4.5 the three took 66 s.
 
 ## Known limits of the suite
 

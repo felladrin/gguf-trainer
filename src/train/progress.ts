@@ -1,0 +1,137 @@
+// The two progress lines `pretrain` and `finetune` print, and their parsers.
+//
+// The step line and the `[ckpt @ N]` line are a contract: agents.md tells a
+// caller to follow a run by parsing them rather than polling the file. Keeping
+// the formatter and the parser side by side, with a round-trip test, is what
+// stops the printed text drifting away from what a parser expects.
+
+import { fmtEta } from "../eta.ts";
+
+/** Resident GPU bytes, as `WebGPUBackend.residentBytes()` reports them. */
+export interface ResidentBytes {
+  pool: number;
+  state: number;
+  total: number;
+}
+
+/** `"<total>MB gpu (pool <pool> + state <state>)"`, in decimal megabytes. */
+export function formatMem(r: ResidentBytes): string {
+  return `${(r.total / 1e6).toFixed(0)}MB gpu (pool ${(r.pool / 1e6).toFixed(0)} + state ${
+    (r.state / 1e6).toFixed(0)
+  })`;
+}
+
+export function formatStepLine(
+  step: number,
+  loss: number,
+  rate: number,
+  elapsedSec: number,
+  etaSec: number,
+): string {
+  return `  step ${String(step).padStart(7)}  loss ${loss.toFixed(4)}  (${rate.toFixed(3)} st/s, ${
+    (elapsedSec / 60).toFixed(1)
+  }min, eta ${fmtEta(etaSec)})`;
+}
+
+export function formatCkptLine(c: {
+  step: number;
+  file: string;
+  bytes: number;
+  /** Null for a --lora-rank run, which writes no optimizer sidecar. */
+  optBytes: number | null;
+  loss: number;
+  rate: number;
+  etaSec: number;
+  mem: ResidentBytes;
+}): string {
+  return `  [ckpt @ ${c.step}] ${c.file} ${(c.bytes / 1e6).toFixed(0)}MB ` +
+    `${
+      c.optBytes === null ? "(no optstate: lora)" : `+ optstate ${(c.optBytes / 1e6).toFixed(0)}MB`
+    }, ` +
+    `loss ${c.loss.toFixed(3)}, ${c.rate.toFixed(3)} st/s, eta ${fmtEta(c.etaSec)}, ` +
+    `mem ${formatMem(c.mem)}`;
+}
+
+/** A parsed step line. Values carry the printed precision, not the original. */
+export interface StepLine {
+  step: number;
+  loss: number;
+  rate: number;
+  minutes: number;
+  /** `d:hh:mm:ss`, or `--:--:--:--` before the rate is known. */
+  eta: string;
+}
+
+/** A parsed `[ckpt @ N]` line. Sizes are decimal megabytes, as printed. */
+export interface CkptLine {
+  step: number;
+  file: string;
+  sizeMB: number;
+  /** Null for a --lora-rank run. */
+  optstateMB: number | null;
+  loss: number;
+  rate: number;
+  eta: string;
+  memMB: number;
+  poolMB: number;
+  stateMB: number;
+}
+
+// Number fields are `\S+` rather than digit classes so a NaN loss still parses:
+// a diverged run is exactly when a caller most needs to read the line.
+const STEP_RE = /^ {2}step +(\d+) {2}loss (\S+) {2}\((\S+) st\/s, (\S+)min, eta (\S+)\)$/;
+const CKPT_RE = new RegExp(
+  String.raw`^ {2}\[ckpt @ (\d+)\] (.+) (\d+)MB (?:\(no optstate: lora\)|\+ optstate (\d+)MB), ` +
+    String.raw`loss (\S+), (\S+) st/s, eta (\S+), mem (\d+)MB gpu \(pool (\d+) \+ state (\d+)\)$`,
+);
+
+/** The step line's fields, or null when `line` is not one. */
+export function parseStepLine(line: string): StepLine | null {
+  const m = STEP_RE.exec(line);
+  if (!m) return null;
+  return {
+    step: Number(m[1]),
+    loss: Number(m[2]),
+    rate: Number(m[3]),
+    minutes: Number(m[4]),
+    eta: m[5],
+  };
+}
+
+/** The checkpoint line's fields, or null when `line` is not one. */
+export function parseCkptLine(line: string): CkptLine | null {
+  const m = CKPT_RE.exec(line);
+  if (!m) return null;
+  return {
+    step: Number(m[1]),
+    file: m[2],
+    sizeMB: Number(m[3]),
+    optstateMB: m[4] === undefined ? null : Number(m[4]),
+    loss: Number(m[5]),
+    rate: Number(m[6]),
+    eta: m[7],
+    memMB: Number(m[8]),
+    poolMB: Number(m[9]),
+    stateMB: Number(m[10]),
+  };
+}
+
+/**
+ * The first word of the line `pretrain` and `finetune` print when SIGINT asks
+ * them to stop: the run is now saving a checkpoint and will exit by itself.
+ * The desktop app reads it to tell a run that is saving from one that never
+ * answered, and only escalates the cancel for the second kind.
+ */
+export const STOP_LINE = "Stop requested";
+
+/**
+ * The environment variable naming a training run's stop file: the stop request
+ * that is not a signal, so it works on every OS. The file appearing is the first
+ * request (finish the step, save, exit 2); the file holding `now` is the second
+ * (exit at once). See pretrain's watchStopRequests.
+ */
+export const STOP_FILE_ENV = "GGUF_TRAINER_STOP_FILE";
+
+export function isStopLine(line: string): boolean {
+  return line.startsWith(`${STOP_LINE}:`);
+}

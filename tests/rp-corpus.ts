@@ -1,7 +1,7 @@
 // Standalone assert check for the roleplay-corpus renderer: placeholder
 // substitution, Character.AI definition normalization, and the drop filters
 // (nothing downloaded; importing the module must not run main).
-// Run:  deno run tests/rp-corpus.ts
+// Run:  bun tests/rp-corpus.ts
 import {
   DEFAULT_RENDER,
   normalizeDefinitions,

@@ -1,9 +1,9 @@
 // Label hygiene over the roleplay battery's outputs, so two checkpoints compare
 // by number and not by eye.
 //
-//   deno run -A scripts/score-rp-battery.ts                 # one file per checkpoint
-//   deno run -A scripts/score-rp-battery.ts --seeds         # the multi-seed sweep, mean +/- SEM
-//   deno run -A scripts/score-rp-battery.ts --dir out/rp-battery
+//   bun scripts/score-rp-battery.ts                 # one file per checkpoint
+//   bun scripts/score-rp-battery.ts --seeds         # the multi-seed sweep, mean +/- SEM
+//   bun scripts/score-rp-battery.ts --dir out/rp-battery
 //
 // Four counts per completion. Two earlier versions of this scorer had two and
 // three, and both lumped a defect together with correct behaviour in a way that
@@ -29,6 +29,10 @@
 // All four are noise-dominated at one seed. Read the --seeds aggregate, and
 // note that between-checkpoint spread is about the size of within-checkpoint
 // spread, so treat a trend across checkpoints with suspicion.
+
+import { spawnSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import process from "node:process";
 
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const join = (...parts: string[]) => parts.join("/");
@@ -78,13 +82,10 @@ export function scoreCompletion(prompt: string, completion: string): Counts {
 }
 
 /** Re-emit the battery's own PROMPTS array, so completions are split exactly. */
-async function loadPrompts(): Promise<string[]> {
-  const out = await new Deno.Command("bash", {
-    args: [join(ROOT, "scripts", "dump-rp-prompts.sh")],
-    cwd: ROOT,
-  }).output();
-  if (!out.success) throw new Error("dump-rp-prompts.sh failed");
-  return new TextDecoder().decode(out.stdout).split("\0").filter((p) => p.length > 0);
+function loadPrompts(): string[] {
+  const out = spawnSync("bash", [join(ROOT, "scripts", "dump-rp-prompts.sh")], { cwd: ROOT });
+  if (out.status !== 0) throw new Error("dump-rp-prompts.sh failed");
+  return out.stdout.toString("utf8").split("\0").filter((p) => p.length > 0);
 }
 
 export function scoreRun(text: string, prompts: string[]): Counts {
@@ -111,7 +112,7 @@ export function scoreRun(text: string, prompts: string[]): Counts {
 
 function die(msg: string): never {
   console.error(msg);
-  Deno.exit(2);
+  process.exit(2);
 }
 
 function step(name: string): number {
@@ -128,19 +129,20 @@ function stats(xs: number[]): { mean: number; sem: number } {
 }
 
 if (import.meta.main) {
-  const args = new Set(Deno.args);
-  const dirArg = Deno.args.indexOf("--dir");
+  const argv = process.argv.slice(2);
+  const args = new Set(argv);
+  const dirArg = argv.indexOf("--dir");
   const battery = dirArg >= 0
-    ? (Deno.args[dirArg + 1] ?? die("--dir needs a path"))
+    ? (argv[dirArg + 1] ?? die("--dir needs a path"))
     : join(ROOT, "out", "rp-battery");
-  const prompts = await loadPrompts();
+  const prompts = loadPrompts();
 
   if (args.has("--seeds")) {
     const runs = new Map<number, Counts[]>();
-    for await (const e of Deno.readDir(join(battery, "seeds"))) {
-      if (!/^ckpt-\d+-seed\d+\.txt$/.test(e.name)) continue;
-      const c = scoreRun(await Deno.readTextFile(join(battery, "seeds", e.name)), prompts);
-      const s = step(e.name);
+    for (const name of readdirSync(join(battery, "seeds"))) {
+      if (!/^ckpt-\d+-seed\d+\.txt$/.test(name)) continue;
+      const c = scoreRun(readFileSync(join(battery, "seeds", name), "utf8"), prompts);
+      const s = step(name);
       runs.set(s, [...(runs.get(s) ?? []), c]);
     }
     console.log("  step   n       handback           self         costar       invented");
@@ -156,12 +158,12 @@ if (import.meta.main) {
     }
   } else {
     const files: string[] = [];
-    for await (const e of Deno.readDir(battery)) {
-      if (/^ckpt-\d+\.txt$/.test(e.name)) files.push(e.name);
+    for (const name of readdirSync(battery)) {
+      if (/^ckpt-\d+\.txt$/.test(name)) files.push(name);
     }
     console.log("  step  handback   self  costar  invented");
     for (const f of files.sort((a, b) => step(a) - step(b))) {
-      const c = scoreRun(await Deno.readTextFile(join(battery, f)), prompts);
+      const c = scoreRun(readFileSync(join(battery, f), "utf8"), prompts);
       console.log(
         `${String(step(f)).padStart(6)}  ${String(c.handback).padStart(8)}  ${
           String(c.self).padStart(5)

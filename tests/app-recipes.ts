@@ -1,0 +1,387 @@
+// The desktop app's guided recipes and run-view logic, against the real CLI.
+//
+// A recipe names CLI commands and flags in code the CLI does not see, so a flag
+// renamed in a command module would break a recipe silently. This checks every
+// step against the schema `help --json` prints, then walks the recipes through
+// their chaining, and covers the pure run-view functions: the resume argv, the
+// edit-and-run inverse of buildArgv, and the chart's decimation.
+//
+// Run:  bun tests/app-recipes.ts
+import { buildArgv } from "../app/src/shared/argv.ts";
+import {
+  archFlags,
+  budget,
+  completeStep,
+  corpusParts,
+  type JobStep,
+  newRecipeState,
+  type Recipe,
+  recipes,
+  resumeFlagsArgv,
+  SIZE_PRESETS,
+  stepArgv,
+} from "../app/src/shared/recipes.ts";
+import {
+  argvToValues,
+  checkpointsFromLog,
+  decimate,
+  resumeArgv,
+  type Series,
+  seriesFromLines,
+  stepCheckpointPath,
+} from "../app/src/shared/runs.ts";
+import { parseSchema } from "../app/src/shared/schema.ts";
+import { schema as cliSchema } from "../src/cli/args.ts";
+import { COMMANDS } from "../src/cli/registry.ts";
+import { stepCheckpointPath as engineStepPath } from "../src/commands/pretrain.ts";
+import { formatCkptLine, formatStepLine } from "../src/train/progress.ts";
+
+let failures = 0;
+function check(name: string, cond: boolean, detail = "") {
+  if (!cond) failures++;
+  console.log(`  ${cond ? "ok " : "FAIL"} ${name}${detail ? `  ${detail}` : ""}`);
+}
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const schema = parseSchema(JSON.parse(JSON.stringify(cliSchema(COMMANDS, "bun cli.ts"))));
+const flagsOf = (name: string) =>
+  new Set(schema.commands.find((c) => c.name === name)?.flags.map((f) => f.name) ?? []);
+const flagNames = (argv: string[]) =>
+  argv.filter((t) => t.startsWith("--")).map((t) => t.slice(2).replace(/^no-/, ""));
+
+// Every output key a later step might read, so each prefill runs with all its inputs present.
+const ALL_OUTPUTS = {
+  text: "p/corpus/corpus.txt",
+  tokens: "p/data/corpus.tokens",
+  tokenizer: "p/data/corpus.tokenizer.json",
+  corpusTokens: "1000",
+  base: "/models/base.gguf",
+  resume:
+    "--arch llama --hidden 576 --layers 30 --head-dim 64 --heads 9 --kv-heads 3 --ffn-dim 1536 --max-seq 8192",
+  chatml: "true",
+  chatTokens: "p/data/chat.tokens",
+  chatMask: "p/data/chat.mask",
+  chatTemplate: "p/data/chat.template.txt",
+  model: "p/models/p.gguf",
+};
+
+console.log("=== every step names a real command and real flags ===");
+for (const r of recipes()) {
+  for (const step of r.steps) {
+    if (step.kind !== "job") continue;
+    const where = `${r.id}/${step.id}`;
+    const flags = flagsOf(step.command);
+    check(
+      `${where}: the CLI has ${step.command}`,
+      flags.size > 0 || schema.commands.some((c) => c.name === step.command),
+    );
+    for (const size of SIZE_PRESETS.map((p) => p.id)) {
+      const state = { ...newRecipeState("t", r, "p", 0, { ...ALL_OUTPUTS, size }) };
+      const ctx = { project: "p", outputs: state.outputs, schema };
+      const used = [
+        ...Object.keys(step.prefill(ctx)),
+        ...step.main(ctx),
+        ...flagNames(step.locked?.(ctx)?.argv ?? []),
+      ];
+      const unknown = used.filter((f) => !flags.has(f));
+      if (size === "tiny" || unknown.length) {
+        check(
+          `${where}: every flag it sets, shows or locks exists on ${step.command}`,
+          unknown.length === 0,
+          unknown.join(", "),
+        );
+      }
+      const { argv } = stepArgv(step, state, schema);
+      const names = flagNames(argv);
+      if (size === "tiny" || names.length !== new Set(names).size) {
+        check(
+          `${where}: its argv names each flag once`,
+          names.length === new Set(names).size,
+          argv.join(" "),
+        );
+      }
+    }
+  }
+}
+const pretrainFlags = flagsOf("pretrain");
+check(
+  "every size preset sets only pretrain flags",
+  SIZE_PRESETS.every((p) => Object.keys(p.values).every((f) => pretrainFlags.has(f))),
+);
+check(
+  "the Custom size offers the core architecture flags",
+  ["arch", "hidden", "layers", "head-dim"].every((f) => archFlags(schema).includes(f)),
+);
+
+console.log("\n=== outputs feed the next step ===");
+const byId = (id: string) => recipes().find((r) => r.id === id)!;
+const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobStep;
+{
+  const r = byId("scratch");
+  let s = newRecipeState("1", r, "fox", 0);
+  const text = stepArgv(
+    job(r, "text"),
+    { ...s, steps: { text: { values: { parts: "3" } } } },
+    schema,
+  );
+  s = completeStep(r, s, 0, { values: text.values, stdout: [] }, 1);
+  check(
+    "corpus with --parts 3 hands tokenize the three part files",
+    s.outputs.text === "fox/corpus/corpus-p1.txt,fox/corpus/corpus-p2.txt,fox/corpus/corpus-p3.txt",
+    s.outputs.text,
+  );
+  const tok = stepArgv(job(r, "tokenize"), s, schema);
+  check(
+    "tokenize reads them, writes under the project, with vocab 32768 and the curriculum specials on",
+    same(tok.argv, [
+      "--text",
+      s.outputs.text,
+      "--out",
+      "fox/data/corpus",
+      "--vocab",
+      "32768",
+      "--curriculum-specials",
+    ]),
+    tok.argv.join(" "),
+  );
+  s = completeStep(r, s, 1, {
+    values: tok.values,
+    stdout: [
+      "  901 tokens in 0.1s (running total 901, 4.20 chars/token)",
+      "  99 tokens in 0.1s (running total 1000, 4.20 chars/token)",
+    ],
+  }, 2);
+  check("tokenize's token count is kept for the budget", s.outputs.corpusTokens === "1000");
+  s = completeStep(r, s, 2, { preset: "tiny" }, 3);
+  const pre = stepArgv(job(r, "pretrain"), s, schema);
+  check(
+    "pretrain trains on that token file with the Tiny shape",
+    pre.argv.includes("fox/data/corpus.tokens") &&
+      pre.argv.join(" ").includes("--hidden 128 --layers 2"),
+    pre.argv.join(" "),
+  );
+  const b = budget(30, 2, 128, 1000, null);
+  check(
+    "the budget is steps x batch x seq-len, and its epochs",
+    b.tokens === 7680 && b.epochs === 7.68 && b.tokensPerParam === null,
+  );
+}
+{
+  const r = byId("continue");
+  let s = completeStep(r, newRecipeState("2", r, "more", 0), 0, { file: "/m/base.gguf" }, 1);
+  const ins = stepArgv(job(r, "inspect"), s, schema);
+  check(
+    "inspect writes the vocab where tokenize --out will find it",
+    ins.values["dump-tokenizer"] === "more/data/corpus.tokenizer.json" &&
+      ins.argv.includes("--json"),
+    ins.argv.join(" "),
+  );
+  const resume =
+    "--arch gemma3 --hidden 640 --layers 12 --head-dim 64 --window 1024 --max-seq 8192";
+  s = completeStep(r, s, 1, {
+    values: ins.values,
+    stdout: ["{", `"resume": "${resume}",`, '"chatml": true', "}"],
+  }, 2);
+  s = completeStep(r, s, 2, { file: "/t/more.txt" }, 3);
+  const tok = stepArgv(job(r, "tokenize"), s, schema);
+  check(
+    "tokenize uses the dumped vocab's prefix",
+    tok.values.out === "more/data/corpus" && tok.values.text === "/t/more.txt",
+  );
+  s = completeStep(r, s, 3, { values: tok.values, stdout: [] }, 4);
+  const users = {
+    ...s,
+    steps: { ...s.steps, pretrain: { values: { hidden: "999", steps: "100" } } },
+  };
+  const pre = stepArgv(job(r, "pretrain"), users, schema);
+  check(
+    "pretrain --resume carries inspect's flags exactly, once, even if a value was edited",
+    pre.argv.join(" ").endsWith(resume) && pre.argv.filter((t) => t === "--hidden").length === 1 &&
+      pre.argv.includes("/m/base.gguf") && !pre.argv.includes("999"),
+    pre.argv.join(" "),
+  );
+  check(
+    "resume flags parse to argv",
+    same(resumeFlagsArgv(" --arch llama  --hidden 576 "), ["--arch", "llama", "--hidden", "576"]),
+  );
+}
+{
+  const r = byId("chat");
+  let s = completeStep(r, newRecipeState("3", r, "c", 0), 0, { file: "/m/b.gguf" }, 1);
+  const ins = stepArgv(job(r, "inspect"), s, schema);
+  const blocked = completeStep(r, s, 1, {
+    values: ins.values,
+    stdout: ['{"resume": "--arch llama --hidden 8", "chatml": false}'],
+  }, 2);
+  check(
+    "a base without ChatML stops the recipe at inspect, with the reason",
+    blocked.current === 1 && blocked.steps.inspect.status === "blocked" &&
+      /ChatML/.test(blocked.steps.inspect.blocked ?? ""),
+  );
+  s = completeStep(r, s, 1, {
+    values: ins.values,
+    stdout: ['{"resume": "--arch llama --hidden 8", "chatml": true}'],
+  }, 2);
+  const cc = stepArgv(job(r, "chat-corpus"), s, schema);
+  s = completeStep(r, s, 2, { values: cc.values, stdout: [] }, 3);
+  const ft = stepArgv(job(r, "finetune"), s, schema);
+  const pretrainLr = schema.commands.find((c) => c.name === "pretrain")!.flags.find((f) =>
+    f.name === "lr"
+  )!.default as number;
+  check(
+    "finetune gets the mask, the template and a tenth of pretraining's learning rate",
+    ft.values.mask === "c/data/chat.mask" && ft.values.template === "c/data/chat.template.txt" &&
+      Number(ft.values.lr) === pretrainLr / 10,
+    `lr ${ft.values.lr}`,
+  );
+}
+check(
+  "corpus part names match the CLI's (agents.md: blend-p1.txt, blend-p2.txt)",
+  same(corpusParts("corpus/blend.txt", 2), ["corpus/blend-p1.txt", "corpus/blend-p2.txt"]) &&
+    same(corpusParts("a.b/blend", 2), ["a.b/blend-p1", "a.b/blend-p2"]),
+);
+
+console.log("\n=== resume, run again, edit and run ===");
+const trained = ["--data", "d.tokens", "--out", "/o/m.gguf", "--steps", "1000", "--hidden", "128"];
+{
+  const plan = resumeArgv("pretrain", trained, 400);
+  check(
+    "resume adds --resume <out> and --start-step <ckpt>, keeps --steps",
+    plan.ok && same(plan.argv, [...trained, "--resume", "/o/m.gguf", "--start-step", "400"]),
+    plan.ok ? plan.argv.join(" ") : plan.reason,
+  );
+  const again = plan.ok ? resumeArgv("pretrain", plan.argv, 800) : plan;
+  check(
+    "resuming a resumed run replaces both flags instead of appending",
+    again.ok && same(again.argv, [...trained, "--resume", "/o/m.gguf", "--start-step", "800"]),
+    again.ok ? again.argv.join(" ") : again.reason,
+  );
+  const fromOther = resumeArgv("pretrain", [
+    "--resume",
+    "/base.gguf",
+    ...trained,
+    "--start-step",
+    "0",
+  ], 50);
+  check(
+    "a run that itself resumed a base now resumes its own --out",
+    fromOther.ok &&
+      fromOther.argv.join(" ") === `--resume /o/m.gguf ${trained.join(" ")} --start-step 50`,
+  );
+  const none = resumeArgv("pretrain", trained, null);
+  check(
+    "no checkpoint yet means no resume, with the reason",
+    !none.ok && /first checkpoint/.test(none.reason),
+  );
+  const resumed = [...trained, "--resume", "/o/m.gguf", "--start-step", "400"];
+  const early = resumeArgv("pretrain", resumed, null);
+  check(
+    "a resumed run that stopped before its own first checkpoint resumes from its parent's",
+    early.ok && same(early.argv, resumed),
+    early.ok ? early.argv.join(" ") : early.reason,
+  );
+  check("a command without checkpoints cannot resume", !resumeArgv("tokenize", trained, 5).ok);
+}
+for (const c of schema.commands) {
+  const values = Object.fromEntries(
+    c.flags.map((
+      f,
+    ) => [
+      f.name,
+      f.type === "boolean"
+        ? !(f.default === true)
+        : f.choices
+        ? f.choices.at(-1)!
+        : f.type === "number"
+        ? "7"
+        : `v ${f.name}`,
+    ]),
+  );
+  const argv = buildArgv(c, values);
+  const back = buildArgv(c, argvToValues(c, argv));
+  if (!same(argv, back)) {
+    check(`${c.name}: edit and run rebuilds the same argv`, false, argv.join(" "));
+  }
+}
+check("every command's argv survives the edit-and-run round trip", true);
+check(
+  "an argv with an unknown flag is refused, not dropped",
+  (() => {
+    try {
+      argvToValues(schema.commands[0], ["--nope", "1"]);
+      return false;
+    } catch {
+      return true;
+    }
+  })(),
+);
+
+console.log("\n=== the chart and the checkpoints ===");
+{
+  const n = 100_000;
+  const s: Series = { steps: [], losses: [] };
+  for (let i = 0; i < n; i++) {
+    s.steps.push(i);
+    s.losses.push(5 - i / n + (i === 54_321 ? 9 : 0) - (i === 77_777 ? 4 : 0));
+  }
+  const t0 = performance.now();
+  const picked = decimate(s, 0, n, 800);
+  const ms = performance.now() - t0;
+  check(
+    "100k points decimate to at most 3 per pixel column",
+    picked.length <= 2400,
+    `${picked.length} points in ${ms.toFixed(1)} ms`,
+  );
+  check("a spike and a dip survive decimation", picked.includes(54_321) && picked.includes(77_777));
+  check("the points stay in step order", picked.every((v, i) => i === 0 || v > picked[i - 1]));
+  check("a short run is drawn whole", same(decimate(s, 10, 15, 800), [10, 11, 12, 13, 14]));
+}
+{
+  const mem = { pool: 1e6, state: 1e6, total: 2e6 };
+  const lines = [
+    formatStepLine(1, 6.5, 0.1, 1, 10),
+    formatCkptLine({
+      step: 10,
+      file: "m.gguf",
+      bytes: 2e6,
+      optBytes: 3e6,
+      loss: 5.5,
+      rate: 0.1,
+      etaSec: 5,
+      mem,
+    }),
+    formatStepLine(12, Number.NaN, 0.1, 1, 10),
+    formatCkptLine({
+      step: 20,
+      file: "m.gguf",
+      bytes: 2e6,
+      optBytes: 3e6,
+      loss: 5.1,
+      rate: 0.1,
+      etaSec: 5,
+      mem,
+    }),
+  ];
+  check(
+    "the series keeps finite losses only",
+    same(seriesFromLines(lines), { steps: [1], losses: [6.5] }),
+  );
+  const plain = checkpointsFromLog(["--out", "/o/m.gguf"], lines);
+  check(
+    "without --keep-checkpoints, every checkpoint is the same file and only the last is current",
+    plain.length === 2 && plain.every((c) => c.path === "/o/m.gguf") &&
+      same(plain.map((c) => c.current), [false, true]),
+  );
+  const kept = checkpointsFromLog(["--out", "/o/m.gguf", "--keep-checkpoints"], lines);
+  check(
+    "with it, each has its own file, named as pretrain names it",
+    same(kept.map((c) => c.path), ["/o/m-step10.gguf", "/o/m-step20.gguf"]) &&
+      [["/o/m.gguf", 10], ["/o/m", 3], ["x.gguf.bak", 4]].every(([p, n]) =>
+        stepCheckpointPath(p as string, n as number) === engineStepPath(p as string, n as number)
+      ),
+  );
+}
+
+console.log(
+  failures === 0 ? "\n=== app recipe checks passed ===" : `\n=== ${failures} FAILURES ===`,
+);
+if (failures > 0) throw new Error(`${failures} app recipe failures`);

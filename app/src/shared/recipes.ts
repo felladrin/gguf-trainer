@@ -1,0 +1,655 @@
+// The guided recipes: agents.md "Recipes" as steps a person can click through.
+//
+// Every step runs one CLI command, or asks for a file or a choice; the app has
+// no second way to do anything. Each step's files feed the next step's flags,
+// and the paths are relative to the workspace folder, under one project folder
+// per recipe, so the main process resolves them the same way for every step.
+
+import { buildArgv, type FormValues } from "./argv.ts";
+import type { CliCommand, CliSchema, PathKind } from "./schema.ts";
+
+export type Outputs = Record<string, string>;
+
+export interface RecipeCtx {
+  project: string;
+  outputs: Outputs;
+  schema: CliSchema;
+}
+
+export interface SizePreset {
+  id: string;
+  label: string;
+  blurb: string;
+  values: FormValues;
+  /** Parameters, when a published model documents them; otherwise pretrain prints them at start. */
+  params: number | null;
+}
+
+interface BaseStep {
+  id: string;
+  title: string;
+  /** Why this step exists, in plain words. */
+  purpose: string;
+  /** A warning or a reason from agents.md, shown beside the step. */
+  note?: string;
+  /** A step that may be skipped (the evaluation steps). */
+  optional?: boolean;
+}
+
+export interface JobStep extends BaseStep {
+  kind: "job";
+  command: string;
+  /** Flags shown up front; the rest sit under "More options". */
+  main: (ctx: RecipeCtx) => string[];
+  prefill: (ctx: RecipeCtx) => FormValues;
+  /** Flags the recipe sets and nobody may edit, with the reason shown beside them. */
+  locked?: (ctx: RecipeCtx) => { argv: string[]; reason: string } | null;
+  /** Instead of running the command, the user can hand in a file of their own. */
+  alternative?: { label: string; pathKind: PathKind; output: string; placeholder: string };
+  /** What this step hands to later steps, from its values and its stdout. */
+  outputs?: (values: FormValues, stdout: string[]) => Outputs;
+  /** After the step: a reason to stop the recipe here, or null to go on. */
+  gate?: (outputs: Outputs) => string | null;
+}
+
+export interface PickStep extends BaseStep {
+  kind: "pick";
+  label: string;
+  pathKind: PathKind;
+  output: string;
+  placeholder: string;
+}
+
+export interface SizeStep extends BaseStep {
+  kind: "size";
+  presets: SizePreset[];
+}
+
+export interface ChatStep extends BaseStep {
+  kind: "chat";
+}
+
+export type RecipeStep = JobStep | PickStep | SizeStep | ChatStep;
+
+export interface Recipe {
+  id: string;
+  title: string;
+  blurb: string;
+  /** Whether the recipe asks for a project folder name (every recipe that writes files). */
+  project: boolean;
+  steps: RecipeStep[];
+}
+
+const val = (v: FormValues, k: string) => (typeof v[k] === "string" ? (v[k] as string).trim() : "");
+
+/** The text files `corpus` writes: --out itself, or -p1 … -pN before the extension. */
+export function corpusParts(out: string, parts: number): string[] {
+  if (parts <= 1) return [out];
+  const dot = out.lastIndexOf(".");
+  const slash = Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\"));
+  return Array.from(
+    { length: parts },
+    (_, p) => dot > slash ? `${out.slice(0, dot)}-p${p + 1}${out.slice(dot)}` : `${out}-p${p + 1}`,
+  );
+}
+
+/** The stdout of `inspect --json`, as the object it printed. */
+export function inspectFromStdout(stdout: string[]): Record<string, unknown> {
+  const text = stdout.join("\n");
+  const start = text.indexOf("{");
+  if (start < 0) throw new Error("inspect printed no JSON");
+  return JSON.parse(text.slice(start));
+}
+
+/** The resume line `inspect` prints, as argv. Its values have no spaces. */
+export function resumeFlagsArgv(resume: string): string[] {
+  return resume.trim().split(/\s+/).filter(Boolean);
+}
+
+/** The last running total `tokenize` printed: the corpus size in tokens. */
+export function tokenCount(stdout: string[]): number | null {
+  for (let i = stdout.length - 1; i >= 0; i--) {
+    const m = stdout[i].match(/running total (\d+)/);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
+export interface Budget {
+  tokens: number;
+  /** Times the run reads the corpus, when its size is known. */
+  epochs: number | null;
+  tokensPerParam: number | null;
+}
+
+/** Tokens seen = steps x batch x seq-len (agents.md, invariant 5). */
+export function budget(
+  steps: number,
+  batch: number,
+  seqLen: number,
+  corpusTokens: number | null,
+  params: number | null,
+): Budget {
+  const tokens = steps * batch * seqLen;
+  return {
+    tokens,
+    epochs: corpusTokens && corpusTokens > 0 ? tokens / corpusTokens : null,
+    tokensPerParam: params && params > 0 ? tokens / params : null,
+  };
+}
+
+const ARCH_FLAGS = [
+  "arch",
+  "hidden",
+  "layers",
+  "head-dim",
+  "heads",
+  "kv-heads",
+  "ffn-dim",
+  "window",
+  "swa-pattern",
+  "max-seq",
+  "rms-eps",
+  "rope-base",
+  "rope-base-local",
+  "untied-embeddings",
+];
+
+const command = (s: CliSchema, name: string): CliCommand => {
+  const c = s.commands.find((x) => x.name === name);
+  if (!c) throw new Error(`the CLI has no ${name} command`);
+  return c;
+};
+
+/** The architecture flags `pretrain` has, for the Custom size. */
+export const archFlags = (s: CliSchema) =>
+  ARCH_FLAGS.filter((f) => command(s, "pretrain").flags.some((x) => x.name === f));
+
+export const SIZE_PRESETS: SizePreset[] = [
+  {
+    id: "tiny",
+    label: "Tiny (a quick test)",
+    blurb:
+      "Two small layers and 30 short steps. It learns almost nothing, but it shows the whole loop working in a few minutes.",
+    values: {
+      hidden: "128",
+      layers: "2",
+      "head-dim": "32",
+      "seq-len": "128",
+      batch: "2",
+      steps: "30",
+    },
+    params: null,
+  },
+  {
+    id: "small",
+    label: "Small, 95M (the Minueza-3 shape: hidden 640, 12 layers)",
+    blurb:
+      "The shape of the published Minueza-3-95M-Base, with the settings agents.md uses to train it from scratch. A real run: days to weeks of training.",
+    values: {
+      hidden: "640",
+      layers: "12",
+      "seq-len": "2048",
+      batch: "8",
+      lr: "0.01",
+      steps: "88000",
+    },
+    params: 94.7e6,
+  },
+  {
+    id: "custom",
+    label: "Custom",
+    blurb: "Set every architecture flag yourself.",
+    values: {},
+    params: null,
+  },
+];
+
+const TOKENIZE_NOTE =
+  "Pass --curriculum-specials unless you are sure the model will never be fine-tuned for chat. " +
+  "A special token cannot be added later without discarding the trained embeddings (agents.md).";
+const BUDGET_NOTE =
+  "Tokens seen = steps x batch x seq-len. 20 tokens per parameter is Chinchilla-optimal, and the " +
+  "published Minueza-3 base saw 20.6; the strongest small models saw hundreds to thousands. " +
+  "A quick experiment here is about 100M tokens (agents.md, Hardware reality).";
+const LOCKED_REASON =
+  "These are the exact flags inspect printed for this checkpoint. --resume needs every one of them " +
+  "to match, or it stops before training (agents.md, invariant 2), so they cannot be edited here.";
+
+function textStep(): JobStep {
+  return {
+    kind: "job",
+    id: "text",
+    title: "Get text",
+    purpose:
+      "Download and shuffle a text corpus from a Hugging Face dataset, or use a .txt file of your own.",
+    command: "corpus",
+    main: () => ["source", "size-mb", "parts"],
+    prefill: (c) => ({ out: `${c.project}/corpus/corpus.txt` }),
+    alternative: {
+      label: "Use my own .txt file",
+      pathKind: "file-in",
+      output: "text",
+      placeholder: "PATH",
+    },
+    outputs: (v) => ({
+      text: corpusParts(val(v, "out"), Number(val(v, "parts") || "1")).join(","),
+    }),
+  };
+}
+
+function tokenizeOutputs(v: FormValues, stdout: string[]): Outputs {
+  const out = val(v, "out");
+  const n = tokenCount(stdout);
+  return {
+    tokens: `${out}.tokens`,
+    tokenizer: `${out}.tokenizer.json`,
+    ...(n === null ? {} : { corpusTokens: String(n) }),
+  };
+}
+
+const lockedFromInspect = (c: RecipeCtx) =>
+  c.outputs.resume ? { argv: resumeFlagsArgv(c.outputs.resume), reason: LOCKED_REASON } : null;
+
+function inspectStep(
+  dump: (c: RecipeCtx) => string,
+  purpose: string,
+  gate?: JobStep["gate"],
+): JobStep {
+  return {
+    kind: "job",
+    id: "inspect",
+    title: "Read the model",
+    purpose,
+    command: "inspect",
+    main: () => [],
+    prefill: (c) => ({ model: c.outputs.base ?? "", json: true, "dump-tokenizer": dump(c) }),
+    outputs: (v, stdout) => {
+      const j = inspectFromStdout(stdout);
+      return {
+        tokenizer: val(v, "dump-tokenizer"),
+        resume: String(j.resume ?? ""),
+        summary: String(j.summary ?? ""),
+        chatml: String(j.chatml === true),
+      };
+    },
+    gate,
+  };
+}
+
+const pickModel = (title: string, purpose: string): PickStep => ({
+  kind: "pick",
+  id: "base",
+  title,
+  purpose,
+  label: "Model file (.gguf)",
+  pathKind: "file-in",
+  output: "base",
+  placeholder: "PATH",
+});
+
+export function recipes(): Recipe[] {
+  return [
+    {
+      id: "check",
+      title: "Check my setup",
+      blurb: "Train a tiny model on your GPU for a few seconds and check every file it writes.",
+      project: false,
+      steps: [{
+        kind: "job",
+        id: "demo",
+        title: "Run the install check",
+        purpose:
+          "This trains a tiny model on a toy corpus, exports it three ways and reads each file back. If it passes, the trainer works on this machine.",
+        command: "demo",
+        main: () => [],
+        prefill: () => ({}),
+      }],
+    },
+    {
+      id: "scratch",
+      title: "Train a new model from scratch",
+      blurb: "From raw text to a base model: get text, build a vocabulary, pick a size, train.",
+      project: true,
+      steps: [
+        textStep(),
+        {
+          kind: "job",
+          id: "tokenize",
+          title: "Build the vocabulary and the token file",
+          purpose:
+            "Turn the text into the token stream the trainer reads, and train a vocabulary for it. The vocabulary is fixed for the model's whole life.",
+          note: TOKENIZE_NOTE,
+          command: "tokenize",
+          main: () => ["vocab", "curriculum-specials"],
+          prefill: (c) => ({
+            text: c.outputs.text ?? "",
+            out: `${c.project}/data/corpus`,
+            vocab: "32768",
+            "curriculum-specials": true,
+          }),
+          outputs: tokenizeOutputs,
+        },
+        {
+          kind: "size",
+          id: "size",
+          title: "Choose a model size",
+          purpose:
+            "The shape of the model. A bigger model needs more text and much more time to be worth training.",
+          note: BUDGET_NOTE,
+          presets: SIZE_PRESETS,
+        },
+        {
+          kind: "job",
+          id: "pretrain",
+          title: "Train",
+          purpose:
+            "Train the model on the token file. It writes a checkpoint now and then, so a stopped run can resume.",
+          note: BUDGET_NOTE,
+          command: "pretrain",
+          main: (c) =>
+            c.outputs.size === "custom"
+              ? [...archFlags(c.schema), "steps", "seq-len", "batch"]
+              : ["steps", "seq-len", "batch"],
+          prefill: (c) => ({
+            data: c.outputs.tokens ?? "",
+            out: `${c.project}/models/${c.project}.gguf`,
+            ...SIZE_PRESETS.find((p) => p.id === c.outputs.size)?.values,
+          }),
+          outputs: (v) => ({ model: val(v, "out") }),
+        },
+      ],
+    },
+    {
+      id: "continue",
+      title: "Continue training a model",
+      blurb: "Train a model you already have on more text, keeping its shape and its vocabulary.",
+      project: true,
+      steps: [
+        pickModel(
+          "Pick the model",
+          "The GGUF to continue. Its optimizer state (.optstate) is used too when it sits beside the file.",
+        ),
+        inspectStep(
+          (c) => `${c.project}/data/corpus.tokenizer.json`,
+          "Read the model's shape, and write its vocabulary where the next steps will reuse it. Tokenizing new text with any other vocabulary breaks the model (agents.md, invariant 1).",
+        ),
+        textStep(),
+        {
+          kind: "job",
+          id: "tokenize",
+          title: "Tokenize the text with the model's vocabulary",
+          purpose:
+            "Turn the text into tokens with the vocabulary from the model itself, which the last step wrote beside the output prefix.",
+          note:
+            "agents.md calls this the step that goes wrong: tokenize reuses a tokenizer only when it sits at the output prefix, and trains a new, incompatible one otherwise. This recipe puts it there.",
+          command: "tokenize",
+          main: () => [],
+          prefill: (c) => ({ text: c.outputs.text ?? "", out: `${c.project}/data/corpus` }),
+          outputs: tokenizeOutputs,
+        },
+        {
+          kind: "job",
+          id: "pretrain",
+          title: "Train",
+          purpose: "Continue training from the model's own weights and optimizer state.",
+          note:
+            "Keep --steps the same across resumes: the learning-rate schedule is derived from it (agents.md, invariant 6).",
+          command: "pretrain",
+          main: () => ["steps", "seq-len", "batch", "lr"],
+          prefill: (c) => ({
+            resume: c.outputs.base ?? "",
+            data: c.outputs.tokens ?? "",
+            out: `${c.project}/models/${c.project}.gguf`,
+          }),
+          locked: lockedFromInspect,
+          outputs: (v) => ({ model: val(v, "out") }),
+        },
+      ],
+    },
+    {
+      id: "chat",
+      title: "Fine-tune for chat",
+      blurb: "Teach a base model to follow a conversation, from a chat dataset.",
+      project: true,
+      steps: [
+        pickModel(
+          "Pick the base model",
+          "The GGUF to fine-tune. Its vocabulary has to carry the ChatML tokens.",
+        ),
+        inspectStep(
+          (c) => `${c.project}/data/base.tokenizer.json`,
+          "Read the model's shape and write its vocabulary, then check that the vocabulary carries ChatML.",
+          (o) =>
+            o.chatml === "true"
+              ? null
+              : 'This model\'s vocabulary does not carry ChatML (<|im_start|>, <|im_end|>, <|endoftext|>) as single tokens, so chat-corpus would refuse it. A base trained here needs tokenize --curriculum-specials; a downloaded one must already carry ChatML (agents.md, "Fine-tune a downloaded checkpoint").',
+        ),
+        {
+          kind: "job",
+          id: "chat-corpus",
+          title: "Build the chat data",
+          purpose:
+            "Turn conversations into training tokens, plus a mask so the model only learns from the assistant's turns.",
+          command: "chat-corpus",
+          main: () => ["data", "max-rows"],
+          prefill: (c) => ({
+            data: "HuggingFaceTB/smol-smoltalk",
+            tokenizer: c.outputs.tokenizer ?? "",
+            out: `${c.project}/data/chat`,
+          }),
+          outputs: (v) => {
+            const out = val(v, "out");
+            return {
+              chatTokens: `${out}.tokens`,
+              chatMask: `${out}.mask`,
+              chatTemplate: `${out}.template.txt`,
+            };
+          },
+        },
+        {
+          kind: "job",
+          id: "finetune",
+          title: "Fine-tune",
+          purpose: "Train the base on the conversations, supervising only the assistant turns.",
+          note:
+            'The learning rate starts at a tenth of pretraining\'s. Fine-tuning nudges a base model; at the pretraining rate it overwrites it (agents.md, "Fine-tune for chat").',
+          command: "finetune",
+          main: () => ["steps", "lr", "seq-len", "batch"],
+          prefill: (c) => {
+            const lr = command(c.schema, "pretrain").flags.find((f) => f.name === "lr")?.default;
+            return {
+              data: c.outputs.chatTokens ?? "",
+              mask: c.outputs.chatMask ?? "",
+              template: c.outputs.chatTemplate ?? "",
+              resume: c.outputs.base ?? "",
+              out: `${c.project}/models/${c.project}-chat.gguf`,
+              steps: "300",
+              ...(typeof lr === "number" ? { lr: String(lr / 10) } : {}),
+            };
+          },
+          locked: lockedFromInspect,
+          outputs: (v) => ({ model: val(v, "out") }),
+        },
+      ],
+    },
+    {
+      id: "evaluate",
+      title: "Evaluate a model",
+      blurb: "Score a checkpoint on held-out text and on a benchmark, or talk to it.",
+      project: false,
+      steps: [
+        pickModel("Pick the model", "The GGUF to score."),
+        {
+          kind: "job",
+          id: "eval-loss",
+          title: "Loss on held-out text",
+          purpose:
+            "The average loss on fixed windows of a token file. Same seed, same windows: directly comparable across checkpoints.",
+          note:
+            'Split a held-out set off the corpus before tokenizing it. The default 1% tail of the training file is text the run has already seen (agents.md, "Evaluate").',
+          optional: true,
+          command: "eval-loss",
+          main: () => ["data", "windows"],
+          prefill: (c) => ({ model: c.outputs.base ?? "" }),
+        },
+        {
+          kind: "job",
+          id: "eval-choice",
+          title: "A multiple-choice benchmark",
+          purpose:
+            "Score the model on a benchmark. At these sizes the scores sit near chance (25.0), so read the trend across checkpoints, not one number.",
+          optional: true,
+          command: "eval-choice",
+          main: () => ["task", "limit"],
+          prefill: (c) => ({ model: c.outputs.base ?? "", limit: "500" }),
+        },
+        {
+          kind: "chat",
+          id: "chat",
+          title: "Talk to it",
+          purpose: "Type a prompt and read what the model writes after it.",
+          optional: true,
+        },
+      ],
+    },
+    {
+      id: "publish",
+      title: "Publish a model",
+      blurb: "Export a checkpoint under a release name, with smaller quantized copies.",
+      project: true,
+      steps: [
+        pickModel("Pick the checkpoint", "The GGUF to release."),
+        {
+          kind: "job",
+          id: "export",
+          title: "Export",
+          purpose:
+            "Write the release files under their release name. The f32 copy is checked byte for byte against the checkpoint.",
+          note:
+            "--copy-optstate puts the optimizer state beside the F32 file, so others can continue training from the release.",
+          command: "export",
+          main: () => ["name", "quants", "copy-optstate"],
+          prefill: (c) => ({
+            model: c.outputs.base ?? "",
+            name: c.project,
+            "copy-optstate": true,
+            "out-dir": `${c.project}/release`,
+          }),
+          outputs: (v) => ({ release: val(v, "out-dir") }),
+        },
+      ],
+    },
+  ];
+}
+
+// --- A recipe in progress --------------------------------------------------------
+
+export interface StepState {
+  /** What the user changed on top of the prefill. */
+  values: FormValues;
+  /** For a step with an alternative: the file the user handed in instead. */
+  alternative?: string;
+  jobId?: string;
+  /** Every value the step's job ran with, prefill included: its outputs are read from these. */
+  ran?: FormValues;
+  status?: "done" | "skipped" | "blocked";
+  /** Why the recipe stopped at this step. */
+  blocked?: string;
+}
+
+export interface RecipeState {
+  id: string;
+  recipe: string;
+  project: string;
+  createdAt: number;
+  updatedAt: number;
+  current: number;
+  outputs: Outputs;
+  steps: Record<string, StepState>;
+}
+
+export function newRecipeState(
+  id: string,
+  recipe: Recipe,
+  project: string,
+  at: number,
+  outputs: Outputs = {},
+): RecipeState {
+  return {
+    id,
+    recipe: recipe.id,
+    project,
+    createdAt: at,
+    updatedAt: at,
+    current: 0,
+    outputs,
+    steps: {},
+  };
+}
+
+export const ctxOf = (state: RecipeState, schema: CliSchema): RecipeCtx => ({
+  project: state.project,
+  outputs: state.outputs,
+  schema,
+});
+
+/**
+ * The values and the argv a job step runs with: the prefill from earlier steps,
+ * the user's changes on top, and the locked flags appended once. A locked flag
+ * is removed from the values first, so it can never appear twice.
+ */
+export function stepArgv(
+  step: JobStep,
+  state: RecipeState,
+  schema: CliSchema,
+): { values: FormValues; argv: string[]; locked: string[] } {
+  const ctx = ctxOf(state, schema);
+  const cmd = command(schema, step.command);
+  const values: FormValues = { ...step.prefill(ctx), ...state.steps[step.id]?.values };
+  const locked = step.locked?.(ctx)?.argv ?? [];
+  for (const t of locked) if (t.startsWith("--")) delete values[t.slice(2)];
+  return { values, argv: [...buildArgv(cmd, values), ...locked], locked };
+}
+
+/**
+ * The state after a step finished: its outputs merged in for later steps, and
+ * the recipe moved on, or stopped at a gate. `stdout` is the job's output; an
+ * alternative or a pick step passes the chosen file instead.
+ */
+export function completeStep(
+  recipe: Recipe,
+  state: RecipeState,
+  index: number,
+  result: { values?: FormValues; stdout?: string[]; file?: string; preset?: string },
+  at: number,
+): RecipeState {
+  const step = recipe.steps[index];
+  let outputs: Outputs = {};
+  if (step.kind === "pick") outputs = { [step.output]: result.file ?? "" };
+  else if (step.kind === "size") outputs = { size: result.preset ?? "" };
+  else if (step.kind === "job" && result.file !== undefined && step.alternative) {
+    outputs = { [step.alternative.output]: result.file };
+  } else if (step.kind === "job" && step.outputs) {
+    outputs = step.outputs(result.values ?? {}, result.stdout ?? []);
+  }
+  const merged = { ...state.outputs, ...outputs };
+  const blocked = step.kind === "job" ? step.gate?.(merged) ?? null : null;
+  const prev = state.steps[step.id] ?? { values: {} };
+  return {
+    ...state,
+    updatedAt: at,
+    outputs: merged,
+    current: blocked ? index : Math.min(index + 1, recipe.steps.length - 1),
+    steps: {
+      ...state.steps,
+      [step.id]: blocked
+        ? { ...prev, status: "blocked", blocked }
+        : { ...prev, status: "done", blocked: undefined },
+    },
+  };
+}
+
+/** The model a finished recipe produced or worked on, for the model page. */
+export const recipeModel = (s: RecipeState): string | null =>
+  s.outputs.model ?? s.outputs.base ?? null;

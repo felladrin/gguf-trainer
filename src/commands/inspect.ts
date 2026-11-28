@@ -5,14 +5,14 @@
 // and what does it think its EOS token is. --json exists because the usual
 // caller is a script or an agent, not a person squinting at a table.
 
-import { readGGUF } from "../gguf/gguf.ts";
-import type { GGUFFile } from "../gguf/gguf.ts";
-import { readFileBytes, writeFileBytes } from "../io.ts";
+import { readGGUFFileHeader } from "../gguf/gguf.ts";
+import type { GGUFInfo } from "../gguf/gguf.ts";
+import { fileSize, writeFileBytes } from "../io.ts";
 import { tokenizerFromGGUF } from "../export/load-gguf.ts";
 import { CHATML_SPECIALS } from "../data/chat.ts";
 import { archFromGGUF } from "../model/registry.ts";
 import type { Command, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable } from "../cli/args.ts";
 
 // The token and merge arrays are tens of thousands of entries; printing them
 // buries everything else and helps nobody.
@@ -20,10 +20,11 @@ const BULKY = /^tokenizer\.ggml\.(tokens|merges|token_type|scores)$/;
 
 async function run(v: Values) {
   const path = v.str("model");
-  const bytes = await readFileBytes(path).catch(() => {
-    throw new UsageError(`cannot read ${path}`);
-  });
-  const g = readGGUF(bytes);
+  // The header alone: everything printed here is metadata, tensor names, dims
+  // and types. The desktop app runs this on every model page view, and a full
+  // read of a multi-GB checkpoint would load every weight to print none of them.
+  const g = await readGGUFFileHeader(path).catch(unreadable(`cannot read ${path}`));
+  const size = await fileSize(path);
 
   // The corpus commands reuse the base model's vocab verbatim (a new one would not
   // match the frozen embedding matrix), and they read it from a sibling
@@ -81,13 +82,40 @@ async function run(v: Values) {
     } catch {
       resume = undefined;
     }
+    // The facts the text output prints in prose, as fields, so a caller (the
+    // desktop app's model page) need not parse prose. Each is undefined when the
+    // file cannot answer it, as resume is.
+    let architecture: string | undefined, summary: string | undefined;
+    let contextLength: number | undefined;
+    try {
+      const arch = archFromGGUF(g);
+      const cfg = arch.configFromGGUF(g);
+      architecture = arch.name;
+      summary = arch.describe(cfg);
+      contextLength = cfg.maxSeq;
+    } catch {
+      architecture = undefined;
+    }
+    let vocabSize: number | undefined, chatml: boolean | undefined;
+    try {
+      const t = tokenizerFromGGUF(g);
+      vocabSize = t.tokens.length;
+      chatml = CHATML_SPECIALS.every((x) => t.specials?.includes(x));
+    } catch {
+      vocabSize = undefined;
+    }
     console.log(JSON.stringify(
       {
         file: path,
-        bytes: bytes.length,
+        bytes: size,
         ggufVersion: g.version,
         tensorCount: g.tensors.length,
         parameterCount: params,
+        architecture,
+        summary,
+        contextLength,
+        vocabSize,
+        chatml,
         metadata: meta,
         tensors: v.bool("tensors")
           ? g.tensors.map((t) => ({ name: t.name, dims: t.dims, type: t.type }))
@@ -95,13 +123,15 @@ async function run(v: Values) {
         dumpTokenizer: dumped,
         resume,
       },
-      null,
+      // A 64-bit metadata value no number holds exactly is a bigint, which
+      // JSON cannot carry: it goes out as its exact decimal string.
+      (_, x) => typeof x === "bigint" ? x.toString() : x,
       2,
     ));
     return;
   }
 
-  console.log(`${path}: GGUF v${g.version}, ${(bytes.length / 1e6).toFixed(1)} MB`);
+  console.log(`${path}: GGUF v${g.version}, ${(size / 1e6).toFixed(1)} MB`);
   console.log(`${g.tensors.length} tensors, ${(params / 1e6).toFixed(1)}M parameters\n`);
   for (const [k, val] of Object.entries(meta)) console.log(`  ${k} = ${val}`);
 
@@ -126,9 +156,9 @@ async function run(v: Values) {
  * The exact flags that rebuild this checkpoint's shape, derived from its own
  * config so a new architecture gets this for free.
  */
-export function resumeFlags(g: GGUFFile): string {
+export function resumeFlags(g: GGUFInfo): string {
   const arch = archFromGGUF(g);
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const cfg = arch.configFromGGUF(g) as any;
   const parts = [`--arch ${arch.name}`, `--hidden ${cfg.hiddenSize}`, `--layers ${cfg.nLayers}`];
   const optional: [string, string][] = [
@@ -161,6 +191,8 @@ export function resumeFlags(g: GGUFFile): string {
 
 export const inspectCommand: Command = {
   name: "inspect",
+  group: "ship a model",
+  gpu: false,
   summary: "Print a GGUF file's metadata, shape and resume flags; optionally extract its vocab.",
   details:
     `The "Resume with:" line is the point: it prints the exact architecture flags \`pretrain\`
@@ -181,6 +213,7 @@ tokenizer, then point \`chat-corpus --tokenizer\` at the result.`,
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF file to read",
     },
@@ -189,6 +222,7 @@ tokenizer, then point \`chat-corpus --tokenizer\` at the result.`,
       name: "dump-tokenizer",
       type: "string",
       placeholder: "PATH",
+      path: "file-out",
       describe:
         "write the checkpoint's vocab as a .tokenizer.json, so `chat-corpus` and `finetune` can " +
         "encode a corpus against a downloaded model",

@@ -7,7 +7,7 @@
 //     drift between callers
 // These carry the non-trivial logic of the export-ergonomics + OOM-guard work;
 // importing webgpu.ts here is safe (no top-level GPU access).
-// Run:  deno run tests/export-extras.ts
+// Run:  bun tests/export-extras.ts
 import { dequantize, GGMLType, parseQuantList, serializeF32 } from "../src/gguf/quantize.ts";
 import { addMatrix, addVector, tensorLoader } from "../src/arch/common.ts";
 import { GGUFWriter, readGGUF } from "../src/gguf/gguf.ts";
@@ -234,7 +234,7 @@ for (
 // every shape of broken navigator, and requireGPU has to turn that null into a
 // message naming what needed the device.
 {
-  // deno-lint-ignore no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   const g = globalThis as any;
   // The descriptor, not the value: `navigator` is an accessor on the global, so
   // restoring it as a plain data property would leave something subtly

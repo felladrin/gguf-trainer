@@ -18,12 +18,12 @@
 //
 // Watch a live run's curve (a new number as each checkpoint lands):
 //   while true; do
-//     deno run -A cli.ts eval-loss --model out/base.gguf --data data/blend.tokens --windows 64
+//     bun cli.ts eval-loss --model out/base.gguf --data data/blend.tokens --windows 64
 //     sleep 600
 //   done
 
-import { readFileBytes } from "../io.ts";
-import { loadModelFromGGUF } from "../export/load-gguf.ts";
+import { basename } from "node:path";
+import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 import { mulberry32 } from "../model/autograd.ts";
 import {
   freezeForScoring,
@@ -58,7 +58,7 @@ async function run(v: Values) {
   const badChunk = lossChunkValueError(lossChunk);
   if (badChunk) die(badChunk);
 
-  const { model, cfg } = loadModelFromGGUF(await readFileBytes(modelPath));
+  const { model, cfg } = await loadModelFromGGUFFile(modelPath);
   // Scoring never runs backward, and a gradient buffer per parameter would be
   // allocated once and staged back to the host on every window.
   freezeForScoring(model);
@@ -67,7 +67,7 @@ async function run(v: Values) {
   if (badForModel) die(badForModel);
 
   // Width only, which is all this command can check. It has a tokenizer, since
-  // loadModelFromGGUF returns one, but a GGUF-derived export() is not guaranteed
+  // loadModelFromGGUFFile returns one, but a GGUF-derived export() is not guaranteed
   // equal to the json-derived one the stamp was written from: on export
   // token_type is assigned by the shape of the token text, and on import
   // specials are recovered from token_type in vocab order rather than from a
@@ -135,12 +135,14 @@ async function run(v: Values) {
     : `in-distribution tail ${(holdout * 100).toFixed(1)}%`;
   console.log(
     `val loss ${mean.toFixed(4)}  ppl ${Math.exp(mean).toFixed(2)}  ` +
-      `(${windows} x ${seqLen} tok, ${kind}, seed ${seed})  ${modelPath.split("/").pop()}`,
+      `(${windows} x ${seqLen} tok, ${kind}, seed ${seed})  ${basename(modelPath)}`,
   );
 }
 
 export const evalLossCommand: Command = {
   name: "eval-loss",
+  group: "evaluate",
+  gpu: true,
   summary: "Held-out validation loss for a checkpoint, on a fixed set of windows.",
   details: `The trend signal the training loss cannot give you: per-step loss is one noisy batch,
 this is a fixed, seeded sample of held-out windows, so the number is directly comparable
@@ -160,6 +162,7 @@ optimistic; pass a separate token file with --holdout 1 for a true generalizatio
       name: "model",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the GGUF to score",
     },
@@ -167,6 +170,7 @@ optimistic; pass a separate token file with --holdout 1 for a true generalizatio
       name: "data",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: ".tokens file to sample windows from",
     },

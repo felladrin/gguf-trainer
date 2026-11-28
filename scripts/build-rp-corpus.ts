@@ -2,7 +2,7 @@
 // Horde scribes actually receive, so a base model can be continued-pretrained on
 // its deployment distribution rather than on chat-formatted data.
 //
-//   deno run -A scripts/build-rp-corpus.ts --out corpus/rp-pippa.txt
+//   bun scripts/build-rp-corpus.ts --out corpus/rp-pippa.txt
 //
 // Horde text workers serve raw prompt continuation (KoboldCpp's /api/v1/generate,
 // llama.cpp's /completions), never a chat template. The prompt a SillyTavern or
@@ -15,7 +15,10 @@
 // between example chats); the paper's Appendix A says to preprocess it, and
 // substitute/normalizeDefinitions below are that step.
 //
-//   deno run tests/rp-corpus.ts     # the pure rendering logic, no download
+//   bun tests/rp-corpus.ts     # the pure rendering logic, no download
+
+import { dirname } from "node:path";
+import process from "node:process";
 
 const DOC_SEP = "<|endoftext|>";
 const USER_NAME = "You"; // the horde/SillyTavern default for the human side
@@ -190,7 +193,7 @@ async function ensureCached(path: string): Promise<void> {
   console.log(`Source: downloading ${PIPPA_URL}`);
   const resp = await fetch(PIPPA_URL);
   if (!resp.ok || !resp.body) throw new Error(`fetch PIPPA -> ${resp.status} ${resp.statusText}`);
-  fs.mkdirSync(path.slice(0, path.lastIndexOf("/")) || ".", { recursive: true });
+  fs.mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.part`;
   const fd = fs.openSync(tmp, "w");
   let bytes = 0;
@@ -222,10 +225,11 @@ async function* lines(path: string): AsyncGenerator<string> {
 }
 
 function arg(name: string, fallback: string): string {
-  const hit = Deno.args.find((a) => a.startsWith(`--${name}=`));
+  const argv = process.argv.slice(2);
+  const hit = argv.find((a) => a.startsWith(`--${name}=`));
   if (hit) return hit.slice(name.length + 3);
-  const i = Deno.args.indexOf(`--${name}`);
-  return i >= 0 && Deno.args[i + 1] ? Deno.args[i + 1] : fallback;
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
 }
 
 async function main(): Promise<void> {
@@ -238,7 +242,7 @@ async function main(): Promise<void> {
   await ensureCached(cache);
 
   const fs = await import("node:fs");
-  fs.mkdirSync(out.slice(0, out.lastIndexOf("/")) || ".", { recursive: true });
+  fs.mkdirSync(dirname(out), { recursive: true });
   const enc = new TextEncoder();
   const sep = enc.encode(`\n${DOC_SEP}\n`);
   const fd = fs.openSync(out, "w");

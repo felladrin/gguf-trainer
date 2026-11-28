@@ -1,0 +1,37 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "lib": [
+      "esnext",
+      "dom"
+    ],
+    "types": [
+      "bun"
+    ],
+    "skipLibCheck": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true
+  },
+  "include": [
+    "cli.ts",
+    "src",
+    "tests",
+    "scripts",
+    "app/src/shared/argv.ts",
+    "app/src/shared/form.ts",
+    "app/src/shared/jobs.ts",
+    "app/src/shared/recipes.ts",
+    "app/src/shared/runs.ts",
+    "app/src/shared/schema.ts",
+    "app/src/bun/jobs.ts",
+    "app/src/bun/shell-path.ts",
+    "app/src/mainview/chart.ts",
+    "app/src/mainview/dom.ts",
+    "app/scripts"
+  ]
+}

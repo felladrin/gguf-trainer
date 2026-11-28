@@ -39,15 +39,16 @@ import {
 import { renderTranscript, transcriptLossMask } from "../data/transcript.ts";
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
+import { renameSync } from "node:fs";
 import {
   diskTokenSource,
-  type IdArray,
-  idArrayFor,
+  openTokenFile,
   stampTokenFile,
   tokenBytes,
-  writeTokenFile,
+  type TokenFileWriter,
+  tokenIdPath,
 } from "../data/tokens.ts";
-import { readFileBytes, readFileText, writeFileBytes } from "../io.ts";
+import { readFileBytes, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
 
@@ -186,53 +187,58 @@ async function run(v: Values) {
       (transcripts ? ` (${transcripts} as raw transcripts, the rest ChatML)` : ""),
   );
 
-  // --- 3. Encode + assistant-only mask ----------------------------------------
+  // --- 3. Encode + assistant-only mask, written as they are made --------------
 
-  // Growable typed arrays: a plain number[] hits V8's max fast-array length past
-  // ~10^8 tokens, and a single joined string would exceed the ~512MB string cap.
+  // Each conversation goes to disk as it is encoded. Held whole, the corpus has
+  // a ceiling no growth strategy removes: Bun's typed arrays stop at 2^32 bytes,
+  // 1.07B tokens at a u32 vocab. The files are .part files until the mask is
+  // known to supervise something, so a run that fails leaves the previous
+  // outputs as they were.
   console.log("encoding corpus (per conversation, with assistant-only mask) …");
   const t0 = performance.now();
-  const IdBuffer = idArrayFor(tok.vocabSize);
-  let ids: IdArray = new IdBuffer(1 << 24);
-  let sup = new Uint8Array(1 << 24);
-  let len = 0;
+  const bpt = tokenBytes(tok.vocabSize);
+  const tokensPath = `${outPrefix}.tokens`;
+  const maskPath = `${outPrefix}.mask`;
+  const parts = [`${tokensPath}.part`, `${maskPath}.part`];
   const decode = (x: number[]) => tok.decode(x);
-  for (let i = 0; i < convos.length; i++) {
-    const { text, replyStart } = convos[i];
-    const e = tok.encode(text);
-    let m: number[];
-    if (replyStart === undefined) {
-      m = assistantLossMask(e, imStart, imEnd, decode);
-    } else {
-      // The terminator is appended rather than rendered: it is a control token,
-      // and a control token inside the text would decode to nothing and shift
-      // every byte offset after it.
-      e.push(imEnd);
-      m = transcriptLossMask(tok.byteLengths(e), replyStart);
+  /** The first ids written, for the round trip and the sample decode below. */
+  const head: number[] = [];
+  let len = 0, kept = 0;
+  const writers: TokenFileWriter[] = [];
+  let encoded = false;
+  try {
+    writers.push(await openTokenFile(parts[0], bpt));
+    writers.push(await openTokenFile(parts[1], bpt));
+    const [tokensOut, maskOut] = writers;
+    for (let i = 0; i < convos.length; i++) {
+      const { text, replyStart } = convos[i];
+      const e = tok.encode(text);
+      let m: number[];
+      if (replyStart === undefined) {
+        m = assistantLossMask(e, imStart, imEnd, decode);
+      } else {
+        // The terminator is appended rather than rendered: it is a control token,
+        // and a control token inside the text would decode to nothing and shift
+        // every byte offset after it.
+        e.push(imEnd);
+        m = transcriptLossMask(tok.byteLengths(e), replyStart);
+      }
+      e.push(sepId); // separator is scaffolding, never supervised
+      m.push(0);
+      tokensOut.write(e);
+      maskOut.write(m);
+      for (let k = 0; k < e.length && head.length < 120; k++) head.push(e[k]);
+      for (const x of m) kept += x;
+      len += e.length;
+      if (i > 0 && i % 10000 === 0) {
+        console.log(`  ${i}/${convos.length} convos, ${(len / 1e6).toFixed(1)}M tokens`);
+      }
     }
-    if (len + e.length + 1 > ids.length) {
-      const cap = Math.max(ids.length * 2, len + e.length + 1);
-      const grownIds = new IdBuffer(cap);
-      grownIds.set(ids.subarray(0, len));
-      ids = grownIds;
-      const grownSup = new Uint8Array(cap);
-      grownSup.set(sup.subarray(0, len));
-      sup = grownSup;
-    }
-    ids.set(e, len);
-    sup.set(m, len);
-    len += e.length;
-    ids[len] = sepId; // separator is scaffolding, never supervised
-    sup[len] = 0;
-    len++;
-    if (i > 0 && i % 10000 === 0) {
-      console.log(`  ${i}/${convos.length} convos, ${(len / 1e6).toFixed(1)}M tokens`);
-    }
+    encoded = true;
+  } finally {
+    for (const w of writers) w.close();
+    if (!encoded) { for (const part of parts) await removeIfPresent(part); }
   }
-  const stream = ids.subarray(0, len);
-  const mask = sup.subarray(0, len);
-  let kept = 0;
-  for (let i = 0; i < len; i++) kept += mask[i];
   console.log(
     `encoded ${(len / 1e6).toFixed(2)}M tokens in ${
       ((performance.now() - t0) / 1000).toFixed(0)
@@ -245,13 +251,18 @@ async function run(v: Values) {
     `assistant-only loss mask: ${(kept / 1e6).toFixed(2)}M/${(len / 1e6).toFixed(2)}M tokens ` +
       `supervised (${(100 * kept / len).toFixed(1)}%)`,
   );
-  if (kept === 0) die("mask supervises nothing: check the ChatML specials and the template");
+  if (kept === 0) {
+    for (const part of parts) await removeIfPresent(part);
+    die("mask supervises nothing: check the ChatML specials and the template");
+  }
 
-  // --- 4. Write + round-trip check --------------------------------------------
+  // --- 4. Move into place + round-trip check ----------------------------------
 
-  const bpt = tokenBytes(tok.vocabSize);
-  await writeTokenFile(`${outPrefix}.tokens`, stream, bpt);
-  await writeTokenFile(`${outPrefix}.mask`, mask, bpt);
+  // The old stamp goes before the new file arrives, as openTokenFile does for a
+  // file written in place: a stamp never describes a file it did not see.
+  await removeIfPresent(tokenIdPath(tokensPath));
+  renameSync(parts[0], tokensPath);
+  renameSync(parts[1], maskPath);
   await writeFileBytes(
     `${outPrefix}.tokenizer.json`,
     new TextEncoder().encode(JSON.stringify(tok.export())),
@@ -261,13 +272,13 @@ async function run(v: Values) {
     new TextEncoder().encode(DEFAULT_CHAT_TEMPLATE),
   );
 
-  const src = await diskTokenSource(`${outPrefix}.tokens`, bpt);
-  const maskSrc = await diskTokenSource(`${outPrefix}.mask`, bpt);
+  const src = await diskTokenSource(tokensPath, bpt);
+  const maskSrc = await diskTokenSource(maskPath, bpt);
   if (src.length !== len) die(`round-trip length mismatch: wrote ${len}, read ${src.length}`);
   if (maskSrc.length !== len) die(`mask length ${maskSrc.length} != tokens ${len}`);
-  const head = src.window(0, 64);
-  for (let i = 0; i < head.length; i++) {
-    if (head[i] !== stream[i]) die(`round-trip mismatch at token ${i}`);
+  const back = src.window(0, Math.min(64, len));
+  for (let i = 0; i < back.length; i++) {
+    if (back[i] !== head[i]) die(`round-trip mismatch at token ${i}`);
   }
   src.close();
   maskSrc.close();
@@ -276,20 +287,20 @@ async function run(v: Values) {
   // ship with a valid identity beside it, or the next run reports a match on
   // bytes nobody verified. The byte size in the stamp cannot catch that one: the
   // file is complete, just wrong, so its size agrees.
-  await stampTokenFile(`${outPrefix}.tokens`, tok.export(), tok.vocabSize, bpt);
+  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
 
   console.log(
-    `\nwrote ${outPrefix}.tokens (${bpt}B/token, ${((len * bpt) / 1e6).toFixed(1)} MB), ` +
-      `${outPrefix}.mask, .tokens.id, .tokenizer.json, .template.txt`,
+    `\nwrote ${tokensPath} (${bpt}B/token, ${((len * bpt) / 1e6).toFixed(1)} MB), ` +
+      `${maskPath}, .tokens.id, .tokenizer.json, .template.txt`,
   );
   console.log(`round-trip: disk token file matches the encoded head ✓`);
-  console.log(
-    `\nsample decode (first 120 tokens):\n${tok.decode(Array.from(stream.subarray(0, 120)))}`,
-  );
+  console.log(`\nsample decode (first 120 tokens):\n${tok.decode(head)}`);
 }
 
 export const chatCorpusCommand: Command = {
   name: "chat-corpus",
+  group: "prepare data",
+  gpu: false,
   summary: "Turn a chat dataset into SFT tokens plus an assistant-only loss mask.",
   details: `Renders every conversation through the exporter's own chat template, encodes it with
 the BASE MODEL'S tokenizer, and writes five files:
@@ -316,6 +327,7 @@ automatically.`,
       name: "data",
       type: "string",
       placeholder: "ID|PATH",
+      path: "file-in",
       required: true,
       describe: "Hugging Face dataset id, or a local .jsonl of conversations",
     },
@@ -323,6 +335,7 @@ automatically.`,
       name: "out",
       type: "string",
       placeholder: "PREFIX",
+      path: "prefix-out",
       required: true,
       describe:
         "output prefix for the .tokens, .tokens.id, .mask, .tokenizer.json and .template.txt",
@@ -331,6 +344,7 @@ automatically.`,
       name: "tokenizer",
       type: "string",
       placeholder: "PATH",
+      path: "file-in",
       required: true,
       describe: "the base model's tokenizer.json, reused verbatim",
     },

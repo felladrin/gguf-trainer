@@ -2,7 +2,7 @@
 
 Train a language model from scratch, in TypeScript, straight to GGUF.
 
-This one is for web developers: [Deno](https://deno.com) ships WebGPU natively, so the whole trainer is WGSL compute shaders (forward and backward), and the same code runs on AMD, Apple Silicon and NVIDIA.
+This one is for web developers: the whole trainer is WGSL compute shaders (forward and backward) on WebGPU, so the same code runs on AMD, Apple Silicon and NVIDIA. It runs on [Bun](https://bun.com).
 
 The weights live in a GGUF file from the first step to the last, so every checkpoint is already something [llama.cpp](https://github.com/ggml-org/llama.cpp) can load.
 
@@ -10,11 +10,13 @@ I trained [Minueza-3-95M-Base](https://huggingface.co/Felladrin/Minueza-3-95M-Ba
 
 ## Requirements
 
-**Deno 2.x.** No build step, no install step.
+Bun (CI uses 1.4.5), and one install step: `bun install`. Bun has no WebGPU of its own, so that step fetches it as a native addon: dawn.node, from the [`webgpu`](https://github.com/dawn-gpu/node-webgpu) npm package, built by the Dawn team. On Linux, dawn.node also needs the Vulkan loader. There's no build step.
+
+Looking for the version that runs on Deno? It's [v1.0.0](https://github.com/felladrin/gguf-trainer/releases/tag/v1.0.0), the code that trained Minueza-3.
 
 **A GPU adapter.** Every command that computes needs one, and there's no CPU fallback. If a CPU is all you have, check [If you only have a CPU](#if-you-only-have-a-cpu) below.
 
-Memory scales with `seq-len x batch`, which at real shapes means tens of GB. Three flags change that trade, all measured in [docs/performance.md](docs/performance.md):
+Memory scales with `seq-len x batch`, which at real shapes means tens of GB. Three flags change that trade, all measured on Deno (wgpu) before the move to Bun, in [docs/performance.md](docs/performance.md):
 
 | flag            | what it does                                                      | measured                                                   |
 | :-------------- | :---------------------------------------------------------------- | :--------------------------------------------------------- |
@@ -25,19 +27,37 @@ Memory scales with `seq-len x batch`, which at real shapes means tens of GB. Thr
 ## Quickstart
 
 ```sh
-deno run -A cli.ts demo     # trains a tiny model on the GPU, exports 3 GGUFs, verifies them
-deno run -A cli.ts help     # every command
+bun install         # the dependencies, including the native WebGPU addon
+bun cli.ts demo     # trains a tiny model on the GPU, exports 3 GGUFs, verifies them
+bun cli.ts help     # every command
 ```
 
 To continue training a published model, with [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) to fetch it:
 
 ```sh
 hf download Felladrin/Minueza-3-95M-Base --local-dir base/
-deno run -A cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
-deno run -A cli.ts pretrain --data your.tokens --out out/continued.gguf \
+bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
+bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
   --resume base/Minueza-3-95M-Base.F32.gguf \
   --hidden 640 --layers 12 --steps 5000 --seq-len 2048 --batch 8
 ```
+
+## Desktop app
+
+A window over the same CLI, with step-by-step guides for the common workflows (the recipes in [agents.md](agents.md)): check your setup, train a new model, continue training, fine-tune for chat, evaluate, and publish. Every step shows the exact command line it runs, and an "Advanced" list has a form for every command.
+
+To run it from a checkout, after the `bun install` above:
+
+```sh
+cd app
+bun install                          # the app's own dev dependencies, Electrobun and its types
+bunx electrobun dev                  # builds the app and opens its window
+bunx electrobun build --env=stable   # the packaged app, in app/build/stable-macos-arm64/
+```
+
+The first `bunx electrobun` downloads Electrobun's toolchain into `~/.hutch`. The build also writes a `.dmg` to `app/artifacts/`.
+
+Its limits, for now. It is verified on macOS arm64 only: the Linux and Windows builds are not verified yet. The packaged app is not signed with a Developer ID and not notarized; it has an ad-hoc signature only. The app does not train in its own process: each job is a CLI child process (`bun --no-install cli.ts <command> <flags>`), so a crash or an out-of-memory error ends that job and nothing else, and only one job that needs the GPU runs at a time.
 
 ## Base models to fine-tune
 
@@ -52,7 +72,7 @@ Verified against the Hugging Face API on 2026-08-25, smallest first. All Apache-
 | Model                                                                               | `--arch` | Params | Chat fine-tune | Good for                                                                                        |
 | :---------------------------------------------------------------------------------- | :------- | -----: | :------------- | :---------------------------------------------------------------------------------------------- |
 | [Minueza-3-95M-Base](https://huggingface.co/Felladrin/Minueza-3-95M-Base)           | `gemma3` |  94.7M | yes            | the fastest loop, and no conversion step (it ships as GGUF, with its optimizer state beside it) |
-| [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)                   | `llama`  |   135M | yes            | the best-trained tiny base, and the shape measured here at 424 tokens/s                         |
+| [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)                   | `llama`  |   135M | yes            | the best-trained tiny base, and the shape measured here at 424 tokens/s on Deno (wgpu)          |
 | [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) | `llama`  |   135M | yes            | same weights and vocab, already following turns, so SFT teaches a voice instead of the format   |
 | [LittleLamb](https://huggingface.co/MultiverseComputingCAI/LittleLamb)              | `qwen3`  |   293M | yes            | the small `qwen3` option, heavily trained for its size                                          |
 | [SmolLM2-360M](https://huggingface.co/HuggingFaceTB/SmolLM2-360M)                   | `llama`  |   362M | yes            | the step up when 135M stops improving, and still an overnight run                               |
@@ -65,7 +85,7 @@ What rules a model out, in the order worth checking. **Architecture** first, sin
 Checking one that's not listed takes a single command. Convert it with llama.cpp's `convert_hf_to_gguf.py`, then:
 
 ```sh
-deno run -A cli.ts inspect --model your-base.gguf --dump-tokenizer data/your-base.tokenizer.json
+bun cli.ts inspect --model your-base.gguf --dump-tokenizer data/your-base.tokenizer.json
 ```
 
 That prints the architecture, the exact `--resume` flags the checkpoint needs, and whether the vocab can drive `chat-corpus`.
@@ -89,7 +109,7 @@ That prints the architecture, the exact `--resume` flags the checkpoint needs, a
 | `demo`                        | the install check                                                                                                |
 | `style-seed`, `style-restyle` | optional: build a chat corpus rewritten in one author's voice (needs the [pi](https://pi.dev/) coding agent CLI) |
 
-Every command has `--help`, and `deno run -A cli.ts help --json` dumps the whole CLI as a schema.
+Every command has `--help`, and `bun cli.ts help --json` dumps the whole CLI as a schema.
 
 [agents.md](agents.md) is the full manual: the recipe for every workflow, the invariants that waste a run when broken, and what each failure message means. It's written for a coding agent, which happens to make it the fastest read for a person too.
 
@@ -107,7 +127,7 @@ Each architecture is a single file in `src/arch/` plus one line in the registry,
 - Muon (Newton-Schulz orthogonalized momentum) and AdamW, both GPU-resident, with MuonClip, muP init transfer and a WSD schedule.
 - The whole op set as WGSL, forward and backward, including flash-style and sliding-window attention and a fused cross-entropy.
 - Checkpoint resume through GGUF plus an optimizer-state sidecar, so a long run survives an interruption.
-- `deno task test` type-checks the tree, then runs finite-difference gradient checks on every op (with a negative control, so the harness is known to catch a wrong backward) and GPU-vs-reference parity on every kernel. [docs/correctness.md](docs/correctness.md) is what those checks are for.
+- `bun run test` type-checks the tree, then runs finite-difference gradient checks on every op (with a negative control, so the harness is known to catch a wrong backward) and GPU-vs-reference parity on every kernel. [docs/correctness.md](docs/correctness.md) is what those checks are for.
 
 ## Results
 
@@ -120,7 +140,7 @@ At 94.7M parameters on one consumer APU, the cohort above it on that board is tr
 ## Honest limits
 
 - **A model this size is a demonstration, not a product.** At 94.7M and 20.6 tokens per parameter it produces locally fluent text and can't hold a conversation: it doesn't carry facts across turns, and it will confabulate an answer to anything factual. The index above measures the trainer working, not a model you'd deploy.
-- **Single-digit to low-hundreds of millions of parameters.** At 94.7M on one APU it does 1588 tokens/s, so the published model's 1.95B tokens is about 14 days. A CUDA cluster is still a different league, and no flag here changes that.
+- **Single-digit to low-hundreds of millions of parameters.** At 94.7M on one APU it did 1588 tokens/s on Deno (wgpu), so the published model's 1.95B tokens is about 14 days. On the Strix Halo, the sustained rate on Bun with Dawn is not measured yet on an idle GPU. On an M1 Max (32 GB) with an idle GPU, the same shape ran 25 steps at 192 tokens/s on Deno (wgpu) and 181 on Bun (Dawn), but it needed 39278 MB of GPU memory, more than the machine has, so both runs were memory-bound and this is not a kernel comparison. A CUDA cluster is still a different league, and no flag here changes that.
 - **Training keeps float master weights and quantizes at export**, so you can't really train in Q4_0.
 - **Context hits a WebGPU buffer limit before compute becomes the problem**, and the buffer that binds is the logits tensor (`seq-len x vocab x 4` bytes), not attention. At a 32768 vocab, 8192 needs 1 GiB and works on an adapter that grants its full buffer size; one that falls back to the WebGPU default of 128 MiB stops at 1024. `--loss-chunk N` lifts that cap by streaming the readout and the loss in vocab chunks. Training and both eval commands take it.
 - **The GGUF output is structurally verified here**, but check it against `llama-cli` before trusting a specific build.
