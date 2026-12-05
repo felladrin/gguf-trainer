@@ -6,7 +6,7 @@
       "name": "gguf-trainer",
       "dependencies": {
         "@huggingface/jinja": "0.5.13",
-        "hyparquet": "1.33.2",
+        "hyparquet": "1.34.0",
         "webgpu": "0.6.2",
       },
       "devDependencies": {
@@ -148,7 +148,7 @@
 
     "dprint": ["dprint@0.66.1", "", { "optionalDependencies": { "@dprint/android-arm64": "0.66.1", "@dprint/android-x64": "0.66.1", "@dprint/darwin-arm64": "0.66.1", "@dprint/darwin-x64": "0.66.1", "@dprint/freebsd-arm64": "0.66.1", "@dprint/freebsd-x64": "0.66.1", "@dprint/linux-arm64-glibc": "0.66.1", "@dprint/linux-arm64-musl": "0.66.1", "@dprint/linux-loong64-glibc": "0.66.1", "@dprint/linux-loong64-musl": "0.66.1", "@dprint/linux-ppc64-glibc": "0.66.1", "@dprint/linux-ppc64-musl": "0.66.1", "@dprint/linux-riscv64-glibc": "0.66.1", "@dprint/linux-riscv64-musl": "0.66.1", "@dprint/linux-s390x-glibc": "0.66.1", "@dprint/linux-x64-glibc": "0.66.1", "@dprint/linux-x64-musl": "0.66.1", "@dprint/win32-arm64": "0.66.1", "@dprint/win32-x64": "0.66.1" }, "hasInstallScript": true, "bin": { "dprint": "bin.cjs" } }, "sha512-7jeiLvPfl16qeue6Tt2HmDgvyosH5XzZ6BVTRfNysydXFPTfzrjrrwXSY8aqBMdW6hGf0PDX4Gh7Cv1tcaitQg=="],
 
-    "hyparquet": ["hyparquet@1.33.2", "", {}, "sha512-ShBSTCzDKG+ruyf2LpZ8DkNjYSmMA/VoBiFBQKi3lpQbste0NFGQfrAobgtnqLA+k+WU9dnXYM0wtIxmuid5Cg=="],
+    "hyparquet": ["hyparquet@1.34.0", "", {}, "sha512-2LZjPgPbv4/rsqbGbhOzFKDSwM2SnvV9gBF99tmTU60wAp51vgq4V2tuUJvFFtUGp4z7zTVctX1i/Cw/2OsJaw=="],
 
     "ms": ["ms@2.1.3", "", {}, "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA=="],
 
