@@ -48,13 +48,31 @@ export function maskWindow(targetIds: number[], supervised: TokenSource, start: 
   return targetIds;
 }
 
+/**
+ * Last valid start of a training window in a stream of `length` tokens: a
+ * window reads inputs `start .. start+seqLen-1` and targets `start+1 ..
+ * start+seqLen`, so the valid starts are `0 .. length-seqLen-1`, inclusive.
+ * Negative means the stream holds no window at all.
+ */
+export function windowMaxStart(length: number, seqLen: number): number {
+  return length - seqLen - 1;
+}
+
+/** Draw a window start uniformly from `0 .. windowMaxStart(length, seqLen)`. */
+export function sampleWindowStart(length: number, seqLen: number, rng: () => number): number {
+  const maxStart = windowMaxStart(length, seqLen);
+  if (maxStart < 0) throw new Error("Not enough tokens for one training window");
+  return Math.floor(rng() * (maxStart + 1));
+}
+
 export function trainLM(model: LanguageModel, opts: TrainOpts): { step: number; loss: number }[] {
   const opt = opts.optimizer;
   const rng = opts.rng ?? Math.random;
   const logEvery = opts.logEvery ?? 20;
   const tokens = toTokenSource(opts.tokens);
-  const maxStart = tokens.length - opts.seqLen - 1;
-  if (maxStart <= 0) throw new Error("Not enough tokens for one training window");
+  if (windowMaxStart(tokens.length, opts.seqLen) < 0) {
+    throw new Error("Not enough tokens for one training window");
+  }
 
   const history: { step: number; loss: number }[] = [];
 
@@ -64,7 +82,7 @@ export function trainLM(model: LanguageModel, opts: TrainOpts): { step: number; 
     let lossSum = 0;
 
     for (let b = 0; b < opts.batchPerStep; b++) {
-      const start = Math.floor(rng() * maxStart);
+      const start = sampleWindowStart(tokens.length, opts.seqLen, rng);
       const inputIds = tokens.window(start, opts.seqLen);
       const targetIds = tokens.window(start + 1, opts.seqLen);
       if (opts.supervised) maskWindow(targetIds, opts.supervised, start + 1);
