@@ -270,8 +270,10 @@ fine-tune opened at loss 6.4 (`docs/correctness.md`). Repeated text is the sharp
 sentence repeated 400 times, and a model that cannot read its own context does not.
 
 For a qualitative read, `bash scripts/eval-completions.sh out/base.gguf` runs a fixed prompt battery
-through llama.cpp with a repetition penalty. A base model loops under `generate`'s pure greedy
-decoding and reads worse than it is; keep the battery and the preset fixed so checkpoints stay
+through llama.cpp with a repetition penalty. `generate` is greedy by default, but
+`--repeat-penalty 1.15` matches its `SAMPLE_PRESET` quality read (and `--temperature`, `--top-p`,
+`--top-k`, `--seed` enable reproducible host-side sampling). A base model can loop under bare
+greedy decoding and read worse than it is; keep the battery and preset fixed so checkpoints stay
 comparable.
 
 ### Publish
@@ -316,11 +318,11 @@ recipes above. It runs one job that needs the GPU at a time. Verified on macOS a
 | `qwen3`            | llama plus per-head QK-RMSNorm, head size free of the width    | Qwen3-0.6B, Qwen3-1.7B                         |
 
 Each one is a single file in `src/arch/` registered in `src/model/registry.ts`, and the CLI, the
-tests and the checkpoint loader all read that registry. Architecture-specific flags (`--window` is
-Gemma3's, `--heads` is llama's and qwen3's) are merged into `pretrain` and `finetune`; passing one
-that belongs to a different architecture is an error, not a silent no-op. When two architectures
-share a flag but disagree about its default, the merged help says so and `archs --json` has the
-per-architecture text.
+tests and the checkpoint loader all read that registry. Architecture-specific flags are merged into
+`pretrain` and `finetune`: `--window` is Gemma3-only, while `--heads` belongs to all three
+architectures. Passing a flag that belongs to a different architecture is an error, not a silent
+no-op. When two architectures share a flag but disagree about its default, the merged help says so
+and `archs --json` has the per-architecture text.
 
 A checkpoint records its own architecture, so `--resume` never needs `--arch`, and giving a
 conflicting one fails immediately. To reproduce a specific published shape, pass its dimensions

@@ -14,7 +14,7 @@ import { backward } from "../model/autograd.ts";
 import { sequenceLoss } from "../train/loss.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { LanguageModel } from "../model/arch.ts";
-import { maskWindow, type TrainOpts } from "../train/trainer.ts";
+import { maskWindow, sampleWindowStart, type TrainOpts, windowMaxStart } from "../train/trainer.ts";
 import { applyQKClip } from "../train/qk-clip.ts";
 import { toTokenSource } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
@@ -31,8 +31,9 @@ export async function trainLMGpu(
   const logEvery = opts.logEvery ?? 20;
   const params = model.params();
   const tokens = toTokenSource(opts.tokens);
-  const maxStart = tokens.length - opts.seqLen - 1;
-  if (maxStart <= 0) throw new Error("Not enough tokens for one training window");
+  if (windowMaxStart(tokens.length, opts.seqLen) < 0) {
+    throw new Error("Not enough tokens for one training window");
+  }
 
   const history: { step: number; loss: number }[] = [];
 
@@ -45,7 +46,7 @@ export async function trainLMGpu(
 
       const losses: Tensor[] = [];
       for (let b = 0; b < opts.batchPerStep; b++) {
-        const start = Math.floor(rng() * maxStart);
+        const start = sampleWindowStart(tokens.length, opts.seqLen, rng);
         const inputIds = tokens.window(start, opts.seqLen);
         const targetIds = tokens.window(start + 1, opts.seqLen);
         if (opts.supervised) maskWindow(targetIds, opts.supervised, start + 1);
@@ -183,14 +184,15 @@ export async function trainLMGpuResident(
   const rng = opts.rng ?? Math.random;
   const logEvery = opts.logEvery ?? 20;
   const tokens = toTokenSource(opts.tokens);
-  const maxStart = tokens.length - opts.seqLen - 1;
-  if (maxStart <= 0) throw new Error("Not enough tokens for one training window");
+  if (windowMaxStart(tokens.length, opts.seqLen) < 0) {
+    throw new Error("Not enough tokens for one training window");
+  }
 
   // WSD decay-phase injection (all optional; off -> no behavior/rng change).
   const inject = opts.injectSource;
   const injectFrac = opts.injectFrac ?? 0;
   const injectFrom = opts.injectFromStep ?? 0;
-  const injectMaxStart = inject ? inject.length - opts.seqLen - 1 : 0;
+  const injectMaxStart = inject ? windowMaxStart(inject.length, opts.seqLen) : -1;
 
   const history: { step: number; loss: number }[] = [];
   let lastCheckpointAt = performance.now();
@@ -216,9 +218,9 @@ export async function trainLMGpuResident(
         // Draw the inject decision (extra rng()) ONLY while injection is active,
         // so with injection off the rng stream is unchanged (parity preserved).
         const useInject = inject !== undefined && step >= injectFrom && injectFrac > 0 &&
-          injectMaxStart > 0 && rng() < injectFrac;
+          injectMaxStart >= 0 && rng() < injectFrac;
         const src = useInject ? inject! : tokens;
-        const start = Math.floor(rng() * (useInject ? injectMaxStart : maxStart));
+        const start = sampleWindowStart(src.length, opts.seqLen, rng);
         const inputIds = src.window(start, opts.seqLen);
         const targetIds = src.window(start + 1, opts.seqLen);
         if (opts.supervised && !useInject) maskWindow(targetIds, opts.supervised, start + 1);

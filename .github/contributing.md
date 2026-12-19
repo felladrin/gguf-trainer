@@ -26,10 +26,11 @@ Thanks for helping build a from-scratch, GGUF-native LLM trainer in TypeScript.
 ## The dev loop
 
 ```sh
-bun install    # once, and again after package.json changes
-bun run test   # type-check, then every test file
-bun run fmt    # dprint
-bun run lint   # oxlint
+bun install         # once, and again after package.json changes
+bun run test        # type-check, then every test file
+bun run fmt         # dprint
+bun run fmt:check   # what CI runs
+bun run lint        # oxlint
 ```
 
 The GPU suites need a GPU adapter. Without one they print SKIP, and `GGUF_TRAINER_REQUIRE_GPU=1`

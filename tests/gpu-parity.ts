@@ -2118,7 +2118,7 @@ async function loraModelParity(gpu: WebGPUBackend) {
     const refLoss = crossEntropy(ref.forward(ids), targets);
     backward(refLoss, 1);
     const refGrads = hc.groups.aux.map((p) => p.grad.slice());
-    clearLora();
+    clearLora(ref);
 
     const model = arch.build(cfg, mulberry32(5));
     const h = applyLora(model, 4, 8, mulberry32(99));
@@ -2197,7 +2197,7 @@ async function loraModelParity(gpu: WebGPUBackend) {
       console.log(`    MISMATCH ${name} merge/unmerge drift ${drift}`);
       ok = false;
     }
-    clearLora();
+    clearLora(model);
 
     if (!ok) failures++;
     console.log(
