@@ -104,6 +104,8 @@ const samplingOpts = { temperature: 1, topK: 4, seed: 7 };
 const sampledA = await greedyComplete(loopy, null, [0], 12, [], samplingOpts);
 const sampledB = await greedyComplete(loopy, null, [0], 12, [], samplingOpts);
 ok(sampledA.join() === sampledB.join(), "the same seed reproduces the sampled ids");
+const sampledC = await greedyComplete(loopy, null, [0], 12, [], { ...samplingOpts, seed: 8 });
+ok(sampledC.join() !== sampledA.join(), "a different seed gives different ids");
 ok(
   sampledA.slice(1).join() !== bare.slice(1).join(),
   "a positive temperature actually samples instead of repeating bare greedy",
@@ -127,22 +129,24 @@ const generate = (...args: string[]) => {
   ]);
   return { code: r.exitCode, err: r.stderr.toString() };
 };
+// Each row asserts the validation text, not only the flag name: on a build
+// without these flags, "unknown flag --top-p" names the flag too.
 for (
-  const [args, flag] of [
-    [["--temperature", "-1"], "--temperature"],
-    [["--temperature", "1", "--top-p", "0"], "--top-p"],
-    [["--temperature", "1", "--top-k", "1.5"], "--top-k"],
-    [["--repeat-penalty", "0"], "--repeat-penalty"],
-    [["--temperature", "1", "--seed", "0.5"], "--seed"],
-    [["--top-k", "40"], "--top-k"],
-    [["--top-p", "0.9"], "--top-p"],
-    [["--seed", "7"], "--seed"],
+  const [args, want] of [
+    [["--temperature", "-1"], "--temperature must be >= 0"],
+    [["--temperature", "1", "--top-p", "0"], "--top-p must be in (0, 1]"],
+    [["--temperature", "1", "--top-k", "1.5"], "--top-k must be a non-negative integer"],
+    [["--repeat-penalty", "0"], "--repeat-penalty must be greater than zero"],
+    [["--temperature", "1", "--seed", "0.5"], "--seed must be an integer"],
+    [["--top-k", "40"], "--top-k only applies when sampling"],
+    [["--top-p", "0.9"], "--top-p only applies when sampling"],
+    [["--seed", "7"], "--seed only applies when sampling"],
   ] as const
 ) {
   const r = generate(...args);
   ok(
-    r.code === 1 && r.err.includes(flag),
-    `generate ${args.join(" ")} exits 1 naming ${flag}, got ${r.code}: ${r.err.trim()}`,
+    r.code === 1 && r.err.includes(want),
+    `generate ${args.join(" ")} exits 1 with "${want}", got ${r.code}: ${r.err.trim()}`,
   );
 }
 

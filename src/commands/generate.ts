@@ -59,9 +59,11 @@ async function run(v: Values) {
     const samplingRequested = ["temperature", "top-p", "top-k", "repeat-penalty", "seed"]
       .some((name) => v.given(name));
     if (samplingRequested) {
+      // The sampler settings and the seed only when something is drawn.
+      const drawn = temperature > 0 ? ` top-p=${topP} top-k=${topK} seed=${seed}` : "";
       console.error(
-        `generate: temperature=${temperature} top-p=${topP} top-k=${topK} ` +
-          `repeat-penalty=${repeatPenalty} repeat-last-n=${SAMPLE_PRESET.repeatLastN} seed=${seed}`,
+        `generate: temperature=${temperature}${drawn} repeat-penalty=${repeatPenalty} ` +
+          `repeat-last-n=${SAMPLE_PRESET.repeatLastN}`,
       );
     }
     const ids = await greedyComplete(model, gpu, promptIds, maxNew, stop, {
@@ -89,8 +91,8 @@ every time. That is what you want from a smoke test.
 
 For a quality read, pass --repeat-penalty 1.15 (the SAMPLE_PRESET used by
 scripts/eval-completions.sh); add --temperature, --top-p, --top-k and --seed for host-side
-sampling. When sampling controls are supplied, the settings and seed are echoed on stderr so a
-sample can be reproduced. A small base model can still loop without a repetition penalty.
+sampling. When any of these is passed, the settings are echoed on stderr, with the seed when
+sampling, so a sample can be reproduced. A small base model can still loop without a repetition penalty.
 There is no KV cache: every token re-forwards the trailing window.`,
   examples: [
     'generate --model model.gguf --prompt "Once upon a time, there was a little"',
@@ -131,7 +133,7 @@ There is no KV cache: every token re-forwards the trailing window.`,
       type: "number",
       default: 1,
       describe:
-        "nucleus probability mass to sample from; 1 disables top-p; needs --temperature above 0",
+        "nucleus probability mass to sample from, taken after the temperature; 1 disables top-p; needs --temperature above 0",
     },
     {
       name: "top-k",
