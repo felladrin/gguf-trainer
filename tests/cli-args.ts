@@ -121,6 +121,20 @@ check(
   parse(cmd, ["--steps", "-5"]).num("steps") === -5,
 );
 check(
+  "--lr -.5 is a negative number value, not a flag",
+  parse(cmd, ["--lr", "-.5"]).num("lr") === -0.5,
+);
+// A value on the negated form is a double negative: refuse it rather than
+// guess whether --no-recompute=false means on or off.
+check(
+  "--no-recompute=false names the flag",
+  expectUsageError(["--no-recompute=false"], "--no-recompute takes no value"),
+);
+check(
+  "--no-recompute=true names the flag",
+  expectUsageError(["--no-recompute=true"], "--no-recompute takes no value"),
+);
+check(
   "--steps=abc still names --steps",
   expectUsageError(["--steps=abc"], '--steps expects a number, got "abc"'),
 );

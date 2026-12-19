@@ -221,7 +221,10 @@ export function parse(cmd: Command, argv: string[]): Values {
 
     if (flag.type === "boolean") {
       let value: boolean;
-      if (inline === undefined) {
+      if (negated && inline !== undefined) {
+        // --no-x=false is a double negative: refuse it rather than guess.
+        throw new UsageError(`--no-${flag.name} takes no value, got "${inline}"`);
+      } else if (inline === undefined) {
         value = true;
       } else if (inline === "true" || inline === "1") {
         value = true;
@@ -244,8 +247,8 @@ export function parse(cmd: Command, argv: string[]): Values {
       if (next === undefined) throw new UsageError(`--${flag.name} needs a value`);
       // A flag-like next token is the next flag, not this flag's value:
       // taking it would swallow the flag and leave its own value stray.
-      // A negative number (single dash, digit after) is a value, not a flag.
-      if (next.length > 1 && next.startsWith("-") && !/^-\d/.test(next)) {
+      // A negative number (-5, -.5) is a value, not a flag.
+      if (next.length > 1 && next.startsWith("-") && !/^-\.?\d/.test(next)) {
         throw new UsageError(`--${flag.name} needs a value, got the flag ${next}`);
       }
       raw = next;
