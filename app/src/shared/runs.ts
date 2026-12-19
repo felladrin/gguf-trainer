@@ -75,8 +75,9 @@ export function resumeArgv(
 
 /**
  * Form values that rebuild a stored argv, for "Edit and run". The inverse of
- * buildArgv for every argv buildArgv can produce. A flag the command does not
- * have is an error, not a silently dropped value.
+ * buildArgv for every argv buildArgv can produce, plus the chat box's inline
+ * `--prompt=<text>`. A flag the command does not have is an error, not a
+ * silently dropped value.
  */
 export function argvToValues(command: CliCommand, argv: string[]): FormValues {
   const byName = new Map(command.flags.map((f) => [f.name, f]));
@@ -84,18 +85,29 @@ export function argvToValues(command: CliCommand, argv: string[]): FormValues {
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (!token.startsWith("--")) throw new Error(`unexpected argument "${token}" in a stored argv`);
-    const name = token.slice(2);
+    // `--name=value` (the chat box stores its prompt inline): the value is
+    // everything after the first "=", which may itself contain "=".
+    const eq = token.indexOf("=");
+    const name = eq < 0 ? token.slice(2) : token.slice(2, eq);
+    const inline = eq < 0 ? undefined : token.slice(eq + 1);
     const flag = byName.get(name);
+    const negated = name.startsWith("no-") ? byName.get(name.slice(3)) : undefined;
+    if (inline !== undefined && (flag ?? negated)?.type === "boolean") {
+      throw new Error(`--${name} takes no inline value in a stored argv, got "${token}"`);
+    }
     if (flag?.type === "boolean") {
       values[name] = true;
       continue;
     }
-    const negated = name.startsWith("no-") ? byName.get(name.slice(3)) : undefined;
     if (negated?.type === "boolean") {
       values[negated.name] = false;
       continue;
     }
     if (!flag) throw new Error(`${command.name} has no flag --${name}`);
+    if (inline !== undefined) {
+      values[name] = inline;
+      continue;
+    }
     if (i + 1 >= argv.length) throw new Error(`--${name} has no value in the stored argv`);
     values[name] = argv[++i];
   }
