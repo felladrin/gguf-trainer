@@ -3,8 +3,10 @@
 // `start .. start+seqLen-1` and targets `start+1 .. start+seqLen`, so the valid
 // starts are `0 .. length-seqLen-1`, inclusive: the last one covers the
 // corpus's final token as a target. Run:  bun tests/window-sampling.ts
+import { gemma3 } from "../src/arch/gemma3.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
-import { sampleWindowStart, windowMaxStart } from "../src/train/trainer.ts";
+import { Muon } from "../src/train/muon.ts";
+import { sampleWindowStart, trainLM, windowMaxStart } from "../src/train/trainer.ts";
 
 function ok(cond: boolean, msg: string): void {
   if (!cond) throw new Error(msg);
@@ -52,5 +54,27 @@ for (let i = 0; i < 2000; i++) {
 }
 eq(seen.size, 8, "every valid start 0..7 drawn");
 ok(seen.has(7), "the last valid start is drawn");
+
+// The training loop's own guard, not only the helper: a corpus of exactly
+// seqLen + 1 tokens trains (on the host reference path, no GPU).
+{
+  const cfg = gemma3.tinyConfig(16);
+  const model = gemma3.build(cfg, mulberry32(1));
+  const g = model.paramGroups();
+  const seqLen = 4;
+  const history = trainLM(model, {
+    tokens: Array.from({ length: seqLen + 1 }, (_, i) => i % 16),
+    seqLen,
+    steps: 1,
+    batchPerStep: 1,
+    optimizer: new Muon(g.muon, g.aux, { lr: 0.01, momentum: 0.95, aux: { lr: 1e-3 } }),
+    logEvery: 100,
+    rng: mulberry32(3),
+  });
+  ok(
+    history.length === 1 && Number.isFinite(history[0].loss),
+    "trainLM trains on a one-window corpus",
+  );
+}
 
 console.log("window-sampling: all assertions passed");
