@@ -316,11 +316,11 @@ recipes above. It runs one job that needs the GPU at a time. Verified on macOS a
 | `qwen3`            | llama plus per-head QK-RMSNorm, head size free of the width    | Qwen3-0.6B, Qwen3-1.7B                         |
 
 Each one is a single file in `src/arch/` registered in `src/model/registry.ts`, and the CLI, the
-tests and the checkpoint loader all read that registry. Architecture-specific flags (`--window` is
-Gemma3's, `--heads` is llama's and qwen3's) are merged into `pretrain` and `finetune`; passing one
-that belongs to a different architecture is an error, not a silent no-op. When two architectures
-share a flag but disagree about its default, the merged help says so and `archs --json` has the
-per-architecture text.
+tests and the checkpoint loader all read that registry. Architecture-specific flags are merged into
+`pretrain` and `finetune`: `--window` is Gemma3-only, while `--heads` belongs to all three
+architectures. Passing a flag that belongs to a different architecture is an error, not a silent
+no-op. When two architectures share a flag but disagree about its default, the merged help says so
+and `archs --json` has the per-architecture text.
 
 A checkpoint records its own architecture, so `--resume` never needs `--arch`, and giving a
 conflicting one fails immediately. To reproduce a specific published shape, pass its dimensions

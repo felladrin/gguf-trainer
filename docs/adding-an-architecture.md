@@ -4,8 +4,10 @@ One file in `src/arch/`, one line in `src/model/registry.ts`. Nothing else in th
 change: the CLI flags, the `archs` listing, the tests, the checkpoint loader and the resume logic
 all read the registry.
 
-Read `src/arch/llama.ts` first. It is the smallest complete example, under 400 lines, and most of
-that is the config and the GGUF names.
+Read `src/arch/llama.ts` first. It is the plainest of the three (pre-norm GQA, SwiGLU, one RoPE
+base, full attention), and the other two read as additions to it: qwen3 adds QK-norm, and gemma3
+adds QK-norm, sandwich norms, GeGLU, an embedding scale, sliding windows and a second RoPE base
+for them. Most of the file is the config and the GGUF names.
 
 Then diff it against `src/arch/qwen3.ts`, which was written by following the recipe below. Qwen3 is
 llama plus one thing (per-head QK-RMSNorm before RoPE), and the diff between the two files is
