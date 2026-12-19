@@ -245,10 +245,11 @@ export function parse(cmd: Command, argv: string[]): Values {
     } else {
       const next = argv[i + 1];
       if (next === undefined) throw new UsageError(`--${flag.name} needs a value`);
-      // A flag-like next token is the next flag, not this flag's value:
-      // taking it would swallow the flag and leave its own value stray.
-      // A negative number (-5, -.5) is a value, not a flag.
-      if (next.length > 1 && next.startsWith("-") && !/^-\.?\d/.test(next)) {
+      // The next flag is not this flag's value: taking it would swallow the
+      // flag and leave its own value stray. Only `--x` and a declared alias
+      // (`-o`) are flags; any other dash is a value ("- a list", -5).
+      const isAlias = next.length === 2 && next[0] === "-" && byAlias.has(next[1]);
+      if (next.startsWith("--") || isAlias) {
         throw new UsageError(`--${flag.name} needs a value, got the flag ${next}`);
       }
       raw = next;

@@ -120,6 +120,29 @@ check(
   "--steps -5 is a negative number value, not a flag",
   parse(cmd, ["--steps", "-5"]).num("steps") === -5,
 );
+// Only a `--` token or a declared single-letter alias is the next flag: any
+// other value may start with a dash (a chat prompt that opens a list or an
+// arrow, a negative number).
+check(
+  '--name "- a list" is a value',
+  parse(cmd, ["--name", "- a list"]).str("name") === "- a list",
+);
+check(
+  '--name "-> arrow" is a value',
+  parse(cmd, ["--name", "-> arrow"]).str("name") === "-> arrow",
+);
+check(
+  "--name -x is a value: x is no alias",
+  parse(cmd, ["--name", "-x"]).str("name") === "-x",
+);
+check(
+  "--name -o names --name: -o is --out's alias",
+  expectUsageError(["--name", "-o"], "--name needs a value, got the flag -o"),
+);
+check(
+  "--name --steps names --name",
+  expectUsageError(["--name", "--steps"], "--name needs a value, got the flag --steps"),
+);
 check(
   "--lr -.5 is a negative number value, not a flag",
   parse(cmd, ["--lr", "-.5"]).num("lr") === -0.5,
@@ -247,6 +270,30 @@ for (const [args, want] of cliCases) {
       "bun cli.ts finetune reads only flags finetune declares",
       !r.err.includes("no declared flag") &&
         (r.err.includes("no sibling tokenizer") || r.err.includes("no GPU adapter found")),
+      `code=${r.code} err=${r.err.trim().split("\n").at(-1)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The other direction: `pretrain` must get past the reads of finetune's
+// --mask and --template. A missing corpus stops it before any GPU is asked for.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-cli-args-"));
+  try {
+    const r = cli(
+      "pretrain",
+      "--data",
+      path.join(dir, "corpus.tokens"),
+      "--out",
+      path.join(dir, "out.gguf"),
+      "--steps",
+      "10",
+    );
+    check(
+      "bun cli.ts pretrain reads only flags pretrain declares",
+      !r.err.includes("no declared flag") && r.err.includes("no sibling tokenizer"),
       `code=${r.code} err=${r.err.trim().split("\n").at(-1)}`,
     );
   } finally {

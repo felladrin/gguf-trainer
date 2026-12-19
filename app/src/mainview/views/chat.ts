@@ -103,7 +103,8 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
       return;
     }
     error.textContent = "";
-    const argv = ["--model", model, "--prompt", text, "--completion-only"];
+    // Inline, so a prompt that starts with "--" stays the prompt.
+    const argv = ["--model", model, `--prompt=${text}`, "--completion-only"];
     if (max.value.trim() !== maxDefault) argv.push("--max-tokens", max.value.trim());
     const { id } = await rpc.request.startJob({ command: "generate", argv });
     turns.push({ prompt: text, jobId: id, output: null, error: null });
