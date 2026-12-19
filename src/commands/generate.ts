@@ -130,13 +130,15 @@ There is no KV cache: every token re-forwards the trailing window.`,
       name: "top-p",
       type: "number",
       default: 1,
-      describe: "nucleus probability mass to sample from; 1 disables top-p",
+      describe:
+        "nucleus probability mass to sample from; 1 disables top-p; needs --temperature above 0",
     },
     {
       name: "top-k",
       type: "number",
       default: 0,
-      describe: "number of highest-logit tokens to sample from; 0 disables top-k",
+      describe:
+        "number of highest-logit tokens to sample from; 0 disables top-k; needs --temperature above 0",
     },
     {
       name: "repeat-penalty",
@@ -149,7 +151,8 @@ There is no KV cache: every token re-forwards the trailing window.`,
       name: "seed",
       type: "number",
       default: 42,
-      describe: "host-side sampling seed; the same model, prompt and flags reproduce output",
+      describe:
+        "host-side sampling seed; the same model, prompt and flags reproduce output; needs --temperature above 0",
     },
     {
       name: "completion-only",
