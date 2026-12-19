@@ -7,10 +7,15 @@
 // `--recompute` / `--steps` / `--out` / `--vocab` shapes.
 //
 // Run:  bun tests/cli-args.ts
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { gemma3 } from "../src/arch/gemma3.ts";
 import { type Command, parse, UsageError, Values } from "../src/cli/args.ts";
+import { mulberry32 } from "../src/model/autograd.ts";
+import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -189,6 +194,50 @@ for (const [args, want] of cliCases) {
     r.code === 1 && r.err.includes("--data is required") && !r.err.includes("recompute"),
     `code=${r.code} err=${r.err.trim()}`,
   );
+}
+
+// `pretrain` and `finetune` share one run function, and each declares flags the
+// other does not (`--mask` is finetune's, `--inject` is pretrain's). A read of
+// the other mode's flag now throws, so run `finetune` on a real checkpoint far
+// enough to pass every flag read: it must stop on the missing corpus files (or
+// on the missing GPU, on a machine with none), never on an undeclared name.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-cli-args-"));
+  try {
+    const tok = new BPETokenizer();
+    tok.train("the quick brown fox jumps over the lazy dog. ".repeat(50), 300);
+    const cfg = gemma3.tinyConfig(tok.vocabSize);
+    const base = path.join(dir, "base.gguf");
+    fs.writeFileSync(
+      base,
+      gemma3.exportGGUF(gemma3.build(cfg, mulberry32(1)), tok.export(), cfg, { quant: "f32" })
+        .build(),
+    );
+    const at = (name: string) => path.join(dir, name);
+    const r = cli(
+      "finetune",
+      "--resume",
+      base,
+      "--data",
+      at("chat.tokens"),
+      "--mask",
+      at("chat.mask"),
+      "--template",
+      at("chat.template.txt"),
+      "--out",
+      at("out.gguf"),
+      "--steps",
+      "10",
+    );
+    check(
+      "bun cli.ts finetune reads only flags finetune declares",
+      !r.err.includes("no declared flag") &&
+        (r.err.includes("no sibling tokenizer") || r.err.includes("no GPU adapter found")),
+      `code=${r.code} err=${r.err.trim().split("\n").at(-1)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log(failures === 0 ? "cli-args: all checks passed" : `\n=== ${failures} FAILURES ===`);

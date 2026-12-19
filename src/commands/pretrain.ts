@@ -372,9 +372,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     get: (k: string): string | undefined =>
       ({
         exportQuants: v.opt("export-quants"),
-        inject: v.opt("inject"),
-        injectFrac: v.has("inject-fraction") ? String(v.num("inject-fraction")) : undefined,
-        injectFrom: v.has("inject-from-step") ? String(v.num("inject-from-step")) : undefined,
+        // The --inject flags are pretrain's: finetune does not declare them.
+        inject: mode === "pretrain" ? v.opt("inject") : undefined,
+        injectFrac: mode === "pretrain" && v.has("inject-fraction")
+          ? String(v.num("inject-fraction"))
+          : undefined,
+        injectFrom: mode === "pretrain" && v.has("inject-from-step")
+          ? String(v.num("inject-from-step"))
+          : undefined,
         ckpt: v.has("checkpoint-every") ? String(v.num("checkpoint-every")) : undefined,
         mask: maskPath,
         template: templatePath,
