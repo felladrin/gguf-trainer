@@ -1,21 +1,38 @@
 // `generate`: complete a prompt with the trainer's own forward pass.
 //
 // This exists to answer "did the training actually produce a model" without
-// leaving the repo. It is greedy and has no KV cache, so it re-forwards the
-// whole window per token: fine for a 60-token smoke test, useless for serving.
-// Real generation is llama.cpp's job, on an exported GGUF.
+// leaving the repo. It is greedy by default, with optional host-side sampling,
+// and has no KV cache, so it re-forwards the whole window per token: fine for a
+// 60-token smoke test, useless for serving. Real generation is llama.cpp's job,
+// on an exported GGUF.
 
 import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
-import { greedyComplete } from "../eval/generate.ts";
+import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { freezeForScoring } from "../train/loss.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { Command, Values } from "../cli/args.ts";
-import { unreadable } from "../cli/args.ts";
+import { unreadable, UsageError } from "../cli/args.ts";
 
 async function run(v: Values) {
   const path = v.str("model");
   const prompt = v.str("prompt");
   const maxNew = v.num("max-tokens");
+  const temperature = v.num("temperature");
+  const topP = v.num("top-p");
+  const topK = v.num("top-k");
+  const repeatPenalty = v.num("repeat-penalty");
+  const seed = v.num("seed");
+  if (temperature < 0) throw new UsageError(`--temperature must be >= 0, got ${temperature}`);
+  if (topP <= 0 || topP > 1) {
+    throw new UsageError(`--top-p must be in (0, 1], got ${topP}`);
+  }
+  if (topK < 0 || !Number.isInteger(topK)) {
+    throw new UsageError(`--top-k must be a non-negative integer, got ${topK}`);
+  }
+  if (repeatPenalty <= 0) {
+    throw new UsageError(`--repeat-penalty must be greater than zero, got ${repeatPenalty}`);
+  }
+  if (!Number.isInteger(seed)) throw new UsageError(`--seed must be an integer, got ${seed}`);
   const { model, tokenizer } = await loadModelFromGGUFFile(path).catch(
     unreadable(`cannot read ${path}`),
   );
@@ -33,7 +50,22 @@ async function run(v: Values) {
   try {
     const promptIds = tokenizer.encode(prompt);
     const stop = [tokenizer.eosId];
-    const ids = await greedyComplete(model, gpu, promptIds, maxNew, stop);
+    const samplingRequested = ["temperature", "top-p", "top-k", "repeat-penalty", "seed"]
+      .some((name) => v.given(name));
+    if (samplingRequested) {
+      console.error(
+        `generate: temperature=${temperature} top-p=${topP} top-k=${topK} ` +
+          `repeat-penalty=${repeatPenalty} repeat-last-n=${SAMPLE_PRESET.repeatLastN} seed=${seed}`,
+      );
+    }
+    const ids = await greedyComplete(model, gpu, promptIds, maxNew, stop, {
+      repeatPenalty,
+      repeatLastN: SAMPLE_PRESET.repeatLastN,
+      temperature,
+      topP,
+      topK,
+      seed,
+    });
     const completion = tokenizer.decode(ids.slice(promptIds.length));
     console.log(v.bool("completion-only") ? completion : prompt + completion);
   } finally {
@@ -45,17 +77,20 @@ export const generateCommand: Command = {
   name: "generate",
   group: "ship a model",
   gpu: true,
-  summary: "Greedy-complete a prompt with a checkpoint, without llama.cpp.",
-  details: `Greedy decoding only, which makes it reproducible: same model, same prompt, same
-output, every time. That is what you want from a smoke test.
+  summary: "Complete a prompt with a checkpoint, without llama.cpp.",
+  details: `Default decoding is greedy and reproducible: same model, same prompt, same output,
+every time. That is what you want from a smoke test.
 
-A small base model loops without a repetition penalty, and this command has no sampler at
-all, so expect repetition here even from a healthy checkpoint. Judge coherence over the
-first sentence or two; for readable output, export the model and run llama.cpp with a
-repetition penalty.`,
+For a quality read, pass --repeat-penalty 1.15 (the SAMPLE_PRESET used by
+scripts/eval-completions.sh); add --temperature, --top-p, --top-k and --seed for host-side
+sampling. When sampling controls are supplied, the settings and seed are echoed on stderr so a
+sample can be reproduced. A small base model can still loop without a repetition penalty.
+There is no KV cache: every token re-forwards the trailing window.`,
   examples: [
     'generate --model model.gguf --prompt "Once upon a time, there was a little"',
     'generate --model model.gguf --prompt "The capital of France is" --max-tokens 40',
+    'generate --model model.gguf --prompt "Once upon a time" --temperature 0.7 --top-p 0.9 ' +
+    "--top-k 40 --repeat-penalty 1.15 --seed 42",
   ],
   flags: [
     {
@@ -78,6 +113,37 @@ repetition penalty.`,
       type: "number",
       default: 60,
       describe: "how many tokens to generate before stopping",
+    },
+    {
+      name: "temperature",
+      type: "number",
+      default: 0,
+      describe: "sampling temperature; 0 keeps greedy decoding",
+    },
+    {
+      name: "top-p",
+      type: "number",
+      default: 1,
+      describe: "nucleus probability mass to sample from; 1 disables top-p",
+    },
+    {
+      name: "top-k",
+      type: "number",
+      default: 0,
+      describe: "number of highest-logit tokens to sample from; 0 disables top-k",
+    },
+    {
+      name: "repeat-penalty",
+      type: "number",
+      default: 1,
+      describe:
+        "repetition penalty over the last 128 tokens; 1.15 matches SAMPLE_PRESET (1 = disabled)",
+    },
+    {
+      name: "seed",
+      type: "number",
+      default: 42,
+      describe: "host-side sampling seed; the same model, prompt and flags reproduce output",
     },
     {
       name: "completion-only",

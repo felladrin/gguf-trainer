@@ -16,7 +16,8 @@
 #   SAMPLER="--temp 0.7 --top-p 0.85 --top-k 30" bash scripts/eval-completions.sh m.gguf
 #
 # The CLI's own `generate` is the no-dependency version of this: one prompt,
-# greedy, no sampler. Use that for a smoke test and this for a quality read.
+# greedy by default, with `--repeat-penalty 1.15` matching SAMPLE_PRESET and
+# optional seeded sampling. Use that for a smoke test and this for a quality read.
 #
 # Requires llama-completion (llama.cpp) on PATH; override with
 #   LLAMA_COMPLETION=/path/to/llama-completion

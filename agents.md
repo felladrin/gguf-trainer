@@ -270,8 +270,10 @@ fine-tune opened at loss 6.4 (`docs/correctness.md`). Repeated text is the sharp
 sentence repeated 400 times, and a model that cannot read its own context does not.
 
 For a qualitative read, `bash scripts/eval-completions.sh out/base.gguf` runs a fixed prompt battery
-through llama.cpp with a repetition penalty. A base model loops under `generate`'s pure greedy
-decoding and reads worse than it is; keep the battery and the preset fixed so checkpoints stay
+through llama.cpp with a repetition penalty. `generate` is greedy by default, but
+`--repeat-penalty 1.15` matches its `SAMPLE_PRESET` quality read (and `--temperature`, `--top-p`,
+`--top-k`, `--seed` enable reproducible host-side sampling). A base model can loop under bare
+greedy decoding and read worse than it is; keep the battery and preset fixed so checkpoints stay
 comparable.
 
 ### Publish
