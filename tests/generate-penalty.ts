@@ -10,6 +10,8 @@ import {
   sampleToken,
 } from "../src/eval/generate.ts";
 import type { LanguageModel } from "../src/model/arch.ts";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 function ok(cond: boolean, msg: string): void {
   if (!cond) throw new Error(msg);
@@ -106,5 +108,42 @@ ok(
   sampledA.slice(1).join() !== bare.slice(1).join(),
   "a positive temperature actually samples instead of repeating bare greedy",
 );
+
+// The command refuses bad sampling flags before it loads the model or asks for
+// a GPU, so package.json stands in for the checkpoint. A sampler flag at the
+// default temperature 0 would be accepted and ignored, so it is refused too.
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const generate = (...args: string[]) => {
+  const r = Bun.spawnSync([
+    process.execPath,
+    "--no-install",
+    path.join(root, "cli.ts"),
+    "generate",
+    "--model",
+    path.join(root, "package.json"),
+    "--prompt",
+    "hi",
+    ...args,
+  ]);
+  return { code: r.exitCode, err: r.stderr.toString() };
+};
+for (
+  const [args, flag] of [
+    [["--temperature", "-1"], "--temperature"],
+    [["--temperature", "1", "--top-p", "0"], "--top-p"],
+    [["--temperature", "1", "--top-k", "1.5"], "--top-k"],
+    [["--repeat-penalty", "0"], "--repeat-penalty"],
+    [["--temperature", "1", "--seed", "0.5"], "--seed"],
+    [["--top-k", "40"], "--top-k"],
+    [["--top-p", "0.9"], "--top-p"],
+    [["--seed", "7"], "--seed"],
+  ] as const
+) {
+  const r = generate(...args);
+  ok(
+    r.code === 1 && r.err.includes(flag),
+    `generate ${args.join(" ")} exits 1 naming ${flag}, got ${r.code}: ${r.err.trim()}`,
+  );
+}
 
 console.log("generate-penalty: all checks passed");

@@ -33,6 +33,12 @@ async function run(v: Values) {
     throw new UsageError(`--repeat-penalty must be greater than zero, got ${repeatPenalty}`);
   }
   if (!Number.isInteger(seed)) throw new UsageError(`--seed must be an integer, got ${seed}`);
+  // Greedy decoding draws nothing, so these would be accepted and ignored.
+  for (const name of ["top-p", "top-k", "seed"]) {
+    if (temperature === 0 && v.given(name)) {
+      throw new UsageError(`--${name} only applies when sampling: pass --temperature above 0`);
+    }
+  }
   const { model, tokenizer } = await loadModelFromGGUFFile(path).catch(
     unreadable(`cannot read ${path}`),
   );
