@@ -101,7 +101,7 @@ That prints the architecture, the exact `--resume` flags the checkpoint needs, a
 | `finetune`                    | fine-tune on chat data, supervising only the assistant turns                                                     |
 | `eval-loss`                   | held-out validation loss on fixed windows                                                                        |
 | `eval-choice`                 | ARC-Challenge / ARC-Easy / HellaSwag / PIQA / perplexity                                                         |
-| `generate`                    | greedy completion without llama.cpp                                                                              |
+| `generate`                    | completion without llama.cpp, greedy by default with optional seeded sampling                                    |
 | `inspect`                     | a GGUF's metadata, shape, and the flags needed to resume it                                                      |
 | `export`                      | re-export under a release name, with quants                                                                      |
 | `archs`                       | list the architectures this build can train                                                                      |
