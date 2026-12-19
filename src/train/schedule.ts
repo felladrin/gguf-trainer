@@ -31,6 +31,7 @@ export function wsdSchedule(opts: WSDOpts): (step: number) => number {
       const frac = (step - cooldownStart + 1) / cooldown; // (0,1] across cooldown
       return 1 - (1 - minScale) * frac;
     }
-    return minScale; // past the schedule: the post-schedule floor (a zero-length cooldown drops here directly)
+    // Past the schedule: the post-schedule floor. A zero-length cooldown lands here directly.
+    return minScale;
   };
 }
