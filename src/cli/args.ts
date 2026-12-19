@@ -69,11 +69,28 @@ export class Values {
   /** Flags the caller actually passed, as opposed to defaults filled in. */
   private readonly explicit: Set<string>;
 
+  /** The names the command's spec declares, or null for a hand-built Values with no spec to check against. */
+  private readonly declared: Set<string> | null;
+
   // Assigned in the body rather than declared as parameter properties: those do
   // not survive Node's type-stripping, and this file runs there too.
-  constructor(v: Map<string, string | number | boolean>, explicit: Set<string> = new Set()) {
+  constructor(
+    v: Map<string, string | number | boolean>,
+    explicit: Set<string> = new Set(),
+    declared?: Iterable<string>,
+  ) {
     this.v = v;
     this.explicit = explicit;
+    this.declared = declared ? new Set(declared) : null;
+  }
+
+  // An accessor naming a flag the spec does not declare is a bug in the
+  // command, not a bad input from the user, so it is a plain Error, not a
+  // UsageError: no default or `false` may quietly stand in for a typo.
+  private assertDeclared(name: string): void {
+    if (this.declared && !this.declared.has(name)) {
+      throw new Error(`no declared flag --${name}`);
+    }
   }
 
   /**
@@ -82,28 +99,34 @@ export class Values {
    * own question (it is what tells an arch-owned flag apart from a default).
    */
   given(name: string): boolean {
+    this.assertDeclared(name);
     return this.explicit.has(name);
   }
 
   str(name: string): string {
+    this.assertDeclared(name);
     const x = this.v.get(name);
     if (x === undefined) throw new UsageError(`--${name} is required`);
     return String(x);
   }
   /** A string flag that may be absent (no default declared). */
   opt(name: string): string | undefined {
+    this.assertDeclared(name);
     const x = this.v.get(name);
     return x === undefined ? undefined : String(x);
   }
   num(name: string): number {
+    this.assertDeclared(name);
     const x = this.v.get(name);
     if (x === undefined) throw new UsageError(`--${name} is required`);
     return Number(x);
   }
   bool(name: string): boolean {
+    this.assertDeclared(name);
     return this.v.get(name) === true;
   }
   has(name: string): boolean {
+    this.assertDeclared(name);
     return this.v.has(name);
   }
 }
@@ -154,8 +177,6 @@ export function parse(cmd: Command, argv: string[]): Values {
         throw new UsageError(`--${f.name} expects a number, got "${raw}" (${f.describe})`);
       }
       out.set(f.name, n);
-    } else if (f.type === "boolean") {
-      out.set(f.name, raw !== "false" && raw !== "0");
     } else {
       if (f.choices && !f.choices.includes(raw)) {
         throw new UsageError(
@@ -199,11 +220,37 @@ export function parse(cmd: Command, argv: string[]): Values {
     }
 
     if (flag.type === "boolean") {
-      out.set(flag.name, negated ? false : inline === undefined ? true : inline !== "false");
+      let value: boolean;
+      if (inline === undefined) {
+        value = true;
+      } else if (inline === "true" || inline === "1") {
+        value = true;
+      } else if (inline === "false" || inline === "0") {
+        value = false;
+      } else {
+        throw new UsageError(`--${flag.name} expects true or false, got "${inline}"`);
+      }
+      out.set(flag.name, negated ? !value : value);
       continue;
     }
-    const raw = inline ?? argv[++i];
-    if (raw === undefined) throw new UsageError(`--${flag.name} needs a value (${flag.describe})`);
+    let raw: string;
+    if (inline !== undefined) {
+      // An empty inline value is a missing value, not "": Number("") is 0,
+      // which would otherwise pass as a plausible number.
+      if (inline === "") throw new UsageError(`--${flag.name} needs a value`);
+      raw = inline;
+    } else {
+      const next = argv[i + 1];
+      if (next === undefined) throw new UsageError(`--${flag.name} needs a value`);
+      // A flag-like next token is the next flag, not this flag's value:
+      // taking it would swallow the flag and leave its own value stray.
+      // A negative number (single dash, digit after) is a value, not a flag.
+      if (next.length > 1 && next.startsWith("-") && !/^-\d/.test(next)) {
+        throw new UsageError(`--${flag.name} needs a value, got the flag ${next}`);
+      }
+      raw = next;
+      i++;
+    }
     setValue(flag, raw);
   }
 
@@ -214,7 +261,7 @@ export function parse(cmd: Command, argv: string[]): Values {
       throw new UsageError(`--${f.name} is required: ${f.describe}`);
     }
   }
-  return new Values(out, explicit);
+  return new Values(out, explicit, byName.keys());
 }
 
 function flagLine(f: Flag): string {

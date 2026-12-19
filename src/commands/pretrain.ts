@@ -354,8 +354,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const resumePath = v.opt("resume");
   const outPath = v.str("out");
   const name = v.opt("name") ?? (mode === "finetune" ? "finetune" : "pretrain-base");
-  const maskPath = v.opt("mask");
-  const templatePath = v.opt("template");
+  // --mask and --template are finetune-only flags: `pretrain` never declares
+  // them, so asking Values for them there is asking for an undeclared name.
+  const maskPath = mode === "finetune" ? v.opt("mask") : undefined;
+  const templatePath = mode === "finetune" ? v.opt("template") : undefined;
   // A fine-tune inherits weights and starts a fresh optimizer: momentum from the
   // previous objective is not a warm start, it is a pull back toward it.
   const coldOpt = v.has("cold-optimizer") ? v.bool("cold-optimizer") : mode === "finetune";
