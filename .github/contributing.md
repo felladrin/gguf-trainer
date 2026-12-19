@@ -29,6 +29,7 @@ Thanks for helping build a from-scratch, GGUF-native LLM trainer in TypeScript.
 bun install    # once, and again after package.json changes
 bun run test   # type-check, then every test file
 bun run fmt    # dprint
+bun run fmt:check   # what CI runs
 bun run lint   # oxlint
 ```
 
