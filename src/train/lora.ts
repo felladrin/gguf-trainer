@@ -9,7 +9,8 @@
 import { type LoraAdapter, param, setLoraAdapters, Tensor } from "../model/autograd.ts";
 import type { LanguageModel } from "../model/arch.ts";
 
-// Module state mirrors the adapter map in autograd.ts, which has no reader.
+// Module state mirrors the adapter map in autograd.ts, which `linear` reads on
+// every call but nothing exposes a getter for.
 // Guarding on it turns "the second applyLora silently replaced the first" into
 // an error, which matters most in tests where models come and go.
 let adaptersInstalled = false;
@@ -22,7 +23,11 @@ export interface LoraHandle {
   adapted: number;
   frozen: number;
   trainable: number;
-  /** Fold `B*A*scale` into each frozen base. Idempotent with `unmerge`. */
+  /**
+   * Fold `B*A*scale` into each frozen base. Inverse of `unmerge`, not
+   * idempotent: every call adds the adapter once, so a second `merge()`
+   * folds it in twice.
+   */
   merge(): void;
   /** Undo `merge`. Export merges, writes, and unmerges so training continues. */
   unmerge(): void;
@@ -52,7 +57,7 @@ export function applyLora(
   if (rank <= 0) throw new Error(`applyLora: rank must be positive, got ${rank}`);
   if (alpha <= 0) throw new Error(`applyLora: alpha must be positive, got ${alpha}`);
   if (adaptersInstalled) {
-    throw new Error("applyLora: adapters are already installed; call clearLora() first");
+    throw new Error("applyLora: adapters are already installed; call clearLora(model) first");
   }
   const base = model.paramGroups().muon;
   const adapters = new Map<Tensor, LoraAdapter>();
@@ -109,12 +114,12 @@ export function applyLora(
 
 /**
  * Detach every adapter and thaw what `applyLora` froze, so `linear` goes back to
- * the plain product and the model is trainable again. Without the thaw a model
- * that has been through `applyLora` silently produces zero gradients forever,
- * which is a worse symptom than an error.
+ * the plain product and the model is trainable again. The model is required:
+ * the thaw walks its parameters, and skipping it leaves the model silently
+ * producing zero gradients forever, which is a worse symptom than an error.
  */
-export function clearLora(model?: LanguageModel) {
+export function clearLora(model: LanguageModel) {
   setLoraAdapters(new Map());
   adaptersInstalled = false;
-  if (model) { for (const t of model.params()) t.requiresGrad = true; }
+  for (const t of model.params()) t.requiresGrad = true;
 }
