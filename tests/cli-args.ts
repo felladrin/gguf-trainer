@@ -278,7 +278,8 @@ for (const [args, want] of cliCases) {
 }
 
 // The other direction: `pretrain` must get past the reads of finetune's
-// --mask and --template. A missing corpus stops it before any GPU is asked for.
+// --mask and --template. Those reads come before the GPU is asked for, so the
+// run stops on the missing corpus with a GPU, and on the missing GPU without one.
 {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-cli-args-"));
   try {
@@ -293,7 +294,8 @@ for (const [args, want] of cliCases) {
     );
     check(
       "bun cli.ts pretrain reads only flags pretrain declares",
-      !r.err.includes("no declared flag") && r.err.includes("no sibling tokenizer"),
+      !r.err.includes("no declared flag") &&
+        (r.err.includes("no sibling tokenizer") || r.err.includes("no GPU adapter found")),
       `code=${r.code} err=${r.err.trim().split("\n").at(-1)}`,
     );
   } finally {
