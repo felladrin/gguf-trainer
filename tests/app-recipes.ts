@@ -315,6 +315,24 @@ check(
   })(),
 );
 
+{
+  // The chat box stores its prompt inline (--prompt=<text>), so "Edit and run"
+  // on a chat run reads it back; the value is everything after the first "=".
+  const gen = schema.commands.find((c) => c.name === "generate")!;
+  let values: Record<string, string | boolean> = {};
+  let err = "";
+  try {
+    values = argvToValues(gen, ["--model", "m.gguf", "--prompt=a=b - c", "--completion-only"]);
+  } catch (e) {
+    err = (e as Error).message;
+  }
+  check(
+    "edit and run reads an inline --prompt=<text> from a chat run",
+    values.prompt === "a=b - c" && values.model === "m.gguf" && values["completion-only"] === true,
+    err || JSON.stringify(values),
+  );
+}
+
 console.log("\n=== the chart and the checkpoints ===");
 {
   const n = 100_000;

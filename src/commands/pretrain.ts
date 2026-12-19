@@ -354,8 +354,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const resumePath = v.opt("resume");
   const outPath = v.str("out");
   const name = v.opt("name") ?? (mode === "finetune" ? "finetune" : "pretrain-base");
-  const maskPath = v.opt("mask");
-  const templatePath = v.opt("template");
+  // --mask and --template are finetune-only flags: `pretrain` never declares
+  // them, so asking Values for them there is asking for an undeclared name.
+  const maskPath = mode === "finetune" ? v.opt("mask") : undefined;
+  const templatePath = mode === "finetune" ? v.opt("template") : undefined;
   // A fine-tune inherits weights and starts a fresh optimizer: momentum from the
   // previous objective is not a warm start, it is a pull back toward it.
   const coldOpt = v.has("cold-optimizer") ? v.bool("cold-optimizer") : mode === "finetune";
@@ -370,9 +372,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     get: (k: string): string | undefined =>
       ({
         exportQuants: v.opt("export-quants"),
-        inject: v.opt("inject"),
-        injectFrac: v.has("inject-fraction") ? String(v.num("inject-fraction")) : undefined,
-        injectFrom: v.has("inject-from-step") ? String(v.num("inject-from-step")) : undefined,
+        // The --inject flags are pretrain's: finetune does not declare them.
+        inject: mode === "pretrain" ? v.opt("inject") : undefined,
+        injectFrac: mode === "pretrain" && v.has("inject-fraction")
+          ? String(v.num("inject-fraction"))
+          : undefined,
+        injectFrom: mode === "pretrain" && v.has("inject-from-step")
+          ? String(v.num("inject-from-step"))
+          : undefined,
         ckpt: v.has("checkpoint-every") ? String(v.num("checkpoint-every")) : undefined,
         mask: maskPath,
         template: templatePath,
