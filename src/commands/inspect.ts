@@ -11,6 +11,7 @@ import { fileSize, writeFileBytes } from "../io.ts";
 import { tokenizerFromGGUF } from "../export/load-gguf.ts";
 import { CHATML_SPECIALS } from "../data/chat.ts";
 import { archFromGGUF } from "../model/registry.ts";
+import { continuationFlags, readRunRecord } from "../train/run-record.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { unreadable } from "../cli/args.ts";
 
@@ -186,6 +187,12 @@ export function resumeFlags(g: GGUFInfo): string {
   if (cfg.tieEmbeddings === false && owned.has("untied-embeddings")) {
     parts.push("--untied-embeddings");
   }
+  // An unfinished run also needs its recorded schedule to continue rather than
+  // start a new one (agents.md, invariant 6).
+  const record = readRunRecord(g);
+  if (record.kind === "record" && record.record.step < record.record.steps) {
+    parts.push(continuationFlags(record.record));
+  }
   return parts.join(" ");
 }
 
@@ -196,8 +203,9 @@ export const inspectCommand: Command = {
   summary: "Print a GGUF file's metadata, shape and resume flags; optionally extract its vocab.",
   details:
     `The "Resume with:" line is the point: it prints the exact architecture flags \`pretrain\`
-and \`finetune\` need to continue that checkpoint. A mismatch there is the most common
-reason a resume aborts.
+and \`finetune\` need to continue that checkpoint, plus the recorded schedule flags when a
+run record says the run is unfinished. A mismatch there is the most common reason a resume
+aborts.
 
 --dump-tokenizer writes that checkpoint's vocab out as a .tokenizer.json. Every corpus
 command reuses the base model's vocab verbatim rather than training a new one, so this
