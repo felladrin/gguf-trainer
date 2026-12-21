@@ -21,7 +21,7 @@ import {
 } from "../app/src/bun/jobs.ts";
 import { loginShellPath } from "../app/src/bun/shell-path.ts";
 import { type JobState, newJob } from "../app/src/shared/jobs.ts";
-import { resumeArgv } from "../app/src/shared/runs.ts";
+import { checkpointPrune, resumeArgv } from "../app/src/shared/runs.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
@@ -524,6 +524,179 @@ try {
       `${reloaded.checkpoints.length} entries`,
     );
     again.runner.shutdown();
+  }
+
+  console.log("checkpoint disk scans and deletion use the CLI's real file layout");
+  {
+    const { runner, spawned, job } = fakeRunner("disk-checkpoints");
+    const workspace = path.join(tmp, "disk-checkpoints", "workspace");
+    const out = path.join(workspace, "m.gguf");
+    const dir = path.dirname(out);
+    const step10 = path.join(dir, "m-step10.gguf");
+    const step15 = path.join(dir, "m-step15.gguf");
+    const step20 = path.join(dir, "m-step20.gguf");
+    const a = await runner.start("pretrain", [
+      "--data",
+      path.join(workspace, "a.tokens"),
+      "--out",
+      out,
+      "--keep-checkpoints",
+      "--steps",
+      "20",
+    ]);
+    const child = spawned[0];
+    child.print(ckpt(10));
+    child.print(ckpt(20));
+    await settle(() => job(a.id).checkpoints.length === 2);
+    for (const p of [out, step10, step20]) fs.writeFileSync(p, "GGUF");
+    fs.writeFileSync(`${out}.optstate`, "OPTSTATE");
+
+    const rows = runner.series(a.id).checkpoints;
+    check(
+      "a keep layout has unique steps and canonical out for the latest step",
+      JSON.stringify(rows.map((c) => [c.step, c.path])) ===
+        JSON.stringify([[10, step10], [20, out]]),
+      JSON.stringify(rows),
+    );
+    const prune = checkpointPrune(rows, out);
+    check(
+      "prune selects canonical out and only the older step file",
+      prune.latest?.path === out &&
+        JSON.stringify(prune.doomed.map((c) => c.path)) === JSON.stringify([step10]),
+      JSON.stringify(prune),
+    );
+
+    const deletedStep = runner.deleteCheckpoint(a.id, step10);
+    check(
+      "deleting a kept step removes its GGUF but leaves canonical out and its sidecar",
+      deletedStep.deleted.includes(step10) && !fs.existsSync(step10) &&
+        fs.existsSync(out) && fs.existsSync(`${out}.optstate`) && fs.existsSync(step20),
+      JSON.stringify(deletedStep),
+    );
+    fs.writeFileSync(step10, "GGUF10");
+    fs.writeFileSync(step15, "GGUF15");
+    fs.writeFileSync(`${step15}.optstate`, "HAND_PLACED");
+    const deletedHandPlaced = runner.deleteCheckpoint(a.id, step15);
+    check(
+      "a hand-placed step sidecar is deleted with its step GGUF only",
+      deletedHandPlaced.deleted.includes(step15) &&
+        deletedHandPlaced.deleted.includes(`${step15}.optstate`) &&
+        !fs.existsSync(step15) && !fs.existsSync(`${step15}.optstate`) &&
+        fs.existsSync(`${out}.optstate`),
+      JSON.stringify(deletedHandPlaced),
+    );
+
+    const outside = path.join(dir, "other.gguf");
+    fs.writeFileSync(outside, "OTHER");
+    let outsideError = "";
+    let sidecarError = "";
+    try {
+      runner.deleteCheckpoint(a.id, outside);
+    } catch (e) {
+      outsideError = String(e);
+    }
+    try {
+      runner.deleteCheckpoint(a.id, `${out}.optstate`);
+    } catch (e) {
+      sidecarError = String(e);
+    }
+    check(
+      "outside and .optstate paths are refused without deleting files",
+      outsideError.includes("not a checkpoint of this run") &&
+        sidecarError.includes("not a checkpoint of this run") &&
+        fs.existsSync(outside) && fs.existsSync(`${out}.optstate`),
+      `${outsideError} | ${sidecarError}`,
+    );
+
+    const pruneRows = runner.series(a.id).checkpoints;
+    const actualPrune = checkpointPrune(pruneRows, out);
+    for (const c of actualPrune.doomed) runner.deleteCheckpoint(a.id, c.path);
+    const resume = resumeArgv("pretrain", job(a.id).argv, 20);
+    check(
+      "pruning a real keep layout preserves the resumable canonical pair",
+      actualPrune.latest?.path === out && !fs.existsSync(step10) &&
+        fs.existsSync(out) && fs.existsSync(`${out}.optstate`) && fs.existsSync(step20) &&
+        resume.ok && resume.argv[resume.argv.indexOf("--resume") + 1] === out &&
+        fs.existsSync(resume.argv[resume.argv.indexOf("--resume") + 1]),
+      `${JSON.stringify(actualPrune)} | ${resume.ok ? resume.argv.join(" ") : resume.reason}`,
+    );
+
+    const deletedCanonical = runner.deleteCheckpoint(a.id, out);
+    check(
+      "deleting canonical out removes its GGUF and out.optstate",
+      deletedCanonical.deleted.includes(out) &&
+        deletedCanonical.deleted.includes(`${out}.optstate`) &&
+        !fs.existsSync(out) && !fs.existsSync(`${out}.optstate`),
+      JSON.stringify(deletedCanonical),
+    );
+    runner.shutdown();
+  }
+
+  {
+    const { runner, spawned, job } = fakeRunner("disk-plain");
+    const workspace = path.join(tmp, "disk-plain", "workspace");
+    const out = path.join(workspace, "m.gguf");
+    const dir = path.dirname(out);
+    const step10 = path.join(dir, "m-step10.gguf");
+    const step20 = path.join(dir, "m-step20.gguf");
+    const a = await runner.start("pretrain", [
+      "--data",
+      path.join(workspace, "a.tokens"),
+      "--out",
+      out,
+      "--steps",
+      "20",
+    ]);
+    const child = spawned[0];
+    child.print(ckpt(10));
+    child.print(ckpt(20));
+    await settle(() => job(a.id).checkpoints.length === 2);
+    for (const p of [out, step10, step20]) fs.writeFileSync(p, "GGUF");
+    const rows = runner.series(a.id).checkpoints;
+    check(
+      "a plain scan includes an older hand-copy and does not duplicate the latest step",
+      JSON.stringify(rows.map((c) => [c.step, c.path, c.exists])) ===
+          JSON.stringify([[10, step10, true], [20, out, true]]) &&
+        new Set(rows.map((c) => c.step)).size === rows.length,
+      JSON.stringify(rows),
+    );
+    runner.shutdown();
+  }
+
+  {
+    const { runner, spawned, job } = fakeRunner("disk-dotted");
+    const workspace = path.join(tmp, "disk-dotted", "workspace");
+    const out = path.join(workspace, "model.gguf.bak");
+    const step = path.join(path.dirname(out), "model.gguf.bak-step40.gguf");
+    const a = await runner.start("pretrain", [
+      "--data",
+      path.join(workspace, "a.tokens"),
+      "--out",
+      out,
+      "--keep-checkpoints",
+      "--steps",
+      "40",
+    ]);
+    spawned[0].print(ckpt(40));
+    await settle(() => job(a.id).checkpoints.length === 1);
+    fs.writeFileSync(out, "GGUF");
+    fs.writeFileSync(`${out}.optstate`, "OPTSTATE");
+    fs.writeFileSync(step, "GGUF40");
+    const rows = runner.series(a.id).checkpoints;
+    check(
+      "a dotted non-.gguf output scans its CLI-named step file",
+      rows.some((c) => c.step === 40 && c.path === out) &&
+        rows.filter((c) => c.step === 40).length === 1,
+      JSON.stringify(rows),
+    );
+    const deleted = runner.deleteCheckpoint(a.id, step);
+    check(
+      "delete accepts the CLI step path for model.gguf.bak",
+      deleted.deleted.includes(step) && !fs.existsSync(step) && fs.existsSync(out) &&
+        fs.existsSync(`${out}.optstate`),
+      JSON.stringify(deleted),
+    );
+    runner.shutdown();
   }
 
   console.log("Stop checks an adopted run is still that run right before it signals");

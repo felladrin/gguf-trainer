@@ -44,6 +44,7 @@ import { STOP_FILE_ENV } from "../../../src/train/progress.ts";
 import {
   checkpointsFromFiles,
   flagValue,
+  optimizerSidecarPath,
   seriesFromLines,
   stepFromCheckpointPath,
 } from "../shared/runs.ts";
@@ -643,7 +644,11 @@ export class JobRunner {
     return files;
   }
 
-  /** Delete a checkpoint GGUF and its .optstate sidecar. Only files that belong to this run. */
+  /**
+   * Delete a checkpoint GGUF and any sidecar that belongs to it. Only the CLI's
+   * canonical `--out` has an `.optstate`; kept step files have one only when a
+   * person placed it there by hand.
+   */
   deleteCheckpoint(id: string, checkpointPath: string): { ok: boolean; deleted: string[] } {
     const s = this.jobs.get(id);
     if (!s) throw new Error(`no run ${id}`);
@@ -651,7 +656,13 @@ export class JobRunner {
     if (!out) throw new Error("this run has no --out");
     const allowed = checkpointPath === out || stepFromCheckpointPath(out, checkpointPath) !== null;
     if (!allowed) throw new Error("that file is not a checkpoint of this run");
-    const targets = [checkpointPath, `${checkpointPath}.optstate`];
+    const targets = [checkpointPath];
+    if (checkpointPath === out) {
+      targets.push(optimizerSidecarPath(out));
+    } else {
+      const handPlaced = `${checkpointPath}.optstate`;
+      if (existsSync(handPlaced)) targets.push(handPlaced);
+    }
     const deleted: string[] = [];
     for (const p of targets) {
       try {
