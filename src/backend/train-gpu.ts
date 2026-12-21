@@ -18,8 +18,19 @@ import { maskWindow, sampleWindowStart, type TrainOpts, windowMaxStart } from ".
 import { applyQKClip } from "../train/qk-clip.ts";
 import { toTokenSource } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
-import type { MuonGpu } from "./muon-gpu.ts";
 import type { WebGPUBackend } from "./webgpu.ts";
+
+/** The device-resident optimizer contract used by the resident training loop. */
+export interface ResidentOptimizer {
+  zeroGrad(): void;
+  setLrScale(scale: number): void;
+  recordStep(): void | Promise<void>;
+  syncWeightsToHost(): Promise<void>;
+  /** Optional refit/calibration hook, run after the first window is drawn. */
+  beforeStep?(step: number, firstInputIds: number[]): void | Promise<void>;
+  /** Optional micro-batch marker for optimizers with a first-batch diagnostic. */
+  setMicroBatch?(microBatch: number): void;
+}
 
 export async function trainLMGpu(
   model: LanguageModel,
@@ -80,7 +91,7 @@ export interface TrainGpuResidentOpts {
   seqLen: number;
   steps: number;
   batchPerStep: number;
-  optimizer: MuonGpu;
+  optimizer: ResidentOptimizer;
   logEvery?: number;
   rng?: () => number;
   onLog?: (step: number, loss: number) => void;
@@ -213,8 +224,11 @@ export async function trainLMGpuResident(
       if (opts.schedule) opt.setLrScale(opts.schedule(step));
       opt.zeroGrad(); // both groups device-resident: no per-step upload
 
-      const losses: Tensor[] = [];
-      for (let b = 0; b < opts.batchPerStep; b++) {
+      // An optimizer with beforeStep needs the first window before its refit
+      // calibration. Draw it here, in the exact position the loop would draw it,
+      // so the batch rng stream is unchanged; optimizers without the hook keep
+      // the original inline path below.
+      const drawBatch = () => {
         // Draw the inject decision (extra rng()) ONLY while injection is active,
         // so with injection off the rng stream is unchanged (parity preserved).
         const useInject = inject !== undefined && step >= injectFrom && injectFrac > 0 &&
@@ -224,7 +238,16 @@ export async function trainLMGpuResident(
         const inputIds = src.window(start, opts.seqLen);
         const targetIds = src.window(start + 1, opts.seqLen);
         if (opts.supervised && !useInject) maskWindow(targetIds, opts.supervised, start + 1);
-        const loss = sequenceLoss(model, inputIds, targetIds, opts.lossChunk);
+        return { inputIds, targetIds };
+      };
+      const firstBatch = opt.beforeStep ? drawBatch() : null;
+      await opt.beforeStep?.(step, firstBatch?.inputIds ?? []);
+
+      const losses: Tensor[] = [];
+      for (let b = 0; b < opts.batchPerStep; b++) {
+        const batch = b === 0 && firstBatch ? firstBatch : drawBatch();
+        opt.setMicroBatch?.(b);
+        const loss = sequenceLoss(model, batch.inputIds, batch.targetIds, opts.lossChunk);
         backward(loss, 1 / opts.batchPerStep); // average grads over the batch
         losses.push(loss);
         // Free this micro-batch's activations before the next one so peak VRAM
@@ -239,7 +262,7 @@ export async function trainLMGpuResident(
       const readback = gpu.lastSyncReadbackBytes;
       const t1 = performance.now();
 
-      opt.recordStep();
+      await opt.recordStep();
       await gpu.sync(normTensors); // flush the optimizer; read norms iff clipping
       if (opts.qkClipTau) {
         applyQKClip(model, opts.qkClipTau);

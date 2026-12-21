@@ -26,7 +26,12 @@
 // once per step, matching the reference semantics.
 
 import { freemem, totalmem } from "node:os";
-import { setOpsBackend, Tensor } from "../model/autograd.ts";
+import {
+  getLinearForwardHook,
+  projectedGradFor,
+  setOpsBackend,
+  Tensor,
+} from "../model/autograd.ts";
 import type { OpsBackend } from "../model/autograd.ts";
 import {
   bindF32,
@@ -941,16 +946,25 @@ export class WebGPUBackend implements OpsBackend {
     const [outDim] = w.shape;
     const ex = this.entryFor(x);
     const ew = this.entryFor(w);
+    getLinearForwardHook()?.(w, x, ex.data);
     const { t: out, e: eo } = this.makeOut([T, outDim], [x, w]);
     this.gemm("NT", false, T, outDim, inDim, ex.data, ew.data, eo.data);
+    const pg = projectedGradFor(w);
     out._backward = () => {
       this.ensureBackwardBegun();
       this.curLabel = "linear";
       this.gemm("NN", true, T, inDim, outDim, eo.grad, ew.data, ex.grad);
-      // A frozen weight (LoRA base) has no gradient to accumulate, and this is
-      // the larger of the two products: skipping it saves the write and the
-      // work, and is why entryFor can hand frozen externals a shared stub.
-      if (w.requiresGrad) this.gemm("TN", true, outDim, inDim, T, eo.grad, ex.data, ew.grad);
+      // A frozen weight (LoRA base, projected weight) has no dense gradient to
+      // accumulate, so its [out,in] accumulator is the shared stub and the dW
+      // product is skipped; a projected weight gets G via its device callback.
+      if (w.requiresGrad && !pg) {
+        this.gemm("TN", true, outDim, inDim, T, eo.grad, ex.data, ew.grad);
+      } else if (pg) {
+        if (!pg.device) {
+          throw new Error("linear: projected weight has no device backward callback");
+        }
+        pg.device.backward(ex.data, eo.grad, T);
+      }
     };
     return out;
   }
@@ -1611,6 +1625,28 @@ export class WebGPUBackend implements OpsBackend {
     stage.unmap();
     stage.destroy();
     return out;
+  }
+
+  /**
+   * Record one dispatch immediately, for buffers that may be pooled transients
+   * (the calibration hook sees a live activation buffer, not an optimizer state
+   * buffer). `prepareDispatch` is the persistent-buffer fast path; this is the
+   * explicit escape hatch and rebuilds the bind group for this one dispatch.
+   */
+  dispatchNow(
+    code: string,
+    buffers: GpuBuffer[],
+    x: number,
+    y = 1,
+    label = "",
+  ): void {
+    const previous = this.curLabel;
+    if (label) this.curLabel = label;
+    try {
+      this.dispatch(code, buffers, x, y, 1);
+    } finally {
+      this.curLabel = previous;
+    }
   }
 
   /**

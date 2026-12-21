@@ -10,9 +10,9 @@
 
 import {
   mulberry32,
+  type ProjectedGrad,
   randn,
   setProjectedGradients,
-  type ProjectedGrad,
   type Tensor,
 } from "../model/autograd.ts";
 import type { LanguageModel } from "../model/arch.ts";
@@ -340,7 +340,9 @@ export function applyGradRank(
   let smallest = requestedRank;
   for (const w of groups.muon) {
     if (w.shape.length !== 2) {
-      throw new Error(`--grad-rank: muon parameter has shape [${w.shape.join(", ")}], expected 2-D`);
+      throw new Error(
+        `--grad-rank: muon parameter has shape [${w.shape.join(", ")}], expected 2-D`,
+      );
     }
     const [outDim, inDim] = w.shape;
     const rank = Math.min(requestedRank, outDim, inDim);
