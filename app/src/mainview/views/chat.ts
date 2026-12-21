@@ -169,8 +169,8 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
         const info = JSON.parse(stdout) as { metadata?: Record<string, unknown> };
         const template = info.metadata?.["tokenizer.chat_template"];
         templateNote.textContent = typeof template === "string" && template.trim()
-          ? "Chat template: the checkpoint's own template"
-          : "Chat template: the default ChatML template (the checkpoint carries none)";
+          ? "Chat template: tokenizer.chat_template from the checkpoint"
+          : "Chat template: default ChatML from src/data/chat.ts (the checkpoint carries none)";
       } catch {
         templateNote.textContent = "Chat template: inspect printed unreadable JSON.";
       }

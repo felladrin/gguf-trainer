@@ -132,7 +132,9 @@ async function run(v: Values) {
   if (!chat) {
     if (messagesArg !== undefined) throw new UsageError("--messages only applies with --chat");
     if (templatePath !== undefined) throw new UsageError("--template only applies with --chat");
-    if (prompt === undefined) throw new UsageError("--prompt is required without --chat");
+    if (prompt === undefined) {
+      throw new UsageError("--prompt is required: the text to continue");
+    }
   } else {
     if (prompt !== undefined && messagesArg !== undefined) {
       throw new UsageError("--chat takes --messages or --prompt, not both");
@@ -186,12 +188,6 @@ async function run(v: Values) {
     const sourceText = chatPrompt ?? prompt!;
     const promptIds = tokenizer.encode(sourceText);
     const stop = [tokenizer.eosId];
-    // A ChatML model ends its assistant turn with <|im_end|> even when a foreign
-    // GGUF left eos pointing at <|endoftext|>.
-    if (chat) {
-      const turnEnd = tokenizer.idOf("<|im_end|>");
-      if (turnEnd !== undefined && !stop.includes(turnEnd)) stop.push(turnEnd);
-    }
     const samplingRequested = ["temperature", "top-p", "top-k", "repeat-penalty", "seed"]
       .some((name) => v.given(name));
     if (samplingRequested) {
