@@ -7,6 +7,7 @@
 // edit-and-run inverse of buildArgv, and the chart's decimation.
 //
 // Run:  bun tests/app-recipes.ts
+import { readFileSync } from "node:fs";
 import { buildArgv } from "../app/src/shared/argv.ts";
 import {
   archFlags,
@@ -129,37 +130,17 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
   );
   s = completeStep(r, s, 0, { values: text.values, stdout: [] }, 1);
   check(
-    "corpus with --parts 3 hands tokenize the three part files",
+    "corpus with --parts 3 hands pretrain the part files as text",
     s.outputs.text === "fox/corpus/corpus-p1.txt,fox/corpus/corpus-p2.txt,fox/corpus/corpus-p3.txt",
     s.outputs.text,
   );
-  const tok = stepArgv(job(r, "tokenize"), s, schema);
-  check(
-    "tokenize reads them, writes under the project, with vocab 32768 and the curriculum specials on",
-    same(tok.argv, [
-      "--text",
-      s.outputs.text,
-      "--out",
-      "fox/data/corpus",
-      "--vocab",
-      "32768",
-      "--curriculum-specials",
-    ]),
-    tok.argv.join(" "),
-  );
-  s = completeStep(r, s, 1, {
-    values: tok.values,
-    stdout: [
-      "  901 tokens in 0.1s (running total 901, 4.20 chars/token)",
-      "  99 tokens in 0.1s (running total 1000, 4.20 chars/token)",
-    ],
-  }, 2);
-  check("tokenize's token count is kept for the budget", s.outputs.corpusTokens === "1000");
-  s = completeStep(r, s, 2, { preset: "tiny" }, 3);
+  s = completeStep(r, s, 1, { preset: "tiny" }, 2);
   const pre = stepArgv(job(r, "pretrain"), s, schema);
   check(
-    "pretrain trains on that token file with the Tiny shape",
-    pre.argv.includes("fox/data/corpus.tokens") &&
+    "pretrain trains on the text with the Tiny shape",
+    pre.argv.includes(
+      "fox/corpus/corpus-p1.txt,fox/corpus/corpus-p2.txt,fox/corpus/corpus-p3.txt",
+    ) &&
       pre.argv.join(" ").includes("--hidden 128 --layers 2"),
     pre.argv.join(" "),
   );
@@ -176,6 +157,16 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
   check(
     "the budget is steps x batch x seq-len, and its epochs",
     b.tokens === 7680 && b.epochs === 7.68 && b.tokensPerParam === null,
+  );
+}
+{
+  const source = readFileSync(new URL("../app/src/bun/selftest.ts", import.meta.url), "utf8");
+  check(
+    "scratch selftest follows text, size and pretrain without the deleted tokenize step",
+    !source.includes("Run this step (tokenize)") &&
+      source.includes('stepDone("text", "2."') &&
+      source.includes('panelTitle() === "3. Train"'),
+    "scenario d must use text(1), size(2), pretrain(3)",
   );
 }
 {
@@ -197,8 +188,11 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
   s = completeStep(r, s, 2, { file: "/t/more.txt" }, 3);
   const tok = stepArgv(job(r, "tokenize"), s, schema);
   check(
-    "tokenize uses the dumped vocab's prefix",
-    tok.values.out === "more/data/corpus" && tok.values.text === "/t/more.txt",
+    "tokenize uses the dumped vocab's prefix and passes the base tokenizer",
+    tok.values.out === "more/data/corpus" && tok.values.text === "/t/more.txt" &&
+      tok.values.tokenizer === "more/data/corpus.tokenizer.json" &&
+      tok.argv.includes("--tokenizer") && tok.argv.includes("more/data/corpus.tokenizer.json"),
+    tok.argv.join(" "),
   );
   s = completeStep(r, s, 3, { values: tok.values, stdout: [] }, 4);
   const users = {

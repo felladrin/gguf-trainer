@@ -222,7 +222,7 @@ async function driver(cfg: DriverConfig): Promise<void> {
       };
     }],
 
-    ["d", "Train a new model from scratch: own .txt, tokenize, Tiny, train", async () => {
+    ["d", "Train a new model from scratch: own .txt, Tiny, train", async () => {
       await click("Home", () => buttonNamed("Home", document.getElementById("top-nav")!));
       await click(
         "the scratch guide card",
@@ -249,12 +249,10 @@ async function driver(cfg: DriverConfig): Promise<void> {
       );
       fill(txt, cfg.corpus);
       await click("Run this step (text)", () => buttonNamed("Run this step", main()));
-      await until("the tokenize step", () => panelTitle().startsWith("2."));
-      await click("Run this step (tokenize)", () => buttonNamed("Run this step", main()));
-      await stepDone("tokenize", "3.", 300_000);
+      await stepDone("text", "2.", 300_000);
       await click("the Tiny size", () => document.getElementById("size-tiny"));
       await click("Continue", () => buttonNamed("Continue", main()));
-      await until("the train step", () => panelTitle() === "4. Train");
+      await until("the train step", () => panelTitle() === "3. Train");
       const command = text(main().querySelector(".step-panel .command-line"));
       await click("Run this step (train)", () => buttonNamed("Run this step", main()));
       await click("Open the run", () => buttonNamed("Open the run", main()));
