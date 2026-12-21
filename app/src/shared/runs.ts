@@ -138,16 +138,18 @@ export interface Checkpoint {
 }
 
 export interface CheckpointPrune {
-  /** The row to keep, or null when there is nothing to prune. */
+  /** The highest-step existing row, or null when there is nothing to prune. */
   latest: Checkpoint | null;
-  /** The rows to delete. Never includes the canonical `--out` row. */
+  /** The rows to delete. Empty when pruning is refused. */
   doomed: Checkpoint[];
+  /** Why no prune action is offered, when Resume requires canonical output. */
+  reason?: string;
 }
 
 /**
- * Which existing checkpoints "Delete all but the latest" removes. The canonical
- * `--out` file is kept whenever it exists: Resume and Open the model both point
- * there, and its sidecar is the only one the CLI writes.
+ * Select the highest-step existing checkpoint for "Delete all but the latest".
+ * Canonical output is preferred only when it is newest. If it is older, refuse:
+ * Resume and Open the model point there, and deleting the newer copy would be unsafe.
  */
 export function checkpointPrune(
   checkpoints: (Checkpoint & { at?: number | null })[],
@@ -156,8 +158,24 @@ export function checkpointPrune(
   const existing = checkpoints.filter((c) => c.exists);
   if (existing.length <= 1) return { latest: null, doomed: [] };
   const canonical = out === null ? undefined : existing.find((c) => c.path === out);
-  const latest = canonical ?? existing.reduce((a, b) => (a.step >= b.step ? a : b));
-  return { latest, doomed: existing.filter((c) => c.path !== latest.path) };
+  const latest = existing.reduce((a, b) => {
+    if (a.step !== b.step) return a.step > b.step ? a : b;
+    if (a.path === out) return a;
+    if (b.path === out) return b;
+    return a;
+  });
+  if (canonical && canonical.step < latest.step) {
+    return {
+      latest,
+      doomed: [],
+      reason:
+        `"Delete all but the latest" is not offered: ${latest.path} (step ${latest.step}) is newer than ${out} (step ${canonical.step}), which Resume and Open the model use. Delete the files you no longer need one by one.`,
+    };
+  }
+  return {
+    latest,
+    doomed: existing.filter((c) => c.path !== latest.path && c.path !== out),
+  };
 }
 
 /** Every checkpoint a training run's log reports, oldest first. */

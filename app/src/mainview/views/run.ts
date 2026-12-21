@@ -237,8 +237,8 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   };
 
   const pruneAllButLatest = async () => {
-    const { latest, doomed } = checkpointPrune(checkpoints, runOut);
-    if (!latest || doomed.length === 0) return;
+    const { latest, doomed, reason } = checkpointPrune(checkpoints, runOut);
+    if (reason || !latest || doomed.length === 0) return;
     const kept = runOut && latest.path === runOut
       ? `The kept checkpoint is ${runOut}; its .optstate sidecar stays.`
       : `The kept checkpoint is ${latest.path}.`;
@@ -306,7 +306,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
           className: "note",
           textContent: "No checkpoint yet. A run writes one every --checkpoint-every steps.",
         }),
-      prune.doomed.length > 0
+      prune.reason ? note(prune.reason) : prune.doomed.length > 0
         ? el(
           "div",
           { className: "actions-row" },

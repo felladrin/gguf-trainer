@@ -699,6 +699,48 @@ try {
     runner.shutdown();
   }
 
+  {
+    const { runner, spawned, job } = fakeRunner("disk-newer-copy");
+    const workspace = path.join(tmp, "disk-newer-copy", "workspace");
+    const out = path.join(workspace, "m.gguf");
+    const dir = path.dirname(out);
+    const step10 = path.join(dir, "m-step10.gguf");
+    const step30 = path.join(dir, "m-step30.gguf");
+    const a = await runner.start("pretrain", [
+      "--data",
+      path.join(workspace, "a.tokens"),
+      "--out",
+      out,
+      "--keep-checkpoints",
+      "--steps",
+      "20",
+    ]);
+    const child = spawned[0];
+    child.print(ckpt(10));
+    child.print(ckpt(20));
+    await settle(() => job(a.id).checkpoints.length === 2);
+    for (const p of [out, step10, step30]) fs.writeFileSync(p, "GGUF");
+    fs.writeFileSync(`${out}.optstate`, "OPTSTATE");
+
+    const prune = checkpointPrune(runner.series(a.id).checkpoints, out);
+    check(
+      "a newer hand-copy refuses prune instead of deleting it",
+      prune.latest?.step === 30 && prune.doomed.length === 0 &&
+        typeof prune.reason === "string" && prune.reason.includes("Resume"),
+      JSON.stringify(prune),
+    );
+    for (const c of prune.doomed) runner.deleteCheckpoint(a.id, c.path);
+    const resume = resumeArgv("pretrain", job(a.id).argv, 20);
+    const resumePath = resume.ok ? resume.argv[resume.argv.indexOf("--resume") + 1] : "";
+    check(
+      "the refused prune preserves step 30 and the canonical resume pair",
+      fs.existsSync(step30) && fs.existsSync(out) && fs.existsSync(`${out}.optstate`) &&
+        resume.ok && resumePath === out && fs.existsSync(resumePath),
+      `${JSON.stringify(prune)} | ${resume.ok ? resume.argv.join(" ") : resume.reason}`,
+    );
+    runner.shutdown();
+  }
+
   console.log("Stop checks an adopted run is still that run right before it signals");
   {
     const first = fakeRunner("restop");
