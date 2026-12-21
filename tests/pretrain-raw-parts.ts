@@ -3,6 +3,7 @@
 // the existing LoRA-without-resume guard, after data loading but before training:
 // reaching that guard proves every part was read and encoded without training.
 // A second run with a missing later part checks that the prior token file survives.
+// A mixed .tokens/.txt list must be refused before either input is changed.
 //
 // Run: bun --no-install tests/pretrain-raw-parts.ts
 
@@ -67,6 +68,34 @@ try {
     "--lora-rank",
     "1",
   ];
+  const aTokens = join(dir, "a.tokens");
+  const aTokensId = `${aTokens}.id`;
+  const bText = join(dir, "b.txt");
+  const originalTokens = new TextEncoder().encode("original tokens bytes");
+  const originalStamp = new TextEncoder().encode('{"tokenizer":"original"}');
+  await Promise.all([
+    writeFile(aTokens, originalTokens),
+    writeFile(aTokensId, originalStamp),
+    writeFile(bText, "second part is raw text<|endoftext|>"),
+  ]);
+  const mixedArgs = [...args];
+  mixedArgs[mixedArgs.indexOf("--data") + 1] = `${aTokens},${bText}`;
+  mixedArgs[mixedArgs.indexOf("--out") + 1] = join(dir, "mixed-model.gguf");
+  const mixed = await run(mixedArgs);
+  const afterTokens = await readFile(aTokens);
+  const afterStamp = await readFile(aTokensId).catch(() => null);
+  const tokensChanged = !afterTokens.equals(originalTokens);
+  const stampChanged = afterStamp === null || !afterStamp.equals(originalStamp);
+  const mixedText = mixed.err || mixed.out;
+  ok(
+    mixed.code === 1 &&
+      mixedText.includes("comma-separated") &&
+      mixedText.includes("raw .txt") &&
+      !tokensChanged &&
+      !stampChanged,
+    `mixed input must be refused before I/O; error=${mixedText}; tokensChanged=${tokensChanged}; stampChanged=${stampChanged}`,
+  );
+
   const result = await run(args);
   if (/no GPU adapter found/.test(result.err)) {
     console.log("  SKIP pretrain raw-parts integration check: no GPU adapter found");

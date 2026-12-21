@@ -288,6 +288,17 @@ export function stepCheckpointPath(outPath: string, step: number): string {
 }
 
 async function run(v: Values, mode: "pretrain" | "finetune") {
+  const inputPath = v.str("data");
+  const inputPaths = inputPath.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  if (inputPaths.length === 0) die(`no corpus files in --data ${inputPath}`);
+  // Validate list syntax before stop-file, GPU, or corpus I/O. In particular,
+  // never let a .tokens entry become the derived output of a raw list.
+  const invalid = inputPath.includes(",")
+    ? inputPaths.find((p) => !p.toLowerCase().endsWith(".txt"))
+    : undefined;
+  if (invalid) {
+    die(`comma-separated --data parts must all be raw .txt files; got ${invalid} in ${inputPath}`);
+  }
   // From the start, so a request while the run still loads its data or its
   // model ends it at once (nothing to save yet) rather than going unseen.
   const stopFile = process.env[STOP_FILE_ENV] || undefined;
@@ -303,7 +314,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     );
   }
   const stop = watchStopRequests(stopFile);
-  const inputPath = v.str("data");
   const resumeFlag = v.opt("resume");
   // A checkpoint knows its own architecture, so --resume decides and --arch only
   // has to agree. Without a checkpoint, --arch decides.
@@ -418,8 +428,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     srcPath = inputPath;
     console.log(`Tokens: ${inputPath} (${(src.length / 1e6).toFixed(1)}M, pretokenized)`);
   } else {
-    const inputPaths = inputPath.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
-    if (inputPaths.length === 0) die(`no corpus files in --data ${inputPath}`);
     const stem = inputPaths[0].replace(/\.[a-z]+$/i, "");
     const tokenizerPath = `${stem}.tokenizer.json`;
     const tokensPath = `${stem}.tokens`;
@@ -1009,7 +1017,7 @@ const SHARED_FLAGS: Flag[] = [
     path: "file-in",
     required: true,
     describe:
-      "training data: a .tokens file from `tokenize`/`chat-corpus`, or raw .txt corpus part(s), comma-separated",
+      "training data: a .tokens file from `tokenize`/`chat-corpus`, or raw .txt corpus part(s), comma-separated; every raw part must be .txt",
   },
   {
     name: "out",
@@ -1195,6 +1203,7 @@ export const pretrainCommand: Command = {
   details: `Full-sequence next-token loss on unlabeled text. Every token is a target.
 
 Raw .txt input may be one file or comma-separated parts. Each part is read separately;
+comma-separated parts must all be .txt files; mixed .tokens and text lists are refused.
 derived .tokens and .tokenizer.json files use the first part's stem. The inline tokenizer
 reserves CURRICULUM_SPECIALS.
 
