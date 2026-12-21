@@ -16,11 +16,11 @@
 // Phi's quality-over-quantity lever, not scale.
 //
 // Documents are shuffled and concatenated with the "<|endoftext|>" marker that
-// `tokenize` splits on. Each part is kept under ~480 MB so the whole-file readers
-// work unchanged (V8 caps a single string at ~512 MB); a multi-GB corpus is built
-// as SEVERAL parts (-p1, -p2, …), each downloaded in one continuous pass (shards
-// are fetched once; leftover docs roll into the next part). `tokenize --text`
-// accepts the whole part list and emits one token file.
+// `tokenize` and raw `pretrain` split on. Each part is kept under ~480 MB so the
+// whole-file readers work unchanged (V8 caps a single string at ~512 MB); a multi-GB
+// corpus is built as SEVERAL parts (-p1, -p2, …), each downloaded in one continuous
+// pass (shards are fetched once; leftover docs roll into the next part). `tokenize
+// --text` and raw `pretrain --data` accept the whole part list.
 //
 //   bun cli.ts corpus --size-mb 400 --out corpus/blend.txt --parts 1 --source id:config:field
 //   bun cli.ts corpus --smoke                     # tiny end-to-end self-test
@@ -28,12 +28,13 @@
 // --size-mb is PER PART. With --parts 1 the output is exactly --out; with more,
 // the files are --out with -p1 … -pN inserted before the extension.
 //
-// The frozen shared tokenizer is trained by `tokenize` on the first ~32 MB of
-// part 1; shuffling makes that prefix a representative cross-section of the whole
-// blend, so the frozen vocab covers the real-world text the instruct stage will
-// need. NOTE: blending a small fraction of ChatML instruct data into the WSD
-// *decay* phase (the MiniCPM/Xmodel-2 trick) is a training-wiring change in
-// `pretrain` (see --inject), tracked separately, not done here.
+// Raw `pretrain` trains the shared tokenizer inline on a sample of part 1;
+// `tokenize` reuses an existing tokenizer and never trains one. Shuffling makes
+// that sample a representative cross-section of the whole blend, so the frozen
+// vocab covers the real-world text the instruct stage will need. NOTE: blending a
+// small fraction of ChatML instruct data into the WSD *decay* phase (the MiniCPM/Xmodel-2
+// trick) is a training-wiring change in `pretrain` (see --inject), tracked separately,
+// not done here.
 
 import { asyncBufferFromUrl, parquetReadObjects } from "hyparquet";
 import { fetchParquetUrls, fetchRepoDataFiles } from "../data/hf.ts";
@@ -239,7 +240,7 @@ async function writePart(path: string, docs: string[]): Promise<number> {
   if (mb > V8_STRING_CAP_MB) {
     console.log(
       `  WARNING: ${mb.toFixed(0)} MB exceeds the ~${V8_STRING_CAP_MB} MB whole-file read cap; ` +
-        `\`tokenize\` will fail to read it whole. Lower --size-mb, or raise --parts.`,
+        `\`tokenize\` and raw \`pretrain\` read each part whole. Lower --size-mb, or raise --parts.`,
     );
   }
 
@@ -328,7 +329,7 @@ export const corpusCommand: Command = {
   gpu: false,
   summary: "Download and shuffle a pretraining corpus from Hugging Face datasets.",
   details: `Writes one plain-text file (or several parts) of shuffled documents separated by
-<|endoftext|>, which is what \`tokenize\` expects.
+<|endoftext|>, which is what \`tokenize\` and raw \`pretrain\` expect.
 
 The default blend mirrors what open-weight models pretrain on: filtered web as the bulk,
 plus code, math and synthetic textbooks. Use --source to pull from a single dataset

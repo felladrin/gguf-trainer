@@ -95,7 +95,7 @@ That prints the architecture, the exact `--resume` flags the checkpoint needs, a
 |                               |                                                                                                                  |
 | :---------------------------- | :--------------------------------------------------------------------------------------------------------------- |
 | `corpus`                      | download and shuffle a pretraining corpus from Hugging Face                                                      |
-| `tokenize`                    | text corpus to binary token stream, plus a BPE vocab                                                             |
+| `tokenize`                    | text corpus to binary token stream using an existing tokenizer                                                   |
 | `chat-corpus`                 | chat dataset to SFT tokens, plus an assistant-only loss mask                                                     |
 | `pretrain`                    | train a base model, or continue one with `--resume`                                                              |
 | `finetune`                    | fine-tune on chat data, supervising only the assistant turns                                                     |
