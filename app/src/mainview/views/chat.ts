@@ -55,7 +55,8 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
     type: "submit",
     textContent: "Generate",
   });
-  const awaitingReply = () => turns.some((t) => t.output === null && t.error === null);
+  let starting = false;
+  const awaitingReply = () => starting || turns.some((t) => t.output === null && t.error === null);
 
   const renderTurns = () => {
     send.disabled = awaitingReply();
@@ -148,10 +149,18 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
       "--completion-only",
     ];
     if (max.value.trim() !== maxDefault) argv.push("--max-tokens", max.value.trim());
-    const { id } = await rpc.request.startJob({ command: "generate", argv });
-    turns.push({ prompt: text, jobId: id, output: null, error: null });
-    prompt.value = "";
+    starting = true;
     renderTurns();
+    try {
+      const { id } = await rpc.request.startJob({ command: "generate", argv });
+      turns.push({ prompt: text, jobId: id, output: null, error: null });
+      prompt.value = "";
+    } catch (e) {
+      error.textContent = `Could not start the run: ${(e as Error).message}`;
+    } finally {
+      starting = false;
+      renderTurns();
+    }
   };
   prompt.onkeydown = (e) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit();
