@@ -154,6 +154,12 @@ export async function removeIfPresent(path: string): Promise<void> {
   fs.rmSync(path, { force: true });
 }
 
+/** Cut a file down to its first `bytes` bytes. */
+export async function truncateFile(path: string, bytes: number): Promise<void> {
+  const fs = await import("node:fs");
+  fs.truncateSync(path, bytes);
+}
+
 export async function fileSize(path: string): Promise<number> {
   const fs = await import("node:fs");
   return fs.statSync(path).size;

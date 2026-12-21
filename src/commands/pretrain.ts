@@ -56,8 +56,10 @@ import {
   assertCorpusFitsVocab,
   checkTokenFileId,
   diskTokenSource,
+  holdoutPath,
   idArrayFor,
   openTokenFile,
+  splitHoldout,
   stampTokenFile,
   tokenBytes,
   tokenIdPath,
@@ -299,6 +301,15 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   if (invalid) {
     die(`comma-separated --data parts must all be raw .txt files; got ${invalid} in ${inputPath}`);
   }
+  // pretrain-only, as --mask is finetune-only, and refused before any I/O.
+  const holdout = mode === "pretrain" ? v.num("holdout") : 0;
+  if (!(holdout >= 0 && holdout < 100)) die(`--holdout is a percent in [0, 100), got ${holdout}`);
+  if (holdout > 0 && inputPath.endsWith(".tokens")) {
+    die(
+      `--holdout splits raw .txt input as pretrain tokenizes it, and ${inputPath} is already ` +
+        `tokenized: re-run \`tokenize --holdout\` on its text instead`,
+    );
+  }
   // From the start, so a request while the run still loads its data or its
   // model ends it at once (nothing to save yet) rather than going unseen.
   const stopFile = process.env[STOP_FILE_ENV] || undefined;
@@ -448,7 +459,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       tok = await sharedTokenizer(tokenizerPath, firstCorpus);
     }
     const bpt = tokenBytes(tok.vocabSize);
-    if (!multipleParts && await fileExists(tokensPath)) {
+    // A split always rebuilds: the stamp does not record one, so an unsplit
+    // .tokens reused here would train on the tokens meant to be held out.
+    if (!multipleParts && holdout === 0 && await fileExists(tokensPath)) {
       // The reuse this guards. sharedTokenizer retrains the vocab whenever the
       // json is missing, so deleting it, or changing VOCAB, leaves a .tokens
       // built from a vocab that no longer exists. Every id in it is legal, so
@@ -482,6 +495,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         throw e;
       }
       await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
+      if (holdout > 0) {
+        const s = await splitHoldout(tokensPath, holdout, tok.export(), tok.vocabSize, tok.eosId);
+        console.log(
+          `Split: train part ${s.train} tokens -> ${tokensPath}, held-out tail ${s.holdout} ` +
+            `tokens -> ${holdoutPath(tokensPath)}` +
+            (s.atBoundary ? "" : " (no document boundary near the cut, so it splits a document)"),
+        );
+      }
     }
     src = await diskTokenSource(tokensPath, bpt);
     srcPath = tokensPath;
@@ -1182,6 +1203,15 @@ const INJECT_FLAGS: Flag[] = [
   },
 ];
 
+const HOLDOUT_FLAG: Flag = {
+  name: "holdout",
+  type: "number",
+  default: 0,
+  placeholder: "P",
+  describe:
+    "raw .txt input only: percent of the stream (not a fraction) to move into <stem>.holdout.tokens and leave out of training, for eval-loss --holdout 1; 0 = no split",
+};
+
 const STOP_DETAILS = `Ctrl+C (SIGINT) stops the run cleanly: it finishes the current step, writes a
 checkpoint the same way a scheduled one is written, prints its [ckpt @ N] line and exits
 with code 2. Resume with --resume <out> --start-step N and the same --steps. A stop that
@@ -1205,7 +1235,8 @@ export const pretrainCommand: Command = {
 Raw .txt input may be one file or comma-separated parts. Each part is read separately;
 comma-separated parts must all be .txt files; mixed .tokens and text lists are refused.
 derived .tokens and .tokenizer.json files use the first part's stem. The inline tokenizer
-reserves CURRICULUM_SPECIALS.
+reserves CURRICULUM_SPECIALS. --holdout P moves the last P percent of that stream into
+<stem>.holdout.tokens before training, as tokenize --holdout does.
 
 To CONTINUE an existing model (for example the published Minueza-3-95M-Base), pass --resume
 and repeat that checkpoint's architecture flags exactly; a mismatch aborts before any
@@ -1222,7 +1253,7 @@ ${STOP_DETAILS}`,
     "pretrain --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12",
     "pretrain --data more.tokens --out continued.gguf --steps 5000 --hidden 640 --layers 12 --resume Minueza-3-95M-Base.F32.gguf",
   ],
-  flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS],
+  flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS, HOLDOUT_FLAG],
   run: (v) => run(v, "pretrain"),
 };
 

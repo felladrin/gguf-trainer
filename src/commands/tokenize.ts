@@ -10,6 +10,9 @@
 //                                so the training run and inference reuse the exact
 //                                vocab the corpus was tokenized with.
 //
+// With --holdout P, the last P% of the stream moves to <out-prefix>.holdout.tokens
+// (stamped too), so eval-loss can score text the run never trained on.
+//
 // The corpus may span SEVERAL part files (comma-separated), and each part must stay
 // under V8's ~512 MB string cap, but the token output is streamed shard-by-shard,
 // so the total corpus can be multi-GB. The existing tokenizer is reused; no vocab
@@ -26,7 +29,14 @@
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import { readFileText, writeFileBytes } from "../io.ts";
-import { diskTokenSource, openTokenFile, stampTokenFile, tokenBytes } from "../data/tokens.ts";
+import {
+  diskTokenSource,
+  holdoutPath,
+  openTokenFile,
+  splitHoldout,
+  stampTokenFile,
+  tokenBytes,
+} from "../data/tokens.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
 
@@ -66,6 +76,7 @@ async function run(v: Values) {
   const vocabSize = v.num("vocab");
   const trainSampleMB = v.num("sample-mb");
   const tokenizerArg = v.opt("tokenizer") ?? "";
+  const holdout = v.num("holdout");
   if (v.bool("curriculum-specials")) {
     // The flag is kept for compatibility with existing scripts. A reused base
     // tokenizer already has its vocab frozen, so new specials cannot be added here.
@@ -77,6 +88,9 @@ async function run(v: Values) {
     fail(`--vocab must be >= 257 (256 byte tokens + specials), got ${vocabSize}`);
   }
   if (trainSampleMB <= 0) fail(`--sample-mb must be > 0, got ${trainSampleMB}`);
+  if (!(holdout >= 0 && holdout < 100)) {
+    fail(`--holdout is a percent in [0, 100), got ${holdout}`);
+  }
   const inPaths = inArg.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
 
   console.log("=== Felladrin's GGUF Trainer +∞ :: tokenize ===\n");
@@ -172,6 +186,15 @@ async function run(v: Values) {
   // After the self-check, not before it. A file that fails the round trip must
   // not ship with a valid identity beside it, or the next `pretrain` accepts it.
   await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
+  if (holdout > 0) {
+    const s = await splitHoldout(tokensPath, holdout, tok.export(), tok.vocabSize, tok.eosId);
+    console.log(
+      `Split: train part ${s.train} tokens -> ${tokensPath}\n` +
+        `Split: held-out tail ${s.holdout} tokens ` +
+        `(${(s.holdout / totalTokens * 100).toFixed(2)}%) -> ${holdoutPath(tokensPath)}` +
+        (s.atBoundary ? "" : "\n  no document boundary near the cut, so it splits a document"),
+    );
+  }
   console.log(`\n=== tokenize OK (${((Date.now() - t0) / 1000).toFixed(1)}s total) ===`);
 }
 
@@ -194,12 +217,18 @@ The base tokenizer must already carry any ChatML, reasoning or tool-call special
 later. Raw-text pretrain reserves CURRICULUM_SPECIALS inline when it trains a new base.
 --curriculum-specials is kept for compatibility and is ignored when reusing a tokenizer.
 
+--holdout P moves the last P percent of the stream (a percent, unlike eval-loss's
+--holdout fraction) into <out>.holdout.tokens, stamped like the train file. The cut moves
+back to a document boundary when one is near. Score it with eval-loss --holdout 1: the
+tail of the training file itself is text the run has seen.
+
 --text accepts several comma-separated part files. Each part must stay under ~480 MB (V8
 caps a single string), but the token output is streamed, so the corpus itself can be
 multi-GB.`,
   examples: [
     "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json",
     "tokenize --text corpus/p1.txt,corpus/p2.txt --out data/blend --tokenizer data/blend.tokenizer.json",
+    "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json --holdout 1",
   ],
   flags: [
     {
@@ -226,6 +255,14 @@ multi-GB.`,
       path: "file-in",
       describe:
         "the base model's tokenizer.json, reused verbatim; required unless <out>.tokenizer.json already exists",
+    },
+    {
+      name: "holdout",
+      type: "number",
+      default: 0,
+      placeholder: "P",
+      describe:
+        "percent of the stream (not a fraction) to move into <out>.holdout.tokens for eval-loss --holdout 1; 0 = no split",
     },
     {
       name: "vocab",

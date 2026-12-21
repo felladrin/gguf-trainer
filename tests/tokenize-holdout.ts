@@ -1,0 +1,246 @@
+// `--holdout P` splits the token stream into a train file and a held-out tail,
+// each stamped, so `eval-loss --holdout 1` scores tokens the run never saw.
+// The two files must be exactly the unsplit stream cut in two: same tokens, same
+// order, counts summing to the unsplit count.
+//
+// Run: bun --no-install tests/tokenize-holdout.ts
+
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BPETokenizer } from "../src/tokenizer/bpe.ts";
+import type { TokenizerData } from "../src/tokenizer/bpe.ts";
+import {
+  checkTokenFileId,
+  diskTokenSource,
+  holdoutPath,
+  splitHoldout,
+  stampTokenFile,
+  tokenBytes,
+  writeTokenFile,
+} from "../src/data/tokens.ts";
+
+function ok(cond: boolean, msg: string): void {
+  if (!cond) throw new Error(msg);
+}
+
+async function run(args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const proc = Bun.spawn(["bun", "--no-install", "cli.ts", ...args], {
+    cwd: import.meta.dir + "/..",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, out, err] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { code, out, err };
+}
+
+async function ids(path: string, bpt: 2 | 4): Promise<number[]> {
+  const src = await diskTokenSource(path, bpt);
+  try {
+    return src.window(0, src.length);
+  } finally {
+    src.close();
+  }
+}
+
+const dir = await mkdtemp(join(tmpdir(), "gguf-holdout-"));
+try {
+  const words = "the cat sat on a mat while dog ran far away from home".split(" ");
+  const docs = Array.from(
+    { length: 60 },
+    (_, d) =>
+      Array.from({ length: 5 + (d * 7) % 23 }, (_, i) => words[(d + i * 3) % words.length]).join(
+        " ",
+      ),
+  );
+  const textPath = join(dir, "corpus.txt");
+  await writeFile(textPath, docs.join("<|endoftext|>"));
+  const base = new BPETokenizer();
+  base.train(words.join(" "), 300);
+  const basePath = join(dir, "base.tokenizer.json");
+  await writeFile(basePath, JSON.stringify(base.export()));
+  const bpt = tokenBytes(base.vocabSize);
+  const eos = base.eosId;
+
+  // 1. The split helper on a hand-built stream, with a chunk small enough that
+  //    both the backward scan and the copy cross chunk boundaries.
+  {
+    const path = join(dir, "hand.tokens");
+    const stream = [5, eos, 5, 5, eos, 5, 5, 5, eos, 5, eos];
+    await writeTokenFile(path, stream, bpt);
+    await stampTokenFile(path, base.export(), base.vocabSize, bpt);
+    // 30% of 11 rounds to 3, so the target cut is 8 and the look-back reaches a
+    // cut of 5: the scan covers indices 4..7 and the last EOS there is at 4.
+    const s = await splitHoldout(path, 30, base.export(), base.vocabSize, eos, 2);
+    ok(s.train === 5 && s.holdout === 6 && s.atBoundary, `hand split: ${JSON.stringify(s)}`);
+    const train = await ids(path, bpt), held = await ids(holdoutPath(path), bpt);
+    ok(
+      JSON.stringify([...train, ...held]) === JSON.stringify(stream),
+      `hand split must be the stream cut in two: ${train} | ${held}`,
+    );
+    for (const p of [path, holdoutPath(path)]) {
+      const v = await checkTokenFileId(p, base.export(), base.vocabSize, bpt);
+      ok(v.status === "ok", `${p} must be stamped after the split: ${JSON.stringify(v)}`);
+    }
+
+    // No boundary within one held-out length: cut mid-document at the target.
+    const flat = join(dir, "flat.tokens");
+    const flatStream = Array.from({ length: 20 }, () => 5);
+    await writeTokenFile(flat, flatStream, bpt);
+    const f = await splitHoldout(flat, 10, base.export(), base.vocabSize, eos, 3);
+    ok(f.train === 18 && f.holdout === 2 && !f.atBoundary, `flat split: ${JSON.stringify(f)}`);
+  }
+
+  // 2. tokenize --holdout against an unsplit tokenize of the same corpus.
+  const full = join(dir, "full");
+  const unsplit = await run([
+    "tokenize",
+    "--text",
+    textPath,
+    "--out",
+    full,
+    "--tokenizer",
+    basePath,
+  ]);
+  ok(unsplit.code === 0, `unsplit tokenize failed: ${unsplit.err || unsplit.out}`);
+  ok(!existsSync(`${full}.holdout.tokens`), "no --holdout must write no held-out file");
+  const all = await ids(`${full}.tokens`, bpt);
+
+  const split = join(dir, "split");
+  const res = await run([
+    "tokenize",
+    "--text",
+    textPath,
+    "--out",
+    split,
+    "--tokenizer",
+    basePath,
+    "--holdout",
+    "10",
+  ]);
+  ok(res.code === 0, `tokenize --holdout 10 failed: ${res.err || res.out}`);
+  const trainPath = `${split}.tokens`, heldPath = `${split}.holdout.tokens`;
+  ok(
+    res.out.includes(trainPath) && res.out.includes(heldPath),
+    `tokenize --holdout must print both paths:\n${res.out}`,
+  );
+  const train = await ids(trainPath, bpt), held = await ids(heldPath, bpt);
+  ok(
+    train.length + held.length === all.length,
+    `counts must sum to the unsplit count: ${train.length} + ${held.length} vs ${all.length}`,
+  );
+  ok(
+    JSON.stringify([...train, ...held]) === JSON.stringify(all),
+    "train + held-out must be the unsplit stream, in order",
+  );
+  ok(
+    held.length >= Math.round(all.length * 0.1) && held.length <= 2 * Math.round(all.length * 0.1),
+    `held-out must hold 10% to 20% of ${all.length} tokens, got ${held.length}`,
+  );
+  ok(train[train.length - 1] === eos, "the corpus has boundaries, so the cut must land on one");
+  for (const p of [trainPath, heldPath]) {
+    const v = await checkTokenFileId(p, base.export(), base.vocabSize, bpt);
+    ok(v.status === "ok", `${p} must carry a valid stamp: ${JSON.stringify(v)}`);
+  }
+  // The app reads the corpus size for its budget from this line: after a split it
+  // must be the train part's, not the unsplit total.
+  ok(
+    new RegExp(`train part ${train.length} tokens`).test(res.out),
+    `tokenize must print the train part's count:\n${res.out}`,
+  );
+
+  // 3. Out-of-range values are usage errors, refused before any file is written.
+  for (const bad of ["100", "-1", "150"]) {
+    const prefix = join(dir, `bad${bad}`);
+    const r = await run([
+      "tokenize",
+      "--text",
+      textPath,
+      "--out",
+      prefix,
+      "--tokenizer",
+      basePath,
+      "--holdout",
+      bad,
+    ]);
+    ok(r.code === 1 && r.err.includes("--holdout"), `--holdout ${bad} must exit 1: ${r.err}`);
+    ok(!existsSync(`${prefix}.tokens`), `--holdout ${bad} must be refused before writing`);
+  }
+
+  // 4. Raw-text pretrain takes the same flag and trains on the train part. The
+  //    run stops at the LoRA-without-resume guard, after data loading.
+  const rawText = join(dir, "raw.txt");
+  await writeFile(rawText, docs.join("<|endoftext|>"));
+  const pre = [
+    "pretrain",
+    "--data",
+    rawText,
+    "--out",
+    join(dir, "model.gguf"),
+    "--steps",
+    "1",
+    "--hidden",
+    "64",
+    "--layers",
+    "1",
+    "--head-dim",
+    "16",
+    "--seq-len",
+    "16",
+    "--batch",
+    "1",
+    "--lora-rank",
+    "1",
+    "--holdout",
+    "10",
+  ];
+  const tokensIn = join(dir, "in.tokens");
+  await writeTokenFile(tokensIn, [5, eos], bpt);
+  const onTokens = [...pre];
+  onTokens[onTokens.indexOf("--data") + 1] = tokensIn;
+  const refused = await run(onTokens);
+  ok(
+    refused.code === 1 && refused.err.includes("--holdout") && refused.err.includes(".txt"),
+    `pretrain --holdout on a .tokens file must be refused: ${refused.err || refused.out}`,
+  );
+  // A first run without --holdout leaves an unsplit raw.tokens, which a plain
+  // run would reuse; the --holdout run after it must rebuild and split instead.
+  const first = await run(pre.slice(0, -2));
+  if (/no GPU adapter found/.test(first.err)) {
+    console.log("  SKIP pretrain --holdout check: no GPU adapter found");
+  } else {
+    ok(!existsSync(join(dir, "raw.holdout.tokens")), "a plain pretrain must not split");
+    const p = await run(pre);
+    ok(
+      p.err.includes("--lora-rank needs --resume"),
+      `pretrain should reach the LoRA guard: ${p.err}`,
+    );
+    const stem = join(dir, "raw");
+    const tok = BPETokenizer.fromData(
+      JSON.parse(await readFile(`${stem}.tokenizer.json`, "utf8")) as TokenizerData,
+    );
+    const pb = tokenBytes(tok.vocabSize);
+    const ptrain = await ids(`${stem}.tokens`, pb), pheld = await ids(`${stem}.holdout.tokens`, pb);
+    ok(
+      p.out.includes(`${stem}.tokens`) && p.out.includes(`${stem}.holdout.tokens`),
+      `pretrain --holdout must print both paths:\n${p.out}`,
+    );
+    ok(
+      pheld.length > 0 && ptrain[ptrain.length - 1] === tok.eosId,
+      "pretrain must split at a boundary",
+    );
+    for (const f of [`${stem}.tokens`, `${stem}.holdout.tokens`]) {
+      const v = await checkTokenFileId(f, tok.export(), tok.vocabSize, pb);
+      ok(v.status === "ok", `${f} must carry a valid stamp: ${JSON.stringify(v)}`);
+    }
+  }
+
+  console.log("tokenize-holdout: all assertions passed");
+} finally {
+  await rm(dir, { recursive: true, force: true });
+}

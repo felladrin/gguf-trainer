@@ -20,6 +20,7 @@ import {
   openWriter,
   readFileTextIfPresent,
   removeIfPresent,
+  truncateFile,
   WRITE_CHUNK_BYTES,
   writeFileBytes,
 } from "../io.ts";
@@ -413,4 +414,91 @@ export async function checkTokenFileWidth(
       `read as ${bytesPerToken}, which doubles or halves its token count silently. Score against ` +
       `the checkpoint whose vocab the file was built for.`,
   );
+}
+
+/** `x.tokens` -> `x.holdout.tokens`: where `--holdout` puts the held-out tail. */
+export function holdoutPath(tokensPath: string): string {
+  return `${tokensPath.replace(/\.tokens$/, "")}.holdout.tokens`;
+}
+
+export interface HoldoutSplit {
+  /** Tokens left in the train file. */
+  train: number;
+  /** Tokens moved to the held-out file. */
+  holdout: number;
+  /** Whether the cut landed on a document boundary. */
+  atBoundary: boolean;
+}
+
+/**
+ * Move the last `percent`% of a finished token file into `holdoutPath(tokensPath)`
+ * and stamp both, so `eval-loss --holdout 1` can score a checkpoint on tokens it
+ * never trained on. The tail of the training file itself is text the run has
+ * seen, which makes its loss optimistic by construction.
+ *
+ * The cut moves back to just after the last EOS before it, so no document is
+ * split between the files: the held-out half would continue a text the model
+ * trained on. It looks back at most one held-out length, so the held-out file
+ * holds between `percent`% and twice that. With no boundary in reach (one long
+ * document, or text with no <|endoftext|> markers) it cuts mid-document. Either
+ * way the two counts sum to the original exactly.
+ *
+ * The train file's stamp is dropped before anything changes and both stamps are
+ * written last, so an interrupted split leaves unstamped files, never a stamp
+ * over bytes it did not see. `chunk` exists so a test can cross the scan and
+ * copy boundaries with a few tokens.
+ */
+export async function splitHoldout(
+  tokensPath: string,
+  percent: number,
+  tokenizerData: unknown,
+  vocabSize: number,
+  eosId: number,
+  chunk: number = SCAN_CHUNK,
+): Promise<HoldoutSplit> {
+  if (!(percent > 0 && percent < 100)) {
+    throw new Error(`holdout percent must be in (0, 100), got ${percent}`);
+  }
+  const bpt = tokenBytes(vocabSize);
+  const heldPath = holdoutPath(tokensPath);
+  const src = await diskTokenSource(tokensPath, bpt);
+  const total = src.length;
+  const held = Math.max(1, Math.round(total * percent / 100));
+  const target = total - held;
+  let cut = target;
+  let atBoundary = false;
+  try {
+    if (target < 1) {
+      throw new Error(`${tokensPath} has ${total} tokens, too few to hold out ${percent}%`);
+    }
+    // An EOS at index i puts the cut at i + 1, kept within [floor, target] so the
+    // train file is never empty and the held-out file at most doubles.
+    const floor = Math.max(1, target - held);
+    search: for (let end = target; end > floor - 1; end -= chunk) {
+      const start = Math.max(floor - 1, end - chunk);
+      const w = src.window(start, end - start);
+      for (let i = w.length - 1; i >= 0; i--) {
+        if (w[i] === eosId) {
+          cut = start + i + 1;
+          atBoundary = true;
+          break search;
+        }
+      }
+    }
+    await removeIfPresent(tokenIdPath(tokensPath));
+    const out = await openTokenFile(heldPath, bpt);
+    try {
+      for (const { off, len } of chunkSpans(total - cut, chunk)) {
+        out.write(src.window(cut + off, len));
+      }
+    } finally {
+      out.close();
+    }
+  } finally {
+    src.close();
+  }
+  await truncateFile(tokensPath, cut * bpt);
+  await stampTokenFile(tokensPath, tokenizerData, vocabSize, bpt);
+  await stampTokenFile(heldPath, tokenizerData, vocabSize, bpt);
+  return { train: cut, holdout: total - cut, atBoundary };
 }
