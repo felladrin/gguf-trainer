@@ -572,8 +572,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   if (gradRankHandle) {
     console.log(
       `Grad rank: rank ${gradRank}, refit every ${gradRefitEvery} steps over ` +
-        `${gradRankHandle.adapted} projections; ${gradRankHandle.frozen} tensors frozen, ` +
-        `norms stay on AdamW. Weights stay dense on export`,
+        `${gradRankHandle.adapted} projections; ${gradRankHandle.frozen} untrained ` +
+        `(embeddings and readout), norms stay on AdamW. Weights stay dense on export`,
     );
     if (gradRankHandle.capLine) console.log(gradRankHandle.capLine);
   }

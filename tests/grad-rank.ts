@@ -180,6 +180,13 @@ function backwardFrom(out: Tensor, gradOut: Float32Array): void {
     ok(entryQ.requiresGrad === false, "projected weight frozen");
   }
   ok(capped && handle.capLine !== null, "cap is reported");
+  // The startup line prints `frozen`: projected matrices are trained through the
+  // lift, so only the tied embedding/readout counts as untrained here.
+  const untrained = model.params().filter((t) =>
+    !handle.auxParams.includes(t) && !handle.projections.some((p) => p.weight === t)
+  );
+  ok(untrained.length === 1, `tiny tied model has one untrained tensor, got ${untrained.length}`);
+  ok(handle.frozen === untrained.length, `frozen count ${handle.frozen} is the untrained tensors`);
   for (const t of model.params()) {
     const shouldTrain = handle.auxParams.includes(t);
     ok(t.requiresGrad === shouldTrain, `freeze/thaw contract for ${t.shape.join("x")}`);

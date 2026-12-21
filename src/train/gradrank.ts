@@ -35,6 +35,7 @@ export interface GradRankHandle {
   requestedRank: number;
   refitEvery: number;
   adapted: number;
+  /** Tensors left untrained (embeddings, an untied readout); projections are not counted. */
   frozen: number;
   /** Set when requestedRank exceeded min(out,in) on at least one matrix. */
   capped: { count: number; smallest: number } | null;
@@ -372,7 +373,9 @@ export function applyGradRank(
     requestedRank,
     refitEvery,
     adapted: projections.length,
-    frozen: model.params().length - auxParams.length,
+    // Projected matrices have requiresGrad off only so no dense gradient is
+    // built; the lift trains them.
+    frozen: model.params().length - auxParams.length - projections.length,
     capped,
     capLine,
   };
