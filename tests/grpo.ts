@@ -327,12 +327,12 @@ if (!gpu) {
         // Ctrl+C in a terminal signals the whole process group. The rollout
         // server must not be in it, or the first request kills the update's
         // rollouts instead of letting the update finish and save.
-        const startGrpo = (out: string, env: Record<string, string> = {}) => {
+        const startGrpo = (out: string, samples: number, env: Record<string, string> = {}) => {
           const grpo = spawn(
             process.execPath,
             [
               "--no-install", path.join(root, "cli.ts"), "grpo", ...common,
-              "--out", out, "--updates", "100", "--samples", "256", "--max-rounds", "1000",
+              "--out", out, "--updates", "100", "--samples", String(samples), "--max-rounds", "1000",
             ],
             {
               cwd: root,
@@ -371,7 +371,7 @@ if (!gpu) {
         };
 
         const intOut = path.join(dir, "sigint.gguf");
-        const run = startGrpo(intOut);
+        const run = startGrpo(intOut, 256);
         const server = await serverChild(run.grpo.pid!);
         if (server !== null) process.kill(-run.grpo.pid!, "SIGINT");
         const timer = setTimeout(() => process.kill(-run.grpo.pid!, "SIGKILL"), 60_000);
@@ -385,13 +385,13 @@ if (!gpu) {
         );
 
         const nowFile = path.join(dir, "stop-now");
-        const nowRun = startGrpo(path.join(dir, "now.gguf"), { GGUF_TRAINER_STOP_FILE: nowFile });
+        // Enough samples that the server is still sampling when "now" lands;
+        // the run exits before it would ever train on them.
+        const nowRun = startGrpo(path.join(dir, "now.gguf"), 20_000, {
+          GGUF_TRAINER_STOP_FILE: nowFile,
+        });
         const nowServer = await serverChild(nowRun.grpo.pid!);
-        if (nowServer !== null) {
-          fs.writeFileSync(nowFile, "");
-          await Bun.sleep(300);
-          fs.writeFileSync(nowFile, "now");
-        }
+        if (nowServer !== null) fs.writeFileSync(nowFile, "now");
         const nowTimer = setTimeout(() => process.kill(-nowRun.grpo.pid!, "SIGKILL"), 60_000);
         const nowCode = await nowRun.exited;
         clearTimeout(nowTimer);
@@ -400,7 +400,7 @@ if (!gpu) {
         if (orphaned) process.kill(nowServer!, "SIGKILL");
         check(
           "a second stop request exits at once without leaving its rollout server running",
-          nowServer !== null && nowCode === 2 && !orphaned,
+          nowServer !== null && nowCode === 2 && nowRun.output.stderr.includes("says now") && !orphaned,
           `${nowRun.output.stderr} server ${nowServer} orphaned ${orphaned}`,
         );
       }
