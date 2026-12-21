@@ -106,11 +106,12 @@ export function resumeFlagsArgv(resume: string): string[] {
   return resume.trim().split(/\s+/).filter(Boolean);
 }
 
-/** The last running total `tokenize` printed: the corpus size in tokens. */
+/** The corpus size in tokens `tokenize` printed: its last running total, or the
+ * train part's count when --holdout split the stream after it. */
 export function tokenCount(stdout: string[]): number | null {
   for (let i = stdout.length - 1; i >= 0; i--) {
-    const m = stdout[i].match(/running total (\d+)/);
-    if (m) return Number(m[1]);
+    const m = stdout[i].match(/running total (\d+)|train part (\d+)/);
+    if (m) return Number(m[1] ?? m[2]);
   }
   return null;
 }
@@ -324,7 +325,7 @@ export function recipes(): Recipe[] {
           id: "pretrain",
           title: "Train",
           purpose:
-            "Train the model on the text. It builds a tokenizer with a fixed cap of 16384 tokens (smaller on a small sample), reserves curriculum specials, and writes checkpoints so a stopped run can resume.",
+            "Train the model on the text. It builds a tokenizer with a fixed cap of 16384 tokens (smaller on a small sample), reserves curriculum specials, holds out the last 1% of the tokens as a .holdout.tokens file it never trains on, and writes checkpoints so a stopped run can resume.",
           note: BUDGET_NOTE,
           command: "pretrain",
           main: (c) =>
@@ -333,6 +334,7 @@ export function recipes(): Recipe[] {
               : ["steps", "seq-len", "batch"],
           prefill: (c) => ({
             data: c.outputs.text ?? "",
+            holdout: "1",
             out: `${c.project}/models/${c.project}.gguf`,
             ...SIZE_PRESETS.find((p) => p.id === c.outputs.size)?.values,
           }),
@@ -360,7 +362,7 @@ export function recipes(): Recipe[] {
           id: "tokenize",
           title: "Tokenize the text with the model's vocabulary",
           purpose:
-            "Turn the text into tokens with the vocabulary from the model itself, which the last step wrote beside the output prefix.",
+            "Turn the text into tokens with the vocabulary from the model itself, which the last step wrote beside the output prefix. The last 1% of the tokens goes to a .holdout.tokens file that training never reads, for the evaluate guide.",
           note:
             "agents.md calls this the step that goes wrong. Tokenize now requires the base tokenizer explicitly and aborts before training a fresh vocab when it is missing.",
           command: "tokenize",
@@ -369,6 +371,7 @@ export function recipes(): Recipe[] {
             text: c.outputs.text ?? "",
             out: `${c.project}/data/corpus`,
             tokenizer: c.outputs.tokenizer ?? "",
+            holdout: "1",
           }),
           outputs: tokenizeOutputs,
         },
@@ -471,11 +474,11 @@ export function recipes(): Recipe[] {
           purpose:
             "The average loss on fixed windows of a token file. Same seed, same windows: directly comparable across checkpoints.",
           note:
-            'Split a held-out set off the corpus before tokenizing it. The default 1% tail of the training file is text the run has already seen (agents.md, "Evaluate").',
+            'Pick the .holdout.tokens file that the scratch or continue guide wrote beside its token file (tokenize or pretrain --holdout): the model never trained on it, and --holdout 1 scores all of it. The tail of the training file is text the run has already seen (agents.md, "Evaluate").',
           optional: true,
           command: "eval-loss",
-          main: () => ["data", "windows"],
-          prefill: (c) => ({ model: c.outputs.base ?? "" }),
+          main: () => ["data", "holdout", "windows"],
+          prefill: (c) => ({ model: c.outputs.base ?? "", holdout: "1" }),
         },
         {
           kind: "job",

@@ -21,6 +21,7 @@ import {
   resumeFlagsArgv,
   SIZE_PRESETS,
   stepArgv,
+  tokenCount,
 } from "../app/src/shared/recipes.ts";
 import {
   argvToValues,
@@ -140,6 +141,11 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
       pre.argv.join(" ").includes("--hidden 128 --layers 2"),
     pre.argv.join(" "),
   );
+  check(
+    "scratch pretrain holds out 1% of the text for evaluation",
+    pre.argv.join(" ").includes("--holdout 1"),
+    pre.argv.join(" "),
+  );
   const b = budget(30, 2, 128, 1000, null);
   check(
     "the budget is steps x batch x seq-len, and its epochs",
@@ -180,6 +186,20 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
       tok.values.tokenizer === "more/data/corpus.tokenizer.json" &&
       tok.argv.includes("--tokenizer") && tok.argv.includes("more/data/corpus.tokenizer.json"),
     tok.argv.join(" "),
+  );
+  check(
+    "continue tokenize holds out 1% of the text for evaluation",
+    tok.argv.join(" ").includes("--holdout 1"),
+    tok.argv.join(" "),
+  );
+  check(
+    "after a split, the corpus size is the train part's, not the unsplit total",
+    tokenCount([
+          "  1000 tokens in 0.1s (running total 1000, 4.00 chars/token)",
+          "Split: train part 990 tokens -> more/data/corpus.tokens",
+          "Split: held-out tail 10 tokens (1.00%) -> more/data/corpus.holdout.tokens",
+        ]) === 990 &&
+      tokenCount(["  1000 tokens in 0.1s (running total 1000, 4.00 chars/token)"]) === 1000,
   );
   s = completeStep(r, s, 3, { values: tok.values, stdout: [] }, 4);
   const users = {
@@ -226,6 +246,16 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
     ft.values.mask === "c/data/chat.mask" && ft.values.template === "c/data/chat.template.txt" &&
       Number(ft.values.lr) === pretrainLr / 10,
     `lr ${ft.values.lr}`,
+  );
+}
+{
+  const ev = job(byId("evaluate"), "eval-loss");
+  const ctx = { project: "", outputs: { base: "/m/b.gguf" }, schema };
+  check(
+    "the evaluate step scores a whole held-out file, and says which file that is",
+    ev.prefill(ctx).holdout === "1" && ev.main(ctx).includes("holdout") &&
+      (ev.note ?? "").includes(".holdout.tokens"),
+    JSON.stringify(ev.prefill(ctx)),
   );
 }
 check(
