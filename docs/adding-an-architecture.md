@@ -27,8 +27,7 @@ bun tests/gradcheck.ts                      # your forward pass is now gradient-
 Then train something tiny and load it in llama.cpp:
 
 ```sh
-bun cli.ts tokenize --text corpus/any.txt --out data/tiny --vocab 2048
-bun cli.ts pretrain --arch myarch --data data/tiny.tokens \
+bun cli.ts pretrain --arch myarch --data corpus/any.txt \
   --out /tmp/t.gguf --hidden 128 --layers 2 --head-dim 32 --steps 20 --seq-len 128 --batch 2
 llama-completion -m /tmp/t.gguf -c 256 -n 20 -p "Once upon a time"
 ```

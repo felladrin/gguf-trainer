@@ -104,7 +104,7 @@ export function renderModel(path: string, main: HTMLElement) {
           button("Publish", () => go({ kind: "new-recipe", recipe: "publish", outputs })),
         ),
         j.chatml ? null : note(
-          "Fine-tuning for chat needs ChatML (<|im_start|>, <|im_end|>, <|endoftext|>) as single tokens in the vocabulary, and this model's vocabulary does not have them. A model trained here gets them from tokenize --curriculum-specials.",
+          "Fine-tuning for chat needs ChatML (<|im_start|>, <|im_end|>, <|endoftext|>) as single tokens in the vocabulary, and this model's vocabulary does not have them. The base tokenizer must already carry them; raw-text pretrain reserves CURRICULUM_SPECIALS inline when training a new base.",
           "warn",
         ),
       ));

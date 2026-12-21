@@ -30,6 +30,7 @@ import { fileURLToPath } from "node:url";
 import { readGGUFFileHeader } from "../src/gguf/gguf.ts";
 import { readOptStateFile } from "../src/backend/muon-gpu.ts";
 import { isStopLine, parseCkptLine, parseStepLine } from "../src/train/progress.ts";
+import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-sigint-"));
@@ -334,7 +335,20 @@ async function stopCases(ch: Channel) {
 try {
   const words = "the cat sat on the mat and the dog ran to the red ball in the park ".repeat(4000);
   fs.writeFileSync(path.join(dir, "corpus.txt"), words);
-  const tok = cli(["tokenize", "--text", "corpus.txt", "--out", "data", "--vocab", "300"]);
+  // Tokenize through the current contract: a tokenizer must be supplied.
+  // (This is a stop-path test, not a tokenizer test; the tokenizer itself is covered elsewhere.)
+  const baseTok = new BPETokenizer();
+  baseTok.train(words, 300);
+  fs.writeFileSync(path.join(dir, "base.tokenizer.json"), JSON.stringify(baseTok.export()));
+  const tok = cli([
+    "tokenize",
+    "--text",
+    "corpus.txt",
+    "--out",
+    "data",
+    "--tokenizer",
+    "base.tokenizer.json",
+  ]);
   const t = await tok.done;
   if (t.code !== 0) throw new Error(`tokenize exited ${t.code}: ${tok.stderr}`);
 
