@@ -27,9 +27,7 @@ change.
    MUST be encoded with the _same_ `data/blend.tokenizer.json`. You cannot introduce new tokens. The
    `configMatches` guard (`vocabSize` among the checked keys) aborts a resume whose architecture
    doesn't match the checkpoint.
-2. **`tokenize` reuses an existing tokenizer if one already sits at the output prefix**: copy the
-   frozen tokenizer to the new prefix _before_ running it, or it will train a fresh (incompatible)
-   vocab.
+2. **`tokenize` requires the frozen tokenizer explicitly**: pass `--tokenizer data/blend.tokenizer.json` (or place a `.tokenizer.json` at the output prefix). It no longer trains a fresh vocab.
 3. **The WSD schedule is anchored to `steps`; `--startStep` only offsets into it.** There is no
    first-class "new LR cycle on new data" mode: you drive it via `steps` / `startStep` (see below).
 4. **No in-loop validation.** `eval_val.ts` / `eval_mc.ts` exist but are not wired into the training
@@ -41,22 +39,17 @@ change.
 ```sh
 # 1. A new raw corpus (each part under ~480 MB). One source, not the blend,
 #    when the point is to isolate that corpus's effect:
-deno run -A cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
+bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 450 --parts 5 --out corpus/fineweb-edu.txt
 
-# 2. Reuse the FROZEN vocab: copy the tokenizer to the new prefix, so `tokenize`
-#    loads it instead of training a new, incompatible one.
-cp data/blend.tokenizer.json data/cpt.tokenizer.json
+# 2. Tokenize against the frozen vocab with the base tokenizer explicitly:
+bun cli.ts tokenize --text corpus/fineweb-edu-p1.txt,corpus/fineweb-edu-p2.txt \
+  --out data/cpt --tokenizer data/blend.tokenizer.json
 
-# 3. Tokenize against that frozen vocab (--vocab is ignored when the tokenizer
-#    file already exists at the prefix).
-deno run -A cli.ts tokenize --text corpus/fineweb-edu-p1.txt,corpus/fineweb-edu-p2.txt \
-  --out data/cpt --vocab 32768 --curriculum-specials
-
-# 4. A fresh WSD cycle from the finished checkpoint. --start-step 0 re-warms the
+# 3. A fresh WSD cycle from the finished checkpoint. --start-step 0 re-warms the
 #    LR from trained weights and cools down at the end of the NEW step count,
 #    which is the clean continual-pretraining shape.
-deno run -A cli.ts pretrain --data data/cpt.tokens --out out/base-cpt.gguf \
+bun cli.ts pretrain --data data/cpt.tokens --out out/base-cpt.gguf \
   --resume out/base.gguf --start-step 0 \
   --hidden 640 --layers 12 --head-dim 64 --window 1024 --max-seq 8192 \
   --steps <NEW_STEPS> --seq-len 2048 --batch 8 --lr 0.01 --checkpoint-every 500
