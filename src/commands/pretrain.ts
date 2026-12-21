@@ -380,6 +380,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const verdict: RunVerdict = resumePath
     ? decideRunVerdict({
       file: resumePath,
+      mode,
       record: recorded,
       startStepGiven,
       startStep,
@@ -390,6 +391,15 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     : { kind: "new", record: null, lines: [] };
   if (verdict.kind === "refuse") die(verdict.message);
   if (startStep < 0 || startStep >= steps) die(`--start-step must be in [0, ${steps})`);
+  if (
+    recorded && recorded.mode !== mode && verdict.kind === "new" &&
+    v.given("cold-optimizer") && !v.bool("cold-optimizer")
+  ) {
+    die(
+      `--no-cold-optimizer cannot import optimizer state from a ${recorded.mode} checkpoint ` +
+        `into a ${mode} run`,
+    );
+  }
   // A fine-tune inherits weights and starts a fresh optimizer: momentum from the
   // previous objective is not a warm start, it is a pull back toward it. A
   // continuation of the same fine-tune is the exception (run record, case 6).
@@ -429,9 +439,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   console.log(`=== ${mode}: ${arch.name} -> GGUF ===\n`);
   for (const line of verdict.lines) console.log(line);
-  const gpu = await requireGPU("training");
-  console.log("Device:");
-  for (const line of gpu.describeDevice()) console.log(line);
 
   // --- Tokens + tokenizer: pretokenized (.tokens) or raw (.txt) input ---
   let tok: BPETokenizer;
@@ -484,6 +491,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const tokenizerHash = await tokenizerFingerprint(tok.export());
   const dataName = basename(inputPath);
   const dataBytes = statSync(inputPath).size;
+  if (recorded && tokenizerHash !== recorded.tokenizer) {
+    die(
+      `--resume tokenizer mismatch (checkpoint ${recorded.tokenizer} vs current ${tokenizerHash}); ` +
+        `reuse the checkpoint's tokenizer byte for byte (invariant 1)`,
+    );
+  }
   if (verdict.kind === "continue") {
     for (
       const line of continuationWarnings(verdict.record, {
@@ -492,7 +505,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         loraRank,
         data: dataName,
         dataBytes,
-        tokenizer: tokenizerHash,
       })
     ) console.log(line);
   }
@@ -508,6 +520,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     dataBytes,
     tokenizer: tokenizerHash,
   };
+  const gpu = await requireGPU("training");
+  console.log("Device:");
+  for (const line of gpu.describeDevice()) console.log(line);
 
   const tokensPerStep = batch * seqLen;
   console.log(
@@ -1226,8 +1241,9 @@ compute with the field that differs. Every checkpoint records its run schedule u
 gguf_trainer.run.*; a continuation refuses a different --steps, --start-step, --lr or
 --aux-lr before any compute. An unfinished run resumed without --start-step prints the exact
 flags that continue it; --start-step 0 starts a new schedule from these weights, and a
-finished run starts one without the flag. Put the checkpoint's .optstate sidecar next to it
-and the optimizer resumes warm.
+finished run starts one without the flag. A mode change on a continuation or an unfinished
+resume is refused, and a tokenizer fingerprint mismatch is refused before the GPU adapter.
+Put the checkpoint's .optstate sidecar next to it and the optimizer resumes warm.
 
 The run writes its GGUF every --checkpoint-every steps, atomically, so an interrupted run
 always leaves a loadable model plus an .optstate to resume from. Add

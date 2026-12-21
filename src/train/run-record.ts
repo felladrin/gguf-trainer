@@ -169,6 +169,7 @@ function scheduleText(r: RunRecord): string {
 
 export interface VerdictInput {
   file: string;
+  mode: RunMode;
   record: RunRecord | null;
   startStepGiven: boolean;
   startStep: number;
@@ -197,6 +198,21 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
       lines: [
         `Run record: ${file} predates the run record, so the schedule cannot be checked`,
       ],
+    };
+  }
+  // A mode change is only legitimate when this is explicitly a new run. An
+  // unfinished checkpoint must not continue under the other mode's optimizer
+  // policy, and case 4 still allows --start-step 0 or a finished run to start
+  // a new mode. A mode-changing new run starts cold; same-mode runs keep their
+  // existing cold/warm defaults.
+  const startsNewRun = (startStepGiven && startStep === 0) ||
+    (!startStepGiven && record.step >= record.steps);
+  if (record.mode !== input.mode && !startsNewRun) {
+    return {
+      kind: "refuse",
+      record,
+      message: `--resume mode mismatch (checkpoint ${record.mode} vs current ${input.mode}); ` +
+        `a ${record.mode} checkpoint cannot continue as a ${input.mode} run`,
     };
   }
   // Case 2: an explicit positive --start-step is a continuation; refuse a
@@ -259,7 +275,7 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
       lines: [
         `Run record: ${file} records (${
           scheduleText(record)
-        }); starting a new run from these weights`,
+        }); starting a new ${input.mode} run from these weights`,
       ],
     };
   }
@@ -273,6 +289,10 @@ export function useColdOptimizer(
   verdict: RunVerdict,
   explicit: boolean | null,
 ): boolean {
+  // A sidecar belongs to the recorded objective. Never carry it into a new run
+  // of the other mode, even when the caller explicitly asks for a warm start;
+  // pretrain refuses that override before this function is called.
+  if (verdict.kind === "new" && verdict.record && verdict.record.mode !== mode) return true;
   if (explicit !== null) return explicit;
   return mode === "finetune" && verdict.kind !== "continue";
 }
@@ -283,10 +303,9 @@ export interface ContinuationState {
   loraRank: number;
   data: string;
   dataBytes: number;
-  tokenizer: string;
 }
 
-/** Case 5: differences on a continuation are one line per field, never an error. */
+/** Case 5: non-tokenizer differences on a continuation warn one line per field. The caller refuses a tokenizer fingerprint mismatch separately. */
 export function continuationWarnings(record: RunRecord, current: ContinuationState): string[] {
   const out: string[] = [];
   const warn = (field: string, given: string | number, checkpoint: string | number) => {
@@ -300,9 +319,6 @@ export function continuationWarnings(record: RunRecord, current: ContinuationSta
   if (current.data !== record.data) warn("--data", current.data, record.data);
   if (current.dataBytes !== record.dataBytes) {
     warn("--data size", `${current.dataBytes} bytes`, `${record.dataBytes} bytes`);
-  }
-  if (current.tokenizer !== record.tokenizer) {
-    warn("tokenizer", current.tokenizer, record.tokenizer);
   }
   return out;
 }
