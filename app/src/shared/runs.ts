@@ -119,9 +119,9 @@ export function stepCheckpointPath(out: string, step: number): string {
   return out.replace(/(\.gguf)?$/, `-step${step}.gguf`);
 }
 
-/** The optimizer sidecar beside a checkpoint (agents.md, invariant 3). */
-export function checkpointSidecarPath(checkpointPath: string): string {
-  return `${checkpointPath}.optstate`;
+/** The one optimizer sidecar the CLI writes, beside `--out` (agents.md, invariant 3). */
+export function optimizerSidecarPath(out: string): string {
+  return `${out}.optstate`;
 }
 
 export interface Checkpoint {
@@ -135,6 +135,29 @@ export interface Checkpoint {
   sizeMB: number;
   /** Loss from the log, or null when the file was found on disk but not in this run's log. */
   loss: number | null;
+}
+
+export interface CheckpointPrune {
+  /** The row to keep, or null when there is nothing to prune. */
+  latest: Checkpoint | null;
+  /** The rows to delete. Never includes the canonical `--out` row. */
+  doomed: Checkpoint[];
+}
+
+/**
+ * Which existing checkpoints "Delete all but the latest" removes. The canonical
+ * `--out` file is kept whenever it exists: Resume and Open the model both point
+ * there, and its sidecar is the only one the CLI writes.
+ */
+export function checkpointPrune(
+  checkpoints: (Checkpoint & { at?: number | null })[],
+  out: string | null,
+): CheckpointPrune {
+  const existing = checkpoints.filter((c) => c.exists);
+  if (existing.length <= 1) return { latest: null, doomed: [] };
+  const canonical = out === null ? undefined : existing.find((c) => c.path === out);
+  const latest = canonical ?? existing.reduce((a, b) => (a.step >= b.step ? a : b));
+  return { latest, doomed: existing.filter((c) => c.path !== latest.path) };
 }
 
 /** Every checkpoint a training run's log reports, oldest first. */
@@ -162,13 +185,11 @@ export interface DiskCheckpointFile {
 
 /** Parse the step number from a checkpoint file named like `<out>-stepN.gguf`. */
 export function stepFromCheckpointPath(out: string, path: string): number | null {
-  const dot = out.lastIndexOf(".");
-  const slash = Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\"));
-  const base = dot > slash ? out.slice(0, dot) : out;
-  const ext = dot > slash ? out.slice(dot) : ".gguf";
-  const prefix = `${base}-step`;
-  if (!path.startsWith(prefix) || !path.endsWith(ext)) return null;
-  const mid = path.slice(prefix.length, path.length - ext.length);
+  // The inverse of stepCheckpointPath: only a trailing `.gguf` is substituted,
+  // so --out model.gguf.bak keeps its `.bak` in the prefix.
+  const prefix = `${out.replace(/\.gguf$/, "")}-step`;
+  if (!path.startsWith(prefix) || !path.endsWith(".gguf")) return null;
+  const mid = path.slice(prefix.length, -".gguf".length);
   if (!/^[0-9]+$/.test(mid)) return null;
   return Number(mid);
 }
@@ -193,14 +214,22 @@ export function checkpointsFromFiles(
   const lastLogged = logged.at(-1)?.step ?? null;
   const keep = argv.includes("--keep-checkpoints");
 
-  const rows = new Map<string, Checkpoint>();
-  const key = (step: number, path: string) => `${step}\0${path}`;
+  // One row per step: a keep run writes both `<out>` and `<out>-stepN.gguf`
+  // for its last save, but that is one checkpoint, not two.
+  const rows = new Map<number, Checkpoint>();
   const add = (row: Checkpoint) => {
-    const k = key(row.step, row.path);
-    const prev = rows.get(k);
-    // Prefer a row that carries log metadata / exists.
-    if (!prev || (prev.loss === null && row.loss !== null) || (!prev.exists && row.exists)) {
-      rows.set(k, row);
+    const prev = rows.get(row.step);
+    if (!prev) {
+      rows.set(row.step, row);
+      return;
+    }
+    const canonicalLatest = (c: Checkpoint) => c.path === out && c.step === lastLogged;
+    if (canonicalLatest(row) && !canonicalLatest(prev)) {
+      rows.set(row.step, row);
+    } else if (!canonicalLatest(prev) && prev.loss === null && row.loss !== null) {
+      rows.set(row.step, row);
+    } else if (!canonicalLatest(prev) && !prev.exists && row.exists) {
+      rows.set(row.step, row);
     }
   };
 
@@ -222,25 +251,19 @@ export function checkpointsFromFiles(
   // step (so the "overwritten by a later one" note is truthful).
   for (const c of logged) {
     const path = keep ? stepCheckpointPath(out, c.step) : out;
-    const stepHasFile = [...rows.values()].some((r) => r.step === c.step && r.exists);
-    if (keep) {
-      if (stepHasFile) continue;
-      add({ step: c.step, path, current: true, exists: false, sizeMB: c.sizeMB, loss: c.loss });
-    } else {
-      const isLatest = c.step === lastLogged;
-      if (stepHasFile) continue; // represented by an on-disk file (canonical or kept copy)
-      add({
-        step: c.step,
-        path: out,
-        current: isLatest,
-        exists: false,
-        sizeMB: c.sizeMB,
-        loss: c.loss,
-      });
-    }
+    if (rows.has(c.step)) continue;
+    const isLatest = c.step === lastLogged;
+    add({
+      step: c.step,
+      path,
+      current: keep || isLatest,
+      exists: false,
+      sizeMB: c.sizeMB,
+      loss: c.loss,
+    });
   }
 
-  return [...rows.values()].sort((a, b) => a.step - b.step || a.path.localeCompare(b.path));
+  return [...rows.values()].sort((a, b) => a.step - b.step);
 }
 
 /** The loss curve, as parallel arrays: all points, kept for the hover readout and redraws. */

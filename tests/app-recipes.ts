@@ -23,10 +23,11 @@ import {
 } from "../app/src/shared/recipes.ts";
 import {
   argvToValues,
+  checkpointPrune,
   checkpointsFromFiles,
   checkpointsFromLog,
-  checkpointSidecarPath,
   decimate,
+  optimizerSidecarPath,
   resumeArgv,
   type Series,
   seriesFromLines,
@@ -162,10 +163,14 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
       pre.argv.join(" ").includes("--hidden 128 --layers 2"),
     pre.argv.join(" "),
   );
+  const scratchNote = job(r, "pretrain").note ?? "";
   check(
-    "scratch pretrain offers --keep-checkpoints (off by default, disk cost stated in the recipe note)",
-    !pre.argv.includes("--keep-checkpoints") && pre.values["keep-checkpoints"] === undefined,
-    pre.argv.join(" "),
+    "scratch pretrain offers --keep-checkpoints (off by default, real disk cost in the recipe note)",
+    !pre.argv.includes("--keep-checkpoints") && pre.values["keep-checkpoints"] === undefined &&
+      scratchNote.includes("--keep-checkpoints") &&
+      scratchNote.includes("Each kept save adds one GGUF copy") &&
+      scratchNote.includes("the single .optstate sidecar is overwritten in place"),
+    `${pre.argv.join(" ")} | ${scratchNote}`,
   );
   const b = budget(30, 2, 128, 1000, null);
   check(
@@ -206,6 +211,15 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
     pre.argv.join(" ").endsWith(resume) && pre.argv.filter((t) => t === "--hidden").length === 1 &&
       pre.argv.includes("/m/base.gguf") && !pre.argv.includes("999"),
     pre.argv.join(" "),
+  );
+  const continueNote = job(r, "pretrain").note ?? "";
+  check(
+    "continue pretrain offers --keep-checkpoints with the real disk cost",
+    !pre.argv.includes("--keep-checkpoints") && pre.values["keep-checkpoints"] === undefined &&
+      continueNote.includes("--keep-checkpoints") &&
+      continueNote.includes("Each kept save adds one GGUF copy") &&
+      continueNote.includes("the single .optstate sidecar is overwritten in place"),
+    `${pre.argv.join(" ")} | ${continueNote}`,
   );
   check(
     "resume flags parse to argv",
@@ -408,14 +422,32 @@ console.log("\n=== the chart and the checkpoints ===");
   );
 
   check(
-    "the sidecar path is the checkpoint path plus .optstate",
-    checkpointSidecarPath("/o/m-step10.gguf") === "/o/m-step10.gguf.optstate",
+    "the only sidecar the CLI writes is beside --out",
+    optimizerSidecarPath("/o/m.gguf") === "/o/m.gguf.optstate",
+  );
+  const roundTrips = [
+    ["out/lamb-rp.gguf", 200],
+    ["out/lamb-rp", 200],
+    ["out/v1.5/model.gguf", 0],
+    ["m.model", 10],
+    ["model.gguf.bak", 40],
+  ] as const;
+  check(
+    "step paths round-trip for every CLI --out shape, including a dotted non-.gguf suffix",
+    roundTrips.every(([p, n]) =>
+      stepFromCheckpointPath(p, stepCheckpointPath(p, n)) === n &&
+      stepCheckpointPath(p, n) === engineStepPath(p, n)
+    ),
+    JSON.stringify(roundTrips.map(([p, n]) => [p, stepCheckpointPath(p, n)])),
   );
   check(
-    "a kept checkpoint file name gives its step",
+    "a kept checkpoint file name gives its step and rejects lookalikes",
     stepFromCheckpointPath("/o/m.gguf", "/o/m-step10.gguf") === 10 &&
       stepFromCheckpointPath("/o/m.gguf", "/o/m-step10.gguf.optstate") === null &&
-      stepFromCheckpointPath("/o/m.gguf", "/o/other-step10.gguf") === null,
+      stepFromCheckpointPath("/o/m.gguf", "/o/other-step10.gguf") === null &&
+      stepFromCheckpointPath("/o/m.gguf", "/o/m-step10.gguf.bak") === null &&
+      stepFromCheckpointPath("model.gguf.bak", "model-step40.gguf") === null &&
+      stepFromCheckpointPath("model.gguf.bak", "model.gguf.bak-step40.gguf.optstate") === null,
   );
 
   const diskRows = checkpointsFromFiles(["--out", "/o/m.gguf"], lines, [
@@ -433,6 +465,30 @@ console.log("\n=== the chart and the checkpoints ===");
     JSON.stringify(diskRows),
   );
 
+  const keepFiles = [
+    { path: "/o/m.gguf", sizeMB: 2, step: null },
+    { path: "/o/m-step10.gguf", sizeMB: 2, step: 10 },
+    { path: "/o/m-step20.gguf", sizeMB: 2, step: 20 },
+  ];
+  const keepRows = checkpointsFromFiles(
+    ["--out", "/o/m.gguf", "--keep-checkpoints"],
+    lines,
+    keepFiles,
+  );
+  const reversedKeepRows = checkpointsFromFiles(
+    ["--out", "/o/m.gguf", "--keep-checkpoints"],
+    lines,
+    [...keepFiles].reverse(),
+  );
+  check(
+    "a keep run has one row per step, with canonical out as the latest step regardless of scan order",
+    same(keepRows.map((c) => [c.step, c.path]), [
+      [10, "/o/m-step10.gguf"],
+      [20, "/o/m.gguf"],
+    ]) &&
+      same(reversedKeepRows.map((c) => [c.step, c.path]), keepRows.map((c) => [c.step, c.path])),
+    JSON.stringify({ keepRows, reversedKeepRows }),
+  );
   const plainDisk = checkpointsFromFiles(["--out", "/o/m.gguf"], lines, [
     { path: "/o/m.gguf", sizeMB: 2, step: null },
   ]);
@@ -443,6 +499,45 @@ console.log("\n=== the chart and the checkpoints ===");
       [20, "/o/m.gguf", true, true],
     ]),
     JSON.stringify(plainDisk),
+  );
+  const plainWithCopies = checkpointsFromFiles(["--out", "/o/m.gguf"], lines, keepFiles);
+  check(
+    "a plain run keeps one row per step, prefers canonical out at the latest step, and includes older copies",
+    same(plainWithCopies.map((c) => [c.step, c.path, c.exists]), [
+      [10, "/o/m-step10.gguf", true],
+      [20, "/o/m.gguf", true],
+    ]),
+    JSON.stringify(plainWithCopies),
+  );
+  const plainWithLatestCopy = checkpointsFromFiles(["--out", "/o/m.gguf"], lines, [
+    { path: "/o/m.gguf", sizeMB: 2, step: null },
+    { path: "/o/m-step20.gguf", sizeMB: 2, step: 20 },
+  ]);
+  check(
+    "a hand-copied latest step does not duplicate the canonical row",
+    same(plainWithLatestCopy.filter((c) => c.step === 20).map((c) => [c.path, c.exists]), [
+      ["/o/m.gguf", true],
+    ]) && new Set(plainWithLatestCopy.map((c) => c.step)).size === plainWithLatestCopy.length,
+    JSON.stringify(plainWithLatestCopy),
+  );
+  check(
+    "the one-checkpoint keep layout has nothing to prune",
+    checkpointPrune(
+      checkpointsFromFiles(
+        ["--out", "/o/m.gguf", "--keep-checkpoints"],
+        [lines[3]],
+        keepFiles.filter((f) => f.path !== "/o/m-step10.gguf"),
+      ),
+      "/o/m.gguf",
+    ).doomed.length === 0,
+  );
+  const prune = checkpointPrune(keepRows, "/o/m.gguf");
+  check(
+    "prune keeps canonical out and sidecar, deleting only older step files",
+    prune.latest?.path === "/o/m.gguf" &&
+      prune.latest.step === 20 &&
+      same(prune.doomed.map((c) => c.path), ["/o/m-step10.gguf"]),
+    JSON.stringify(prune),
   );
 }
 

@@ -7,8 +7,9 @@ import type { LogLine } from "../../shared/rpc.ts";
 import {
   argvToValues,
   type Checkpoint,
-  checkpointSidecarPath,
+  checkpointPrune,
   flagValue,
+  optimizerSidecarPath,
   resumeArgv,
 } from "../../shared/runs.ts";
 import { parseCkptLine, parseStepLine } from "../../../../src/train/progress.ts";
@@ -91,6 +92,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     );
     return () => {};
   }
+  const runOut = flagValue(r0.argv, "out");
 
   const renderHead = (r: JobState) => {
     const step = r.lastStep;
@@ -215,31 +217,34 @@ export function renderRun(id: string, main: HTMLElement): () => void {
         ),
       );
     }
-    const out = flagValue(r.argv, "out");
-    if (r.status === "succeeded" && TRAINS.has(r.command) && out) {
-      items.push(button("Open the model", () => go({ kind: "model", path: out })));
+    if (r.status === "succeeded" && TRAINS.has(r.command) && runOut) {
+      items.push(button("Open the model", () => go({ kind: "model", path: runOut })));
     }
     actions.replaceChildren(...items);
   };
 
   const deleteCheckpoint = async (c: Checkpoint) => {
-    const sidecar = checkpointSidecarPath(c.path);
-    const msg =
-      `Delete this checkpoint?\n\n${c.path}\n${sidecar}\n\nThis moves nothing to Trash; it deletes the GGUF and its .optstate sidecar.`;
+    const canonical = runOut !== null && c.path === runOut;
+    const sidecarText = canonical
+      ? `${
+        optimizerSidecarPath(runOut)
+      }\n\nThis moves nothing to Trash; it deletes the GGUF and its .optstate sidecar.`
+      : `any .optstate sidecar beside it\n\nThis moves nothing to Trash; it deletes the GGUF and any .optstate sidecar beside it. A kept checkpoint normally has no sidecar.`;
+    const msg = `Delete this checkpoint?\n\n${c.path}\n${sidecarText}`;
     if (!confirm(msg)) return;
     await rpc.request.deleteCheckpoint({ id, path: c.path });
     await refreshSeries();
   };
 
   const pruneAllButLatest = async () => {
-    const existing = checkpoints.filter((c) => c.exists);
-    if (existing.length <= 1) return;
-    const latest = existing.reduce((a, b) => (a.step >= b.step ? a : b));
-    const doomed = existing.filter((c) => c.path !== latest.path);
-    if (doomed.length === 0) return;
+    const { latest, doomed } = checkpointPrune(checkpoints, runOut);
+    if (!latest || doomed.length === 0) return;
+    const kept = runOut && latest.path === runOut
+      ? `The kept checkpoint is ${runOut}; its .optstate sidecar stays.`
+      : `The kept checkpoint is ${latest.path}.`;
     const msg = `Delete ${doomed.length} checkpoint${
       doomed.length === 1 ? "" : "s"
-    } and keep only the latest (step ${latest.step})?\n\nEach deleted checkpoint also deletes its .optstate sidecar.`;
+    } and keep only the latest (step ${latest.step})?\n\n${kept} Deleting a step file also deletes any .optstate sidecar beside it.`;
     if (!confirm(msg)) return;
     for (const c of doomed) await rpc.request.deleteCheckpoint({ id, path: c.path });
     await refreshSeries();
@@ -254,7 +259,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
 
   const renderCheckpoints = () => {
     if (!TRAINS.has(r0.command)) return;
-    const existing = checkpoints.filter((c) => c.exists);
+    const prune = checkpointPrune(checkpoints, runOut);
     const rows = checkpoints.map((c) =>
       el(
         "tr",
@@ -301,7 +306,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
           className: "note",
           textContent: "No checkpoint yet. A run writes one every --checkpoint-every steps.",
         }),
-      existing.length > 1
+      prune.doomed.length > 0
         ? el(
           "div",
           { className: "actions-row" },
@@ -310,12 +315,12 @@ export function renderRun(id: string, main: HTMLElement): () => void {
         : null,
       rows.length && !r0.argv.includes("--keep-checkpoints")
         ? note(
-          "Each checkpoint overwrites the same file, so only the latest can be opened. Add --keep-checkpoints before the run to keep every one. Each kept checkpoint also keeps its .optstate sidecar, so disk use grows by about one checkpoint plus one sidecar per save.",
+          "Each checkpoint overwrites the same file, so only the latest can be opened. Add --keep-checkpoints before the run to keep every one. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
         )
         : null,
       rows.length && r0.argv.includes("--keep-checkpoints")
         ? note(
-          "Deleting a checkpoint removes its GGUF and its .optstate sidecar. Files copied aside with the same name pattern also appear here.",
+          "Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place. Deleting the canonical output also removes its sidecar; a step file has no sidecar unless one was placed beside it. Files copied aside with the same name pattern also appear here.",
         )
         : null,
     ));

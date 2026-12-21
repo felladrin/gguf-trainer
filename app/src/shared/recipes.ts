@@ -346,7 +346,7 @@ export function recipes(): Recipe[] {
           purpose:
             "Train the model on the token file. It writes a checkpoint now and then, so a stopped run can resume.",
           note: BUDGET_NOTE +
-            " Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept checkpoint also keeps its .optstate sidecar, so disk use grows by about one checkpoint plus one sidecar per save.",
+            " Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
           command: "pretrain",
           main: (c) =>
             c.outputs.size === "custom"
@@ -396,7 +396,7 @@ export function recipes(): Recipe[] {
           purpose: "Continue training from the model's own weights and optimizer state.",
           note:
             "Keep --steps the same across resumes: the learning-rate schedule is derived from it (agents.md, invariant 6). " +
-            "Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept checkpoint also keeps its .optstate sidecar, so disk use grows by about one checkpoint plus one sidecar per save.",
+            "Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
           command: "pretrain",
           main: () => ["steps", "seq-len", "batch", "lr", "keep-checkpoints"],
           prefill: (c) => ({
