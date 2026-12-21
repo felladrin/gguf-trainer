@@ -66,7 +66,17 @@ try {
     "inspect read the checkpoint",
     (await run(["inspect", "--model", modelPath])).includes("general.architecture = gemma3"),
   );
-  await run(["tokenize", "--text", textPath, "--out", path.join(dir, "corpus"), "--vocab", "300"]);
+  const tokPath = path.join(dir, "base.tokenizer.json");
+  fs.writeFileSync(tokPath, JSON.stringify(tok.export()));
+  await run([
+    "tokenize",
+    "--text",
+    textPath,
+    "--out",
+    path.join(dir, "corpus"),
+    "--tokenizer",
+    tokPath,
+  ]);
   check("tokenize wrote a token file", fs.existsSync(path.join(dir, "corpus.tokens")));
 
   check(

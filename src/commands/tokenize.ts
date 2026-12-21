@@ -1,8 +1,7 @@
 // Pretokenize a raw UTF-8 text corpus into the trainer's binary token format.
 //
-// Trains a byte-level BPE vocab on a bounded sample of the corpus (BPE converges
-// on a few MB; encoding the whole thing to learn the vocab is wasteful), then
-// encodes the entire corpus document-by-document and writes three files:
+// Encodes the corpus with an existing tokenizer (the base model's tokenizer,
+// reused verbatim) and writes three files:
 //
 //   <out-prefix>.tokens          bare little-endian tokens (tokenBytes-wide)
 //   <out-prefix>.tokens.id       which tokenizer produced the stream, so a later
@@ -13,23 +12,21 @@
 //
 // The corpus may span SEVERAL part files (comma-separated), and each part must stay
 // under V8's ~512 MB string cap, but the token output is streamed shard-by-shard,
-// so the total corpus can be multi-GB. The vocab is trained on a sample of the
-// FIRST part (`corpus` shuffles its output, so that prefix is representative).
+// so the total corpus can be multi-GB. The existing tokenizer is reused; no vocab
+// is trained here.
 //
 // Documents are split on the "<|endoftext|>" marker (TinyStories and most raw
 // dumps use it) and rejoined with the single EOS token id, so the model sees a
 // clean boundary token between documents instead of the literal characters.
 //
-// --curriculum-specials reserves CURRICULUM_SPECIALS (ChatML turns, think and
-// tool tags) in the vocab. It is REQUIRED when the model will later be
-// fine-tuned for chat: the vocab and embeddings freeze at pretraining, so a
-// later stage cannot add a special token without discarding trained embeddings.
+// --curriculum-specials is kept for compatibility and is ignored when reusing a
+// tokenizer. ChatML, think and tool specials must already be in that tokenizer;
+// the vocab and embeddings freeze at pretraining.
 
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import { readFileText, writeFileBytes } from "../io.ts";
 import { diskTokenSource, openTokenFile, stampTokenFile, tokenBytes } from "../data/tokens.ts";
-import { CURRICULUM_SPECIALS } from "../data/chat.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
 
@@ -68,7 +65,14 @@ async function run(v: Values) {
   const outPrefix = v.str("out");
   const vocabSize = v.num("vocab");
   const trainSampleMB = v.num("sample-mb");
-  const specials = v.bool("curriculum-specials") ? CURRICULUM_SPECIALS : undefined;
+  const tokenizerArg = v.opt("tokenizer") ?? "";
+  if (v.bool("curriculum-specials")) {
+    // The flag is kept for compatibility with existing scripts. A reused base
+    // tokenizer already has its vocab frozen, so new specials cannot be added here.
+    console.log(
+      "Note: --curriculum-specials is ignored when reusing a tokenizer (the vocab is frozen).",
+    );
+  }
   if (vocabSize < 257) {
     fail(`--vocab must be >= 257 (256 byte tokens + specials), got ${vocabSize}`);
   }
@@ -77,32 +81,38 @@ async function run(v: Values) {
 
   console.log("=== Felladrin's GGUF Trainer +∞ :: tokenize ===\n");
 
-  // 1. Train BPE on a bounded sample of the FIRST part (or reuse an existing
-  //    tokenizer). Cutting mid-document is fine for a vocab; strip doc markers
-  //    so "<|endoftext|>" pieces don't pollute the merges. The tokenizer is
-  //    saved BEFORE encoding, so a failure in the (long) encode never loses the
-  //    (long) vocab training: a re-run reuses it.
+  // 1. Resolve the tokenizer before encoding. Continuing a base model must
+  //    reuse its tokenizer byte for byte (agents.md invariant 1); training a
+  //    fresh vocab here would silently produce an incompatible corpus. Accept an
+  //    explicit --tokenizer, or a tokenizer.json already beside the output
+  //    prefix. When neither exists, abort before training a vocab and name the
+  //    fix.
   const t0 = Date.now();
   const fs = await import("node:fs");
   const tokenizerPath = `${outPrefix}.tokenizer.json`;
   let text = await readFileText(inPaths[0]);
   if (text.length === 0) fail(`${inPaths[0]} is empty`);
   let tok: BPETokenizer;
-  if (fs.existsSync(tokenizerPath)) {
-    tok = BPETokenizer.fromData(JSON.parse(await readFileText(tokenizerPath)) as TokenizerData);
-    console.log(`Vocab: reused ${tokenizerPath} (${tok.vocabSize} tokens)`);
+  const tokenizerSource = tokenizerArg || (fs.existsSync(tokenizerPath) ? tokenizerPath : "");
+  if (tokenizerSource) {
+    let tokData: TokenizerData;
+    try {
+      tokData = JSON.parse(await readFileText(tokenizerSource)) as TokenizerData;
+    } catch (e) {
+      fail(
+        `cannot read tokenizer ${tokenizerSource} (${e}); pass --tokenizer <base.tokenizer.json>`,
+      );
+    }
+    tok = BPETokenizer.fromData(tokData);
+    if (tokenizerSource !== tokenizerPath) {
+      await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
+    }
+    console.log(`Vocab: reused ${tokenizerSource} (${tok.vocabSize} tokens) -> ${tokenizerPath}`);
   } else {
-    const sampleChars = Math.floor(trainSampleMB * 1024 * 1024);
-    const sample = text.slice(0, sampleChars).split(DOC_SEP).join("\n");
-    const tTrain = Date.now();
-    tok = new BPETokenizer();
-    tok.train(sample, vocabSize, specials);
-    await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
-    console.log(
-      `Vocab: trained to ${tok.vocabSize} tokens on ${(sample.length / 1e6).toFixed(1)}M-char ` +
-        `sample (${tok.merges.length} merges${
-          specials ? `, ${specials.length} curriculum specials reserved` : ""
-        }, ${((Date.now() - tTrain) / 1000).toFixed(1)}s) -> ${tokenizerPath}`,
+    fail(
+      `no tokenizer for ${outPrefix}.tokens: pass --tokenizer <base.tokenizer.json> ` +
+        `(the base model's tokenizer, reused verbatim), or place a tokenizer.json at ` +
+        `${tokenizerPath}. Training a fresh vocab would make the corpus incompatible with the model.`,
     );
   }
   const bpt = tokenBytes(tok.vocabSize);
@@ -170,23 +180,26 @@ export const tokenizeCommand: Command = {
   group: "prepare data",
   gpu: false,
   summary: "Turn a text corpus into the binary token stream the trainer reads.",
-  details: `Trains a byte-level BPE vocab on a bounded sample of the corpus, then encodes the
-whole thing and writes three files:
+  details: `Encodes a text corpus with an existing tokenizer and writes three files:
 
   <out>.tokens           the token stream the trainer memory-maps
   <out>.tokenizer.json   the vocab and merges, which every later stage MUST reuse verbatim
   <out>.tokens.id        which tokenizer produced the stream; later stages refuse a mismatch
 
-Pass --curriculum-specials when the model will later be fine-tuned for chat, reasoning or
-tool calls. The vocab and embedding matrix freeze when pretraining starts, so those special
-tokens have to exist before the first step or no later stage can use them.
+Pass --tokenizer to name the base model's tokenizer.json. If a tokenizer.json already sits
+beside the output prefix, it is reused. When neither exists, the command aborts before
+training a vocab, because a fresh vocab would make the corpus incompatible with the model.
+
+The base tokenizer must already carry any ChatML, reasoning or tool-call specials needed
+later. Raw-text pretrain reserves CURRICULUM_SPECIALS inline when it trains a new base.
+--curriculum-specials is kept for compatibility and is ignored when reusing a tokenizer.
 
 --text accepts several comma-separated part files. Each part must stay under ~480 MB (V8
 caps a single string), but the token output is streamed, so the corpus itself can be
-multi-GB. The vocab is trained on a sample of the first part.`,
+multi-GB.`,
   examples: [
-    "tokenize --text corpus/blend.txt --out data/blend --vocab 32768 --curriculum-specials",
-    "tokenize --text corpus/p1.txt,corpus/p2.txt --out data/big --vocab 32768",
+    "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json",
+    "tokenize --text corpus/p1.txt,corpus/p2.txt --out data/blend --tokenizer data/blend.tokenizer.json",
   ],
   flags: [
     {
@@ -207,22 +220,30 @@ multi-GB. The vocab is trained on a sample of the first part.`,
         "output prefix; writes <prefix>.tokens, <prefix>.tokens.id and <prefix>.tokenizer.json",
     },
     {
+      name: "tokenizer",
+      type: "string",
+      placeholder: "PATH",
+      path: "file-in",
+      describe:
+        "the base model's tokenizer.json, reused verbatim; required unless <out>.tokenizer.json already exists",
+    },
+    {
       name: "vocab",
       type: "number",
       default: 8192,
-      describe: "BPE vocab size, including the 256 byte tokens and any specials",
+      describe: "kept for compatibility; tokenize no longer trains a vocab",
     },
     {
       name: "sample-mb",
       type: "number",
       default: 10,
-      describe: "megabytes of the corpus used to train the vocab",
+      describe: "kept for compatibility; tokenize no longer trains a vocab",
     },
     {
       name: "curriculum-specials",
       type: "boolean",
       describe:
-        "reserve the ChatML, <think> and tool-call tokens now, so a later fine-tune can use them",
+        "kept for compatibility; ignored because the base tokenizer is reused and must already carry specials",
     },
   ],
   run: run,
