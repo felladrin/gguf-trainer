@@ -265,7 +265,8 @@ There is no KV cache: every token re-forwards the trailing window.`,
     {
       name: "messages",
       type: "string",
-      placeholder: "JSON",
+      placeholder: "PATH",
+      path: "file-in",
       describe:
         "the conversation as a JSON array of {role, content} objects, or a path to one; must end with a user turn; needs --chat",
     },

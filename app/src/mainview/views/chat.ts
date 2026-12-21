@@ -2,14 +2,9 @@
 // conversation, and each turn runs one `generate --chat` job that renders it
 // with the checkpoint's chat template or the default ChatML template.
 
-import type { JobState } from "../../shared/jobs.ts";
+import type { ChatMessage, JobState } from "../../shared/jobs.ts";
 import { go, listen, rpc, state } from "../app.ts";
 import { basename, button, el, kids, note } from "../dom.ts";
-
-interface ChatMessage {
-  role: "user" | "assistant";
-  content: string;
-}
 
 interface Turn {
   prompt: string;
@@ -137,22 +132,18 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
       error.textContent = "Wait for the current reply before sending another prompt.";
       return;
     }
-    // The whole conversation goes to one generate job, rendered by the CLI with
-    // the checkpoint's template or the default ChatML fallback. Inline JSON keeps
-    // the value in one argv element whatever the earlier turns contain.
+    // The main process writes the complete conversation to a run input file and
+    // passes its absolute path, so a long session never grows one argv element.
     const conversation: ChatMessage[] = [...messages, { role: "user", content: text }];
-    const argv = [
-      "--model",
-      model,
-      "--chat",
-      `--messages=${JSON.stringify(conversation)}`,
-      "--completion-only",
-    ];
-    if (max.value.trim() !== maxDefault) argv.push("--max-tokens", max.value.trim());
+    const maxTokens = max.value.trim() !== maxDefault ? max.value.trim() : undefined;
     starting = true;
     renderTurns();
     try {
-      const { id } = await rpc.request.startJob({ command: "generate", argv });
+      const { id } = await rpc.request.startChatJob({
+        model,
+        messages: conversation,
+        ...(maxTokens === undefined ? {} : { maxTokens }),
+      });
       turns.push({ prompt: text, jobId: id, output: null, error: null });
       prompt.value = "";
     } catch (e) {
