@@ -23,7 +23,8 @@ import {
   srcRowAdamState,
 } from "../src/backend/gradrank-gpu.ts";
 import { type GpuBuffer, initWebGPU, type WebGPUBackend } from "../src/backend/webgpu.ts";
-import { grid2D } from "../src/backend/wgsl.ts";
+import { ceilDiv, GEMM_BM, GEMM_BN, grid2D, srcGemm } from "../src/backend/wgsl.ts";
+import { reduceGroups, srcSsqPartial, srcSsqStore } from "../src/backend/adamw-gpu.ts";
 import { trainLMGpuResident } from "../src/backend/train-gpu.ts";
 import { AdamWGpu } from "../src/backend/adamw-gpu.ts";
 import { AdamW } from "../src/train/adam.ts";
@@ -260,6 +261,52 @@ async function linearProjectedBackward(gpu: WebGPUBackend): Promise<void> {
   }
 }
 
+async function diagnosticParity(gpu: WebGPUBackend): Promise<void> {
+  const rng = mulberry32(0x58d1);
+  const tokens = 5, outDim = 4, inDim = 7, rank = 3;
+  const x = randomArray(tokens * inDim, rng);
+  const dy = randomArray(tokens * outDim, rng);
+  const S = randomArray(rank * inDim, rng);
+  const Q = fitBasisHost(S, rank, inDim, mulberry32(91));
+  const dense = denseDW(dy, x, tokens, outDim, inDim);
+  const projected = projectGradHost(dense, outDim, inDim, Q, rank);
+  const xBuf = state(gpu, x), dyBuf = state(gpu, dy), qBuf = state(gpu, Q);
+  const denseBuf = state(gpu, new Float32Array(outDim * inDim));
+  const projectedBuf = state(gpu, new Float32Array(outDim * rank));
+  const xqBuf = state(gpu, new Float32Array(tokens * rank));
+  gpu.dispatchNow(
+    srcGemm("TN", false, outDim, inDim, tokens),
+    [dyBuf, xBuf, denseBuf],
+    ceilDiv(inDim, GEMM_BN),
+    ceilDiv(outDim, GEMM_BM),
+    "gradrank-test-diag-dense",
+  );
+  projectedGradientGpu(gpu, xBuf, dyBuf, qBuf, projectedBuf, xqBuf, outDim, inDim, rank, tokens);
+  const partialBuf = state(
+    gpu,
+    new Float32Array(Math.max(reduceGroups(outDim * inDim), reduceGroups(outDim * rank))),
+  );
+  const diagBuf = state(gpu, new Float32Array(2));
+  const groupsDW = reduceGroups(outDim * inDim), groupsG = reduceGroups(outDim * rank);
+  gpu.prepareDispatch(srcSsqPartial(outDim * inDim, groupsDW), [denseBuf, partialBuf], groupsDW)();
+  gpu.prepareDispatch(srcSsqStore(groupsDW, 0), [partialBuf, diagBuf], 1)();
+  gpu.prepareDispatch(srcSsqPartial(outDim * rank, groupsG), [projectedBuf, partialBuf], groupsG)();
+  gpu.prepareDispatch(srcSsqStore(groupsG, 1), [partialBuf, diagBuf], 1)();
+  const got = await gpu.readStateBuffer(diagBuf, 2);
+  const sum = (a: Float32Array) => a.reduce((acc, x) => acc + x * x, 0);
+  compare("grad-rank diagnostic dense SSQ", got.slice(0, 1), Float32Array.of(sum(dense)), FWD);
+  compare(
+    "grad-rank diagnostic projected SSQ",
+    got.slice(1, 2),
+    Float32Array.of(sum(projected)),
+    FWD,
+  );
+  const expectedKeep = Math.sqrt(sum(projected) / sum(dense));
+  const gotKeep = Math.sqrt(got[1] / got[0]);
+  ok(Math.abs(gotKeep - expectedKeep) < 1e-3, `diagnostic keep ${gotKeep} vs ${expectedKeep}`);
+  console.log(`  ok grad-rank diagnostic keep fraction ${gotKeep.toFixed(4)}`);
+}
+
 async function combinedClipParity(gpu: WebGPUBackend): Promise<void> {
   const rng = mulberry32(0x56fc);
   const opts = { lr: 0.005, beta1: 0.9, beta2: 0.999, eps: 1e-8, weightDecay: 0, clip: 0.5 };
@@ -349,6 +396,7 @@ async function main(): Promise<void> {
   await rowAdamParity(gpu);
   await liftParity(gpu);
   await linearProjectedBackward(gpu);
+  await diagnosticParity(gpu);
   await combinedClipParity(gpu);
   await tinyTrainingGate(gpu);
   if (failures > 0) throw new Error(`${failures} grad-rank GPU checks failed`);
