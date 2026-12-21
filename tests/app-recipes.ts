@@ -7,6 +7,7 @@
 // edit-and-run inverse of buildArgv, and the chart's decimation.
 //
 // Run:  bun tests/app-recipes.ts
+import { readFileSync } from "node:fs";
 import { buildArgv } from "../app/src/shared/argv.ts";
 import {
   archFlags,
@@ -143,6 +144,16 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
   check(
     "the budget is steps x batch x seq-len, and its epochs",
     b.tokens === 7680 && b.epochs === 7.68 && b.tokensPerParam === null,
+  );
+}
+{
+  const source = readFileSync(new URL("../app/src/bun/selftest.ts", import.meta.url), "utf8");
+  check(
+    "scratch selftest follows text, size and pretrain without the deleted tokenize step",
+    !source.includes("Run this step (tokenize)") &&
+      source.includes('stepDone("text", "2."') &&
+      source.includes('panelTitle() === "3. Train"'),
+    "scenario d must use text(1), size(2), pretrain(3)",
   );
 }
 {

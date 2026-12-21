@@ -116,8 +116,8 @@ async function run(v: Values) {
   if (missing.length) {
     die(
       `${tokenizerPath} does not encode [${missing.join(", ")}] atomically, which the ChatML ` +
-        `render needs. A base trained here gets them from \`tokenize --curriculum-specials\`; a ` +
-        `foreign checkpoint must already carry ChatML in its specials list, not just its vocab.`,
+        `render needs. The base tokenizer must already carry ChatML in its specials list; raw-text ` +
+        `pretrain reserves CURRICULUM_SPECIALS inline when training a new base.`,
     );
   }
   const absent = CURRICULUM_SPECIALS.filter((s) => tok.idOf(s) === undefined);

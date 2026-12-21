@@ -12,17 +12,16 @@
 //
 // The corpus may span SEVERAL part files (comma-separated), and each part must stay
 // under V8's ~512 MB string cap, but the token output is streamed shard-by-shard,
-// so the total corpus can be multi-GB. The vocab is trained on a sample of the
-// FIRST part (`corpus` shuffles its output, so that prefix is representative).
+// so the total corpus can be multi-GB. The existing tokenizer is reused; no vocab
+// is trained here.
 //
 // Documents are split on the "<|endoftext|>" marker (TinyStories and most raw
 // dumps use it) and rejoined with the single EOS token id, so the model sees a
 // clean boundary token between documents instead of the literal characters.
 //
-// --curriculum-specials reserves CURRICULUM_SPECIALS (ChatML turns, think and
-// tool tags) in the vocab. It is REQUIRED when the model will later be
-// fine-tuned for chat: the vocab and embeddings freeze at pretraining, so a
-// later stage cannot add a special token without discarding trained embeddings.
+// --curriculum-specials is kept for compatibility and is ignored when reusing a
+// tokenizer. ChatML, think and tool specials must already be in that tokenizer;
+// the vocab and embeddings freeze at pretraining.
 
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
@@ -191,9 +190,9 @@ Pass --tokenizer to name the base model's tokenizer.json. If a tokenizer.json al
 beside the output prefix, it is reused. When neither exists, the command aborts before
 training a vocab, because a fresh vocab would make the corpus incompatible with the model.
 
-Pass --curriculum-specials when the model will later be fine-tuned for chat, reasoning or
-tool calls. The vocab and embedding matrix freeze when pretraining starts, so those special
-tokens have to exist before the first step or no later stage can use them.
+The base tokenizer must already carry any ChatML, reasoning or tool-call specials needed
+later. Raw-text pretrain reserves CURRICULUM_SPECIALS inline when it trains a new base.
+--curriculum-specials is kept for compatibility and is ignored when reusing a tokenizer.
 
 --text accepts several comma-separated part files. Each part must stay under ~480 MB (V8
 caps a single string), but the token output is streamed, so the corpus itself can be
@@ -244,7 +243,7 @@ multi-GB.`,
       name: "curriculum-specials",
       type: "boolean",
       describe:
-        "reserve the ChatML, <think> and tool-call tokens now, so a later fine-tune can use them",
+        "kept for compatibility; ignored because the base tokenizer is reused and must already carry specials",
     },
   ],
   run: run,

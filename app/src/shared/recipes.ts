@@ -324,7 +324,7 @@ export function recipes(): Recipe[] {
           id: "pretrain",
           title: "Train",
           purpose:
-            "Train the model on the text. It builds a tokenizer, writes a checkpoint now and then, so a stopped run can resume.",
+            "Train the model on the text. It builds a tokenizer with a fixed cap of 16384 tokens (smaller on a small sample), reserves curriculum specials, and writes checkpoints so a stopped run can resume.",
           note: BUDGET_NOTE,
           command: "pretrain",
           main: (c) =>
@@ -407,7 +407,7 @@ export function recipes(): Recipe[] {
           (o) =>
             o.chatml === "true"
               ? null
-              : 'This model\'s vocabulary does not carry ChatML (<|im_start|>, <|im_end|>, <|endoftext|>) as single tokens, so chat-corpus would refuse it. A base trained here needs tokenize --curriculum-specials; a downloaded one must already carry ChatML (agents.md, "Fine-tune a downloaded checkpoint").',
+              : 'This model\'s vocabulary does not carry ChatML (<|im_start|>, <|im_end|>, <|endoftext|>) as single tokens, so chat-corpus would refuse it. The base tokenizer must already carry ChatML; raw-text pretrain reserves CURRICULUM_SPECIALS inline when training a new base (agents.md, "Fine-tune a downloaded checkpoint").',
         ),
         {
           kind: "job",
