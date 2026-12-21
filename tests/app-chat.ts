@@ -125,6 +125,7 @@ const sent: Sent[] = [];
 const outputs = new Map<string, string>();
 let nextId = 0;
 let startGate: Promise<void> | null = null;
+let logGate: Promise<void> | null = null;
 let jobListener: ((job: { id: string; status: string }) => void) | undefined;
 const state = {
   schema: {
@@ -158,9 +159,10 @@ const rpc = {
       sent.push({ kind: "chat", ...input, id });
       return { id };
     },
-    getRunLog: async ({ id }: { id: string }) => ({
-      lines: [{ stream: "out" as const, text: outputs.get(id) ?? "reply" }],
-    }),
+    getRunLog: async ({ id }: { id: string }) => {
+      if (logGate) await logGate;
+      return { lines: [{ stream: "out" as const, text: outputs.get(id) ?? "reply" }] };
+    },
     runQuick: async () => ({
       code: 0,
       stdout: JSON.stringify({ metadata: {} }),
@@ -316,6 +318,35 @@ try {
   );
   history.dispose();
 
+  // A second update for the same finished job can arrive while the first one is
+  // still reading the run log; only one of them may append the reply.
+  const concurrent = view("concurrent-model");
+  await submit(concurrent, "ping");
+  const pingId = sent.at(-1)!.id;
+  let releaseLog!: () => void;
+  logGate = new Promise<void>((resolve) => (releaseLog = resolve));
+  const pingJob = { id: pingId, status: "succeeded" };
+  state.runs.set(pingId, pingJob);
+  outputs.set(pingId, "pong");
+  jobListener?.(pingJob);
+  jobListener?.(pingJob);
+  releaseLog();
+  logGate = null;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await submit(concurrent, "again");
+  const expectedAgain = [
+    { role: "user", content: "ping" },
+    { role: "assistant", content: "pong" },
+    { role: "user", content: "again" },
+  ];
+  check(
+    "an update that arrives while the log is read does not append the reply twice",
+    JSON.stringify(sentMessages()) === JSON.stringify(expectedAgain),
+    JSON.stringify(sentMessages()),
+  );
+  concurrent.dispose();
+
   const duplicate = view("duplicate-model");
   let release!: () => void;
   startGate = new Promise<void>((resolve) => (release = resolve));
@@ -368,7 +399,7 @@ try {
     relativeArgv.join(" "),
   );
   check(
-    "the spawned relative-path job reads the real temporary conversation file",
+    "the resolved relative path is the real temporary conversation file",
     JSON.parse(fs.readFileSync(relativeMessages, "utf8")).length === conversation.length,
   );
 
