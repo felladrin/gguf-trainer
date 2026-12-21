@@ -68,6 +68,10 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   (invariant 6). `--resume` reads it from the header before it asks for a GPU adapter:
   - no record keys (an older file or a downloaded model): a new run, after one line saying the
     record predates the run and the schedule cannot be checked;
+  - a recorded mode different from the command: refused before the GPU adapter for a continuation
+    or an unfinished resume. Explicit `--start-step 0`, or a finished run, starts a new run in the
+    current mode instead, cold, and refuses `--no-cold-optimizer` because the other mode's sidecar
+    must not be imported;
   - `--start-step` > 0: a continuation, refused (exit 1) before compute if `--start-step`,
     `--steps`, `--lr` or `--aux-lr` differs, naming the flag and both values;
   - no `--start-step` on an unfinished run (`run.step < run.steps`): exit 1 naming the exact
@@ -76,7 +80,9 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   - explicit `--start-step 0`, or a finished run (`run.step == run.steps`): a new run on these
     weights, printing the recorded schedule in one line for the log;
   - on a continuation, differences in `--batch`, `--seq-len`, `--lora-rank`, the data file name
-    or size, or the tokenizer print one line each and continue.
+    or size print one line each and continue. A recorded/current tokenizer fingerprint mismatch
+    is always refused before the GPU adapter, including a same-size vocab with different merges
+    or specials (invariant 1).
     A fine-tune continuation loads its `.optstate` sidecar by default; `--cold-optimizer` still
     forces a cold start, and a new fine-tune stays cold by default. `inspect` prints every record
     key and appends the continuation flags to its resume line when the run is unfinished.
@@ -100,9 +106,11 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    rather than special-casing the trainer. Everything outside `src/arch/` is architecture-agnostic
    on purpose, and a conditional there is a bug.
 1. **The tokenizer freezes at step one.** Vocab and embeddings are fixed for the model's whole life.
-   Every fine-tune must reuse the base's `tokenizer.json` byte for byte. `chat-corpus` aborts if the
-   tokenizer lacks the ChatML specials; `tokenize` silently trains a new vocab if you point it at a
-   prefix with no tokenizer beside it.
+   Every fine-tune must reuse the base's `tokenizer.json` byte for byte. A resume compares the
+   current tokenizer fingerprint with the checkpoint's run record and refuses a mismatch before
+   the GPU adapter, even when the vocab size is unchanged but merges or specials differ.
+   `chat-corpus` aborts if the tokenizer lacks the ChatML specials; `tokenize` silently trains a new
+   vocab if you point it at a prefix with no tokenizer beside it.
 2. **`--resume` requires an exact architecture match.** Every field the resume gate covers must
    equal the checkpoint's. A mismatch aborts before any compute and names the flag, and
    `inspect` prints the correct flags in its resume line.
@@ -130,9 +138,10 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    mid-run. Each checkpoint and final export writes `gguf_trainer.run.*` (`mode`, `step`, `steps`,
    `lr`, `aux_lr`, `batch`, `seq_len`, `lora_rank`, `data`, `data_bytes`, `tokenizer`). A resume
    refuses a different `--start-step`, `--steps`, `--lr` or `--aux-lr` before any compute and names
-   both values. Keep the flags constant across resumes, move `--start-step` only, and ask for a new
-   schedule explicitly with `--start-step 0` (or resume a finished run without `--start-step`).
-   Differences in `--batch`, `--seq-len`, `--lora-rank`, data or tokenizer only warn.
+   both values. A mode change on a continuation or unfinished resume is also refused; an explicit
+   new run uses `--start-step 0` (or a finished run without `--start-step`). Keep the flags constant
+   across resumes and move `--start-step` only. Differences in `--batch`, `--seq-len`, `--lora-rank`,
+   data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1.
 7. **`--seq-len` must fit `--max-seq`,** and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.
@@ -377,6 +386,8 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 | `--resume config mismatch (hidden: built 512 vs checkpoint 640)`                                                          | your architecture flags differ from the checkpoint                                                                                                                  | run `inspect` and copy the flags it prints                                                                                                                                                                                                                                                                                                                                                                 |
 | `--resume schedule mismatch (steps: given 6000 vs checkpoint 5000)` (also `start-step`, `lr`, `aux-lr`)                   | your resume flags differ from the schedule recorded in the checkpoint                                                                                               | run `inspect` and copy its resume flags (invariant 6). For a deliberate new schedule on these weights, pass `--start-step 0` with the new `--steps`; a finished recorded run starts a new run without `--start-step`                                                                                                                                                                                       |
 | `--resume <file> is an unfinished run at step N of M. Continue it with: --steps ... --start-step ...`                     | you resumed an unfinished recorded run without `--start-step`; both a continuation and a new schedule are legitimate                                                | paste the printed flags back, or pass `--start-step 0` to start a new schedule from these weights                                                                                                                                                                                                                                                                                                          |
+| `--resume mode mismatch (checkpoint pretrain vs current finetune)` (or the reverse)                                       | a continuation or unfinished resume would change the recorded run mode and could import the wrong optimizer sidecar                                                 | use the recorded mode, or pass `--start-step 0` for an explicit cold new run in the current mode; `--no-cold-optimizer` is refused                                                                                                                                                                                                                                                                         |
+| `--resume tokenizer mismatch (checkpoint ... vs current ...)`                                                             | the current tokenizer fingerprint differs from the checkpoint's record, even at the same vocab size                                                                 | reuse the checkpoint's tokenizer byte for byte; rebuild the data with that tokenizer (invariant 1)                                                                                                                                                                                                                                                                                                         |
 | `no sibling tokenizer <prefix>.tokenizer.json`                                                                            | `pretrain` got a `.tokens` file with no tokenizer next to it                                                                                                        | keep the pair together, or re-run `tokenize`                                                                                                                                                                                                                                                                                                                                                               |
 | `does not encode [...] atomically`                                                                                        | fine-tuning a base whose vocab has no ChatML tokens                                                                                                                 | a base trained here needs `tokenize --curriculum-specials`; a downloaded one must already carry ChatML in its specials list                                                                                                                                                                                                                                                                                |
 | `mask <path> has N tokens, corpus has M`                                                                                  | `.mask` and `.tokens` are from different `chat-corpus` runs                                                                                                         | rebuild both together                                                                                                                                                                                                                                                                                                                                                                                      |

@@ -15,6 +15,7 @@ import { gemma3 } from "../src/arch/gemma3.ts";
 import { GGUFWriter, readGGUF, readGGUFFileHeader } from "../src/gguf/gguf.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
+import { tokenizerFingerprint } from "../src/data/tokens.ts";
 import {
   continuationFlags,
   continuationWarnings,
@@ -109,10 +110,49 @@ try {
       read.record.dataBytes === RECORD.dataBytes,
   );
 
+  const finetuneRecordPath = path.join(dir, "finetune.gguf");
+  fs.writeFileSync(
+    finetuneRecordPath,
+    gemma3.exportGGUF(model, tok.export(), cfg, {
+      quant: "f32",
+      run: { ...RECORD, mode: "finetune" },
+    }).build(),
+  );
+  fs.writeFileSync(`${recordPath}.optstate`, new Uint8Array([1, 2, 3]));
+  fs.writeFileSync(`${finetuneRecordPath}.optstate`, new Uint8Array([4, 5, 6]));
+
+  const otherData = { ...tok.export(), merges: [...tok.merges].reverse() };
+  const otherTokenizer = BPETokenizer.fromData(otherData);
+  const tokenizerHash = await tokenizerFingerprint(tok.export());
+  const otherHash = await tokenizerFingerprint(otherData);
+  check(
+    "the tokenizer regression has the same vocab size but different merges",
+    otherTokenizer.vocabSize === tok.vocabSize && otherHash !== tokenizerHash,
+  );
+  const currentTokens = path.join(dir, "current.tokens");
+  fs.writeFileSync(currentTokens, new Uint16Array(1024).fill(1));
+  fs.writeFileSync(path.join(dir, "current.tokenizer.json"), JSON.stringify(otherData));
+  const tokenizerRecord: RunRecord = {
+    ...RECORD,
+    step: 1,
+    steps: 2,
+    batch: 2,
+    seqLen: 4,
+    data: "current.tokens",
+    dataBytes: fs.statSync(currentTokens).size,
+    tokenizer: tokenizerHash,
+  };
+  const tokenizerRecordPath = path.join(dir, "tokenizer.gguf");
+  fs.writeFileSync(
+    tokenizerRecordPath,
+    gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f32", run: tokenizerRecord }).build(),
+  );
+
   console.log("\n=== case 1: absent record ===");
   {
     const v = decideRunVerdict({
       file: "old.gguf",
+      mode: "pretrain",
       record: null,
       startStepGiven: false,
       startStep: 0,
@@ -131,6 +171,7 @@ try {
   console.log("\n=== case 2: explicit --start-step > 0 is a continuation ===");
   const continuation = decideRunVerdict({
     file: "unfinished.gguf",
+    mode: "pretrain",
     record: RECORD,
     startStepGiven: true,
     startStep: 2500,
@@ -142,6 +183,7 @@ try {
   {
     const base = {
       file: "unfinished.gguf",
+      mode: "pretrain" as const,
       record: RECORD,
       startStepGiven: true,
       startStep: 2500,
@@ -166,10 +208,51 @@ try {
     }
   }
 
+  console.log("\n=== recorded mode is part of the verdict ===");
+  for (
+    const [checkpointMode, currentMode] of [
+      ["pretrain", "finetune"],
+      ["finetune", "pretrain"],
+    ] as const
+  ) {
+    const v = decideRunVerdict({
+      file: "mode.gguf",
+      mode: currentMode,
+      record: { ...RECORD, mode: checkpointMode },
+      startStepGiven: true,
+      startStep: 2500,
+      steps: 5000,
+      lr: 0.01,
+      auxLr: 0.003,
+    });
+    check(
+      `${checkpointMode} checkpoint cannot continue as ${currentMode}`,
+      v.kind === "refuse" && v.message.includes("--resume mode mismatch") &&
+        v.message.includes(checkpointMode) && v.message.includes(currentMode),
+      v.kind === "refuse" ? v.message : v.kind,
+    );
+  }
+  const newFinetune = decideRunVerdict({
+    file: "mode.gguf",
+    mode: "finetune",
+    record: RECORD,
+    startStepGiven: true,
+    startStep: 0,
+    steps: 5000,
+    lr: 0.01,
+    auxLr: 0.003,
+  });
+  check(
+    "explicit --start-step 0 still allows a new finetune with a clear mode line",
+    newFinetune.kind === "new" && newFinetune.lines.some((l) => l.includes("new finetune run")),
+    newFinetune.kind === "new" ? newFinetune.lines.join(" | ") : newFinetune.kind,
+  );
+
   console.log("\n=== case 3: unfinished run without --start-step ===");
   {
     const v = decideRunVerdict({
       file: "unfinished.gguf",
+      mode: "pretrain",
       record: RECORD,
       startStepGiven: false,
       startStep: 0,
@@ -199,6 +282,7 @@ try {
     const finished: RunRecord = { ...RECORD, step: 5000 };
     const v = decideRunVerdict({
       file: "finished.gguf",
+      mode: "pretrain",
       record: finished,
       startStepGiven: false,
       startStep: 0,
@@ -215,6 +299,7 @@ try {
     );
     const explicit = decideRunVerdict({
       file: "unfinished.gguf",
+      mode: "pretrain",
       record: RECORD,
       startStepGiven: true,
       startStep: 0,
@@ -238,7 +323,6 @@ try {
       loraRank: RECORD.loraRank,
       data: RECORD.data,
       dataBytes: RECORD.dataBytes,
-      tokenizer: RECORD.tokenizer,
     };
     eq(continuationWarnings(RECORD, current), [], "an exact continuation has no warnings");
     const warnings = continuationWarnings(RECORD, {
@@ -247,7 +331,6 @@ try {
       loraRank: 4,
       data: "other.tokens",
       dataBytes: 999,
-      tokenizer: "b".repeat(64),
     });
     const fields = [
       "--batch",
@@ -255,9 +338,8 @@ try {
       "--lora-rank",
       "--data differs",
       "--data size",
-      "tokenizer",
     ];
-    eq(warnings.length, 6, "one warning line per differing field");
+    eq(warnings.length, 5, "one warning line per differing field; tokenizer is refused separately");
     for (const field of fields) {
       const line = warnings.find((l) => l.includes(field));
       check(
@@ -270,17 +352,37 @@ try {
   }
 
   console.log("\n=== case 6: cold optimizer default and explicit override ===");
+  const finetuneRecord: RunRecord = { ...RECORD, mode: "finetune" };
+  const finetuneContinuation = decideRunVerdict({
+    file: "finetune.gguf",
+    mode: "finetune",
+    record: finetuneRecord,
+    startStepGiven: true,
+    startStep: 2500,
+    steps: 5000,
+    lr: 0.01,
+    auxLr: 0.003,
+  });
+  check("a matching finetune record continues", finetuneContinuation.kind === "continue");
   check(
     "a finetune continuation loads its sidecar by default",
-    !useColdOptimizer("finetune", continuation, null),
+    !useColdOptimizer("finetune", finetuneContinuation, null),
   );
   check(
     "a finetune new run (case 1/4) keeps the cold default",
-    useColdOptimizer("finetune", { kind: "new", record: RECORD, lines: [] }, null),
+    useColdOptimizer("finetune", { kind: "new", record: finetuneRecord, lines: [] }, null),
+  );
+  check(
+    "a mode-changing new pretrain is cold",
+    useColdOptimizer("pretrain", { kind: "new", record: finetuneRecord, lines: [] }, null),
+  );
+  check(
+    "a mode-changing new finetune is cold even with a warm override",
+    useColdOptimizer("finetune", { kind: "new", record: RECORD, lines: [] }, false),
   );
   check(
     "--cold-optimizer forces cold even on a continuation",
-    useColdOptimizer("finetune", continuation, true),
+    useColdOptimizer("finetune", finetuneContinuation, true),
   );
   check(
     "--no-cold-optimizer forces warm even on a new run",
@@ -371,6 +473,119 @@ try {
       r.exitCode === 1 && err.includes(continuationFlags(RECORD)) &&
         err.includes("--start-step 0") && !out.includes("Device:"),
       `code=${r.exitCode} ${err.trim()}`,
+    );
+
+    const modeCases = [
+      {
+        command: "finetune",
+        resume: recordPath,
+        checkpointMode: "pretrain",
+        currentMode: "finetune",
+        extra: ["--mask", "missing.mask", "--template", "missing.template.txt"],
+      },
+      {
+        command: "pretrain",
+        resume: finetuneRecordPath,
+        checkpointMode: "finetune",
+        currentMode: "pretrain",
+        extra: [],
+      },
+    ] as const;
+    for (const c of modeCases) {
+      const r = cli(
+        c.command,
+        "--data",
+        "missing.tokens",
+        "--out",
+        "mode-out.gguf",
+        "--resume",
+        c.resume,
+        "--steps",
+        "5000",
+        "--start-step",
+        "2500",
+        ...c.extra,
+      );
+      const modeErr = r.stderr.toString();
+      const modeOut = r.stdout.toString();
+      check(
+        `CLI refuses ${c.checkpointMode} checkpoint resumed as ${c.currentMode} before the adapter`,
+        r.exitCode === 1 && modeErr.includes("--resume mode mismatch") &&
+          modeErr.includes(c.checkpointMode) && modeErr.includes(c.currentMode) &&
+          !modeOut.includes("Device:") && !modeOut.includes("Resumed optimizer state") &&
+          !modeErr.includes("Resumed optimizer state"),
+        `code=${r.exitCode} ${modeErr.trim()}`,
+      );
+    }
+
+    const warmOverride = cli(
+      "finetune",
+      "--data",
+      "missing.tokens",
+      "--out",
+      "mode-out.gguf",
+      "--resume",
+      recordPath,
+      "--steps",
+      "5000",
+      "--start-step",
+      "0",
+      "--no-cold-optimizer",
+      "--mask",
+      "missing.mask",
+      "--template",
+      "missing.template.txt",
+    );
+    check(
+      "CLI refuses a warm override on a mode-changing new run before the adapter",
+      warmOverride.exitCode === 1 &&
+        warmOverride.stderr.toString().includes("--no-cold-optimizer cannot import") &&
+        !warmOverride.stdout.toString().includes("Device:"),
+      `code=${warmOverride.exitCode} ${warmOverride.stderr.toString().trim()}`,
+    );
+
+    const tokenizerResult = cli(
+      "pretrain",
+      "--data",
+      "current.tokens",
+      "--out",
+      "tokenizer-out.gguf",
+      "--resume",
+      tokenizerRecordPath,
+      "--hidden",
+      "8",
+      "--layers",
+      "2",
+      "--head-dim",
+      "4",
+      "--heads",
+      "2",
+      "--kv-heads",
+      "1",
+      "--ffn-dim",
+      "16",
+      "--window",
+      "4",
+      "--swa-pattern",
+      "2",
+      "--max-seq",
+      "16",
+      "--seq-len",
+      "64",
+      "--batch",
+      "2",
+      "--steps",
+      "2",
+      "--start-step",
+      "1",
+    );
+    const tokenizerErr = tokenizerResult.stderr.toString();
+    const tokenizerOut = tokenizerResult.stdout.toString();
+    check(
+      "CLI refuses a same-vocab different-merges tokenizer before the adapter",
+      tokenizerResult.exitCode === 1 && tokenizerErr.includes("--resume tokenizer mismatch") &&
+        !tokenizerOut.includes("Device:") && !tokenizerOut.includes("continuing anyway"),
+      `code=${tokenizerResult.exitCode} ${tokenizerErr.trim()}`,
     );
   }
 } finally {
