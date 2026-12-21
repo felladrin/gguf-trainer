@@ -23,12 +23,15 @@ import {
 } from "../app/src/shared/recipes.ts";
 import {
   argvToValues,
+  checkpointsFromFiles,
   checkpointsFromLog,
+  checkpointSidecarPath,
   decimate,
   resumeArgv,
   type Series,
   seriesFromLines,
   stepCheckpointPath,
+  stepFromCheckpointPath,
 } from "../app/src/shared/runs.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema as cliSchema } from "../src/cli/args.ts";
@@ -157,6 +160,11 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
     "pretrain trains on that token file with the Tiny shape",
     pre.argv.includes("fox/data/corpus.tokens") &&
       pre.argv.join(" ").includes("--hidden 128 --layers 2"),
+    pre.argv.join(" "),
+  );
+  check(
+    "scratch pretrain offers --keep-checkpoints (off by default, disk cost stated in the recipe note)",
+    !pre.argv.includes("--keep-checkpoints") && pre.values["keep-checkpoints"] === undefined,
     pre.argv.join(" "),
   );
   const b = budget(30, 2, 128, 1000, null);
@@ -387,7 +395,8 @@ console.log("\n=== the chart and the checkpoints ===");
   check(
     "without --keep-checkpoints, every checkpoint is the same file and only the last is current",
     plain.length === 2 && plain.every((c) => c.path === "/o/m.gguf") &&
-      same(plain.map((c) => c.current), [false, true]),
+      same(plain.map((c) => c.current), [false, true]) &&
+      same(plain.map((c) => c.exists), [false, true]),
   );
   const kept = checkpointsFromLog(["--out", "/o/m.gguf", "--keep-checkpoints"], lines);
   check(
@@ -396,6 +405,44 @@ console.log("\n=== the chart and the checkpoints ===");
       [["/o/m.gguf", 10], ["/o/m", 3], ["x.gguf.bak", 4]].every(([p, n]) =>
         stepCheckpointPath(p as string, n as number) === engineStepPath(p as string, n as number)
       ),
+  );
+
+  check(
+    "the sidecar path is the checkpoint path plus .optstate",
+    checkpointSidecarPath("/o/m-step10.gguf") === "/o/m-step10.gguf.optstate",
+  );
+  check(
+    "a kept checkpoint file name gives its step",
+    stepFromCheckpointPath("/o/m.gguf", "/o/m-step10.gguf") === 10 &&
+      stepFromCheckpointPath("/o/m.gguf", "/o/m-step10.gguf.optstate") === null &&
+      stepFromCheckpointPath("/o/m.gguf", "/o/other-step10.gguf") === null,
+  );
+
+  const diskRows = checkpointsFromFiles(["--out", "/o/m.gguf"], lines, [
+    { path: "/o/m-step10.gguf", sizeMB: 2, step: 10 },
+    { path: "/o/m-step20.gguf", sizeMB: 2, step: 20 },
+    { path: "/o/m-step15.gguf", sizeMB: 2, step: 15 }, // hand-copied / extra kept file
+  ]);
+  check(
+    "disk rows include kept and hand-copied checkpoint files with log metadata",
+    same(diskRows.map((c) => [c.step, c.path, c.exists, c.loss]), [
+      [10, "/o/m-step10.gguf", true, 5.5],
+      [15, "/o/m-step15.gguf", true, null],
+      [20, "/o/m-step20.gguf", true, 5.1],
+    ]),
+    JSON.stringify(diskRows),
+  );
+
+  const plainDisk = checkpointsFromFiles(["--out", "/o/m.gguf"], lines, [
+    { path: "/o/m.gguf", sizeMB: 2, step: null },
+  ]);
+  check(
+    "without keep, the canonical out file is the current row and gone log rows stay marked gone",
+    same(plainDisk.map((c) => [c.step, c.path, c.current, c.exists]), [
+      [10, "/o/m.gguf", false, false],
+      [20, "/o/m.gguf", true, true],
+    ]),
+    JSON.stringify(plainDisk),
   );
 }
 
