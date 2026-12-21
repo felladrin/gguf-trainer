@@ -1,8 +1,15 @@
-// The generate box: each prompt runs one `generate` job and shows its output.
+// The chat box: turns accumulate per model session, each request sends the whole
+// conversation, and each turn runs one `generate --chat` job that renders it
+// with the checkpoint's chat template or the default ChatML template.
 
 import type { JobState } from "../../shared/jobs.ts";
 import { go, listen, rpc, state } from "../app.ts";
 import { basename, button, el, kids, note } from "../dom.ts";
+
+interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
 
 interface Turn {
   prompt: string;
@@ -11,12 +18,21 @@ interface Turn {
   error: string | null;
 }
 
-/** The session's prompts and outputs per model, kept while the app runs. */
-const sessions = new Map<string, Turn[]>();
+interface ChatSession {
+  turns: Turn[];
+  /** Completed user/assistant turns; a failed turn leaves no assistant reply behind. */
+  messages: ChatMessage[];
+}
+
+/** The session's conversation per model, kept while the app runs. */
+const sessions = new Map<string, ChatSession>();
+/** Guards against reading one finished job's log twice while its update arrives. */
+const resolving = new Set<string>();
 
 export function renderChat(model: string, container: HTMLElement, withTitle = true): () => void {
-  const turns = sessions.get(model) ?? [];
-  sessions.set(model, turns);
+  const session = sessions.get(model) ?? { turns: [], messages: [] };
+  sessions.set(model, session);
+  const { turns, messages } = session;
   const genFlags = state.schema!.commands.find((c) => c.name === "generate")!.flags;
   const maxDefault = String(genFlags.find((f) => f.name === "max-tokens")?.default ?? "60");
 
@@ -39,8 +55,10 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
     type: "submit",
     textContent: "Generate",
   });
+  const awaitingReply = () => turns.some((t) => t.output === null && t.error === null);
 
   const renderTurns = () => {
+    send.disabled = awaitingReply();
     list.replaceChildren(
       ...turns.map((t) => {
         const run = state.runs.get(t.jobId);
@@ -63,15 +81,26 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
 
   const finish = async (job: JobState) => {
     const t = turns.find((x) => x.jobId === job.id);
-    if (!t || t.output !== null || t.error !== null) return;
-    if (job.status === "succeeded") {
-      const { lines } = await rpc.request.getRunLog({ id: job.id, tail: 10_000 });
-      t.output = lines.filter((l) => l.stream === "out").map((l) => l.text).join("\n");
-    } else if (job.status === "failed" || job.status === "cancelled" || job.status === "ended") {
-      t.error = `The run ${
-        job.status === "cancelled" ? "was cancelled" : job.status === "ended" ? "ended" : "failed"
-      }. Open it to see why.`;
-    } else return;
+    if (!t || t.output !== null || t.error !== null || resolving.has(job.id)) return;
+    resolving.add(job.id);
+    try {
+      if (job.status === "succeeded") {
+        const { lines } = await rpc.request.getRunLog({ id: job.id, tail: 10_000 });
+        t.output = lines.filter((l) => l.stream === "out").map((l) => l.text).join("\n");
+        messages.push(
+          { role: "user", content: t.prompt },
+          { role: "assistant", content: t.output },
+        );
+      } else if (
+        job.status === "failed" || job.status === "cancelled" || job.status === "ended"
+      ) {
+        t.error = `The run ${
+          job.status === "cancelled" ? "was cancelled" : job.status === "ended" ? "ended" : "failed"
+        }. Open it to see why.`;
+      } else return;
+    } finally {
+      resolving.delete(job.id);
+    }
     renderTurns();
   };
 
@@ -103,8 +132,21 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
       return;
     }
     error.textContent = "";
-    // Inline, so a prompt that starts with "--" stays the prompt.
-    const argv = ["--model", model, `--prompt=${text}`, "--completion-only"];
+    if (awaitingReply()) {
+      error.textContent = "Wait for the current reply before sending another prompt.";
+      return;
+    }
+    // The whole conversation goes to one generate job, rendered by the CLI with
+    // the checkpoint's template or the default ChatML fallback. Inline JSON keeps
+    // the value in one argv element whatever the earlier turns contain.
+    const conversation: ChatMessage[] = [...messages, { role: "user", content: text }];
+    const argv = [
+      "--model",
+      model,
+      "--chat",
+      `--messages=${JSON.stringify(conversation)}`,
+      "--completion-only",
+    ];
     if (max.value.trim() !== maxDefault) argv.push("--max-tokens", max.value.trim());
     const { id } = await rpc.request.startJob({ command: "generate", argv });
     turns.push({ prompt: text, jobId: id, output: null, error: null });
@@ -115,6 +157,28 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit();
   };
 
+  const templateNote = note("Reading the checkpoint's chat template…");
+  void rpc.request.runQuick({ args: ["inspect", "--model", model, "--json", "--full"] }).then(
+    ({ code, stdout }) => {
+      if (code !== 0) {
+        templateNote.textContent =
+          "Chat template: could not read the checkpoint's metadata; generate will report why.";
+        return;
+      }
+      try {
+        const info = JSON.parse(stdout) as { metadata?: Record<string, unknown> };
+        const template = info.metadata?.["tokenizer.chat_template"];
+        templateNote.textContent = typeof template === "string" && template.trim()
+          ? "Chat template: the checkpoint's own template"
+          : "Chat template: the default ChatML template (the checkpoint carries none)";
+      } catch {
+        templateNote.textContent = "Chat template: inspect printed unreadable JSON.";
+      }
+    },
+    (e) => {
+      templateNote.textContent = `Chat template: could not read it (${(e as Error).message}).`;
+    },
+  );
   container.append(...kids(
     withTitle
       ? el(
@@ -125,8 +189,9 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
       )
       : null,
     el("p", { className: "summary mono", textContent: basename(model), title: model }),
+    templateNote,
     note(
-      "Each prompt runs the generate command once, and each run loads the model again, so the first words take a moment. It is greedy: the same prompt gives the same text.",
+      "Each turn sends the whole conversation to one generate --chat run, and each run loads the model again, so the first words take a moment. It is greedy: the same conversation gives the same text.",
     ),
     list,
     form,
