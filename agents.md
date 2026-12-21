@@ -84,8 +84,9 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    on purpose, and a conditional there is a bug.
 1. **The tokenizer freezes at step one.** Vocab and embeddings are fixed for the model's whole life.
    Every fine-tune must reuse the base's `tokenizer.json` byte for byte. `chat-corpus` aborts if the
-   tokenizer lacks the ChatML specials; `tokenize` silently trains a new vocab if you point it at a
-   prefix with no tokenizer beside it.
+   tokenizer lacks the ChatML specials; `tokenize` requires a tokenizer (pass `--tokenizer` or place
+   a `.tokenizer.json` beside the output prefix) and aborts before training a fresh vocab when neither
+   exists.
 2. **`--resume` requires an exact architecture match.** Every field the resume gate covers must
    equal the checkpoint's. A mismatch aborts before any compute and names the flag, and
    `inspect` prints the correct flags in its resume line.
@@ -161,8 +162,7 @@ bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
 
 # 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER
-cp base/tokenizer.json data/more.tokenizer.json
-bun cli.ts tokenize --text corpus/more.txt --out data/more --vocab 32768
+bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json
 
 # 5. Train, repeating the flags inspect printed
 bun cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
@@ -171,8 +171,9 @@ bun cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
   --steps 5000 --seq-len 2048 --batch 8 --lr 0.01 --checkpoint-every 500
 ```
 
-Step 4 is the one that goes wrong. `tokenize` reuses a tokenizer that already sits at the output
-prefix and trains a fresh, incompatible one if it does not. Copy the file first, every time.
+Step 4 is the one that goes wrong. `tokenize` now requires the base tokenizer explicitly
+(`--tokenizer`) or a `.tokenizer.json` already beside the output prefix, and aborts before
+training a fresh vocab when neither exists.
 
 ### Fine-tune a downloaded checkpoint
 
@@ -211,14 +212,15 @@ not have to match ours.
 
 ```
 bun cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
-bun cli.ts tokenize --text corpus/blend-p1.txt,corpus/blend-p2.txt --out data/blend \
-  --vocab 32768 --curriculum-specials
-bun cli.ts pretrain --data data/blend.tokens --out out/base.gguf \
+bun cli.ts pretrain --data corpus/blend-p1.txt,corpus/blend-p2.txt --out out/base.gguf \
   --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01
 ```
 
-Pass `--curriculum-specials` unless you are certain the model will never be fine-tuned for chat.
-Adding a special token later is impossible without discarding the trained embeddings.
+For a raw `.txt` corpus, `pretrain` trains a tokenizer inline and writes
+`<out>.tokenizer.json` beside the checkpoint. Reuse that tokenizer verbatim for every later
+`tokenize` or `chat-corpus` run. If you pretokenize separately, pass `--tokenizer` to `tokenize`
+(or place a `.tokenizer.json` beside the output prefix); `tokenize` aborts before training a fresh
+vocab when neither exists.
 
 ### Fine-tune for chat
 

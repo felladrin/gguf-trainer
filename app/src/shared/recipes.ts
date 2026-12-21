@@ -205,9 +205,6 @@ export const SIZE_PRESETS: SizePreset[] = [
   },
 ];
 
-const TOKENIZE_NOTE =
-  "Pass --curriculum-specials unless you are sure the model will never be fine-tuned for chat. " +
-  "A special token cannot be added later without discarding the trained embeddings (agents.md).";
 const BUDGET_NOTE =
   "Tokens seen = steps x batch x seq-len. 20 tokens per parameter is Chinchilla-optimal, and the " +
   "published Minueza-3 base saw 20.6; the strongest small models saw hundreds to thousands. " +
@@ -309,27 +306,10 @@ export function recipes(): Recipe[] {
     {
       id: "scratch",
       title: "Train a new model from scratch",
-      blurb: "From raw text to a base model: get text, build a vocabulary, pick a size, train.",
+      blurb: "From raw text to a base model: get text, pick a size, train.",
       project: true,
       steps: [
         textStep(),
-        {
-          kind: "job",
-          id: "tokenize",
-          title: "Build the vocabulary and the token file",
-          purpose:
-            "Turn the text into the token stream the trainer reads, and train a vocabulary for it. The vocabulary is fixed for the model's whole life.",
-          note: TOKENIZE_NOTE,
-          command: "tokenize",
-          main: () => ["vocab", "curriculum-specials"],
-          prefill: (c) => ({
-            text: c.outputs.text ?? "",
-            out: `${c.project}/data/corpus`,
-            vocab: "32768",
-            "curriculum-specials": true,
-          }),
-          outputs: tokenizeOutputs,
-        },
         {
           kind: "size",
           id: "size",
@@ -344,7 +324,7 @@ export function recipes(): Recipe[] {
           id: "pretrain",
           title: "Train",
           purpose:
-            "Train the model on the token file. It writes a checkpoint now and then, so a stopped run can resume.",
+            "Train the model on the text. It builds a tokenizer, writes a checkpoint now and then, so a stopped run can resume.",
           note: BUDGET_NOTE,
           command: "pretrain",
           main: (c) =>
@@ -352,7 +332,7 @@ export function recipes(): Recipe[] {
               ? [...archFlags(c.schema), "steps", "seq-len", "batch"]
               : ["steps", "seq-len", "batch"],
           prefill: (c) => ({
-            data: c.outputs.tokens ?? "",
+            data: c.outputs.text ?? "",
             out: `${c.project}/models/${c.project}.gguf`,
             ...SIZE_PRESETS.find((p) => p.id === c.outputs.size)?.values,
           }),
@@ -382,10 +362,14 @@ export function recipes(): Recipe[] {
           purpose:
             "Turn the text into tokens with the vocabulary from the model itself, which the last step wrote beside the output prefix.",
           note:
-            "agents.md calls this the step that goes wrong: tokenize reuses a tokenizer only when it sits at the output prefix, and trains a new, incompatible one otherwise. This recipe puts it there.",
+            "agents.md calls this the step that goes wrong. Tokenize now requires the base tokenizer explicitly and aborts before training a fresh vocab when it is missing.",
           command: "tokenize",
-          main: () => [],
-          prefill: (c) => ({ text: c.outputs.text ?? "", out: `${c.project}/data/corpus` }),
+          main: () => ["tokenizer"],
+          prefill: (c) => ({
+            text: c.outputs.text ?? "",
+            out: `${c.project}/data/corpus`,
+            tokenizer: c.outputs.tokenizer ?? "",
+          }),
           outputs: tokenizeOutputs,
         },
         {
