@@ -56,10 +56,10 @@ The rest of the docs are consulted, not read. This is when each one earns openin
     two renames can still pair the new weights with the older momentum.
   - A `--lora-rank` run writes no sidecar, so it leaves the GGUF alone.
   - A kill before the first checkpoint leaves nothing.
-- **A stop request ends a training run cleanly.** On the first request, `pretrain` and
-  `finetune` print a line that starts with `Stop requested`, finish the current step, write a
+- **A stop request ends a training run cleanly.** On the first request, `pretrain`,
+  `finetune` and `grpo` print a line that starts with `Stop requested`, finish the current step, write a
   checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N`
-  and the same `--steps`. A stop that lands on the last step, or after it, finishes the run as
+  and the same `--steps` (`--updates` for `grpo`, whose step is one update). A stop that lands on the last step, or after it, finishes the run as
   usual (sample, final export, exit 0): nothing is left to resume. A second request exits at once
   and keeps the last checkpoint that was fully written. A request before training starts exits at
   once, with nothing to save.
@@ -233,6 +233,31 @@ bun cli.ts finetune --data data/chat.tokens --mask data/chat.mask \
 Use roughly a tenth of the pretraining learning rate. SFT nudges a base model; at the pretraining
 rate it overwrites it.
 
+### Improve a model with verifiable rewards
+
+For a task with a checkable answer (arithmetic, a final number, a label). GRPO amplifies what the
+model can already sometimes do; it does not create it, so start from a base or SFT checkpoint that
+answers part of the set. It needs llama.cpp's `llama-server` on `PATH` (or
+`GGUF_TRAINER_LLAMA_SERVER` set to it): rollouts run there, on a GGUF exported after every update.
+
+```
+# prompts.jsonl and heldout.jsonl: one {"prompt": "...", "answer": "..."} per line
+bun cli.ts grpo --resume out/instruct.gguf --out out/rl.gguf --data prompts.jsonl \
+  --eval-data heldout.jsonl --template data/chat.template.txt --reward last-number \
+  --updates 100 --prompts 16 --samples 8 --max-new-tokens 256
+```
+
+Each update prints a `grpo @ N` line with the reward mean and spread, the fraction of groups whose
+rewards were all equal, the mean completion length, the gradient norm, the rollout parity (mean and
+95th percentile of the log-prob difference between llama.cpp and this engine) and the seconds, then
+`[ckpt @ N]`. `--eval-data` adds an `eval @ N` accuracy line at temperature 0. Built-in rewards
+compare the row's `answer` with the last number, the last `\boxed{...}`, the whole completion, or a
+substring of it; `--reward path/to/file.ts:name` loads your own
+`(prompt, completion, row) => number`. Pass `--template` with the `.template.txt` that `chat-corpus`
+wrote for a chat model, or the prompt goes in as raw text. Watch the `equal` column: near 1.0, every
+group scores the same and nothing trains. The default learning rate is not measured yet
+(`docs/notes/post-training.md`).
+
 ### Evaluate
 
 ```
@@ -375,6 +400,10 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 | `id N at position M is not an integer in [0,V)`                                                                           | the `.tokens` file was built with a different vocab than the checkpoint, caught on the input side                                                                   | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. This fires one step before the target check, since the inputs reach the embedding table first. Before it, the reference returned a NaN row and the GPU a row of zeros: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                |
 | `teacher id N at slot J of row T is not an integer in [0,V)`                                                              | the KL-anchor teacher file was built against a different vocab than the checkpoint                                                                                  | rebuild the teacher logits with the checkpoint's own tokenizer. Before this check the reference refused and the GPU did not: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                                                                                  |
 | `target N at position M is not -1 (ignore) or an integer in [0,V)`                                                        | the `.tokens` file was built with a different vocab than the checkpoint                                                                                             | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. Before this check both backends read the next row's logits and reported a plausible loss rather than stopping: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                        |
+| `rollout parity failed: mean absolute log-prob difference A, p95 B`                                                       | `grpo`: llama.cpp and this engine disagree about the probability of the tokens llama.cpp sampled                                                                    | a different chat template between the prompt and the export, a tokenizer mismatch, or a forward that disagrees with llama.cpp. The message names the first prompt row that disagrees; score that checkpoint with both before training through it: `docs/correctness.md`, "The four instruments"                                                                                                            |
+| `only N of M updates had a usable reward signal: check the reward and the task`                                           | `grpo`: every group in `--max-rounds` rounds scored all equal, so there was nothing to learn                                                                        | the model cannot yet answer any of the prompts, or the reward never fires. Check `--reward` against a few rows by hand; with `--zero-on-truncation` on, a model that never stops inside `--max-new-tokens` scores 0 everywhere, so raise it or start from a checkpoint that ends its answers                                                                                                               |
+| `cannot find llama-server`                                                                                                | `grpo` runs its rollouts in llama.cpp's server and could not find it                                                                                                | install llama.cpp, or set `GGUF_TRAINER_LLAMA_SERVER` to the binary's path                                                                                                                                                                                                                                                                                                                                 |
+| `reward <spec> returned X for row ...; a reward must be a finite number`, or `row has no usable answer field`             | `grpo`: a custom reward returned NaN, Infinity or a non-number, or a built-in found no `answer` in the row                                                          | fix the reward or the data; the row is printed                                                                                                                                                                                                                                                                                                                                                             |
 | an export that never finishes, and a disk filling up                                                                      | fixed: `writeFileSync` wrote without bound past 2^31 bytes on Deno 2.9.1                                                                                            | `writeFileBytes` chunks under that now; an f32 GGUF crosses it at ~537M params. Under Bun a typed array also stops at 2^32 bytes, so checkpoints and optimizer sidecars are written and read in pieces and no single buffer reaches that size: `docs/correctness.md`, "Writing a large file"                                                                                                               |
 
 ## Hardware reality
