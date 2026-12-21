@@ -21,6 +21,7 @@ import { basename, dirname } from "node:path";
 import { withTrailingSep } from "../io.ts";
 import { modelFromGGUF } from "../export/load-gguf.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
+import { readRunRecord } from "../train/run-record.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 
@@ -51,6 +52,9 @@ async function run(v: Values) {
   const source = await readGGUFFile(inPath).catch(unreadable(`cannot read ${inPath}`));
   const { model, cfg, tokenizer, arch } = modelFromGGUF(source);
   const chatTemplate = source.metadata.get("tokenizer.chat_template") as string | undefined;
+  const record = readRunRecord(source);
+  if (record.kind === "invalid") die(record.message);
+  const run = record.kind === "record" ? record.record : undefined;
   console.log(
     `${inPath}: ${source.tensors.length} tensors, name "${source.metadata.get("general.name")}" ` +
       `-> "${name}"${chatTemplate ? ", chat template carried over" : ", no chat template (base)"}`,
@@ -60,7 +64,7 @@ async function run(v: Values) {
     const path = `${outDir}${name}.${quant.toUpperCase()}.gguf`;
     const written = await writeGGUFFile(
       path,
-      arch.exportGGUF(model, tokenizer.export(), cfg, { quant, name, chatTemplate }),
+      arch.exportGGUF(model, tokenizer.export(), cfg, { quant, name, chatTemplate, run }),
     );
 
     // The file on disk, not the bytes that were meant to reach it.
@@ -133,7 +137,8 @@ export const exportCommand: Command = {
   details: `A checkpoint carries whatever name the training run was launched with, which is a run
 label, not a model name. This reads the checkpoint back through the normal loader and
 writes one file per requested quant under the release name, carrying over any chat
-template.
+template. The source's run record (gguf_trainer.run.*) is carried over too, so a release
+can still be continued.
 
 The f32 copy is byte-compared against the source tensor data before it is accepted: it is
 the resumable master, so a silent corruption in the round trip fails the command instead of
