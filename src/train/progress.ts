@@ -136,7 +136,8 @@ export function formatGrpoLine(c: GrpoLine): string {
     `${c.seconds.toFixed(1)}s`;
 }
 
-const GRPO_RE = /^ {2}grpo @ (\d+) {2}reward (\S+) std (\S+) equal (\S+) len (\S+) grad (\S+) parity (\S+)\/(\S+) {2}(\S+)s$/;
+const GRPO_RE =
+  /^ {2}grpo @ (\d+) {2}reward (\S+) std (\S+) equal (\S+) len (\S+) grad (\S+) parity (\S+)\/(\S+) {2}(\S+)s$/;
 
 export function parseGrpoLine(line: string): GrpoLine | null {
   const m = GRPO_RE.exec(line);

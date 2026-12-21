@@ -15,7 +15,12 @@ export function shuffled<T>(items: T[], seed: number): T[] {
 }
 
 /** The rows for one update, cyclic and dependent only on update number and seed. */
-export function promptOrder(rowCount: number, prompts: number, update: number, seed: number): number[] {
+export function promptOrder(
+  rowCount: number,
+  prompts: number,
+  update: number,
+  seed: number,
+): number[] {
   if (rowCount < 1) throw new Error("GRPO needs at least one prompt row");
   const order = shuffled(Array.from({ length: rowCount }, (_, i) => i), seed);
   return Array.from({ length: prompts }, (_, j) => order[(update * prompts + j) % rowCount]);

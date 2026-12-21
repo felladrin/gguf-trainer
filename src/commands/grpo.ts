@@ -22,26 +22,22 @@ import {
   fusedTokenLogProbs,
   mulberry32,
   setCheckpointing,
-  tokenLogProbs,
   type Tensor,
+  tokenLogProbs,
 } from "../model/autograd.ts";
 import type { BPETokenizer } from "../tokenizer/bpe.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import { MuonGpu, readOptStateFile } from "../backend/muon-gpu.ts";
 import { applyLora, clearLora } from "../train/lora.ts";
 import { lossChunkModelError, lossChunkValueError } from "../train/loss.ts";
-import { writeGGUFFile, type GGUFWriter } from "../gguf/gguf.ts";
+import { type GGUFWriter, writeGGUFFile } from "../gguf/gguf.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import {
   commitCheckpoint as commitCheckpointShared,
   writeCheckpointTmp as writeCheckpointTmpShared,
 } from "../train/checkpoint.ts";
-import { watchStopRequests, type StopState } from "../train/stop.ts";
-import {
-  formatCkptLine,
-  formatGrpoLine,
-  STOP_FILE_ENV,
-} from "../train/progress.ts";
+import { type StopState, watchStopRequests } from "../train/stop.ts";
+import { formatCkptLine, formatGrpoLine, STOP_FILE_ENV } from "../train/progress.ts";
 import { loadReward, type RewardFunction } from "../train/rewards.ts";
 import {
   generateRolloutBatch,
@@ -201,7 +197,9 @@ async function run(v: Values, stop: StopState): Promise<void> {
   const prompts = integer(v.num("prompts"), "prompts", 1);
   const samples = integer(v.num("samples"), "samples", 1);
   const maxNew = integer(v.num("max-new-tokens"), "max-new-tokens", 1);
-  const maxRounds = v.has("max-rounds") ? integer(v.num("max-rounds"), "max-rounds", 1) : updates * 10;
+  const maxRounds = v.has("max-rounds")
+    ? integer(v.num("max-rounds"), "max-rounds", 1)
+    : updates * 10;
   integer(maxRounds, "max-rounds", 1);
   const seed = integer(v.num("seed"), "seed", -Number.MAX_SAFE_INTEGER);
   const evalEvery = integer(v.num("eval-every"), "eval-every", 1);
@@ -262,18 +260,24 @@ async function run(v: Values, stop: StopState): Promise<void> {
   }
   const prepared = preparePromptRows(input.rows, input.field, render, tokenizer, maxPrompt);
   if (prepared.trimmed > 0) {
-    console.log(`Prompts: left-trimmed ${prepared.trimmed} of ${prepared.items.length} rows to fit context`);
+    console.log(
+      `Prompts: left-trimmed ${prepared.trimmed} of ${prepared.items.length} rows to fit context`,
+    );
   }
   const evalPath = v.opt("eval-data");
   const evalPrepared = evalPath
     ? preparePromptRows(await localRows(evalPath), "prompt", render, tokenizer, maxPrompt)
     : null;
   if (evalPrepared?.trimmed) {
-    console.log(`Eval prompts: left-trimmed ${evalPrepared.trimmed} of ${evalPrepared.items.length} rows`);
+    console.log(
+      `Eval prompts: left-trimmed ${evalPrepared.trimmed} of ${evalPrepared.items.length} rows`,
+    );
   }
   const name = v.opt("name") ?? "grpo";
   const denominator = prompts * samples * maxNew;
-  if (!Number.isSafeInteger(denominator) || denominator < 1) die("prompt/sample/token count is too large");
+  if (!Number.isSafeInteger(denominator) || denominator < 1) {
+    die("prompt/sample/token count is too large");
+  }
 
   let gpu: Awaited<ReturnType<typeof requireGPU>> | null = null;
   let installed = false;
@@ -381,7 +385,9 @@ async function run(v: Values, stop: StopState): Promise<void> {
         `Stopped on request after update ${step}. Resume with --resume ${outPath} ` +
           `--start-step ${step} and the same --updates.`,
       );
-      throw new Error(`stopped on request after update ${step} of ${updates}; its checkpoint is saved`);
+      throw new Error(
+        `stopped on request after update ${step} of ${updates}; its checkpoint is saved`,
+      );
     };
     const evaluate = async (atStep: number) => {
       if (!evalPrepared) return;
@@ -420,7 +426,9 @@ async function run(v: Values, stop: StopState): Promise<void> {
         );
       }
       const round = rounds++;
-      const selected = promptOrder(input.rows.length, prompts, step, seed).map((i) => prepared.items[i]);
+      const selected = promptOrder(input.rows.length, prompts, step, seed).map((i) =>
+        prepared.items[i]
+      );
       const rolloutSeed = seed + step * 1_000_003 + round * 1_009;
       const rolloutGroups = await generateRolloutBatch(
         engine,
@@ -452,7 +460,9 @@ async function run(v: Values, stop: StopState): Promise<void> {
       const overall = groupStats(all.map((x) => x.reward));
       const meanLength = mean(all.map((x) => x.sample.ids.length));
       if (usable.length === 0) {
-        console.log(`  round ${round + 1}/${maxRounds}: no usable reward signal at update ${step + 1}`);
+        console.log(
+          `  round ${round + 1}/${maxRounds}: no usable reward signal at update ${step + 1}`,
+        );
         await stopped();
         continue;
       }
@@ -553,7 +563,11 @@ async function run(v: Values, stop: StopState): Promise<void> {
       await saveCheckpoint(step, false, lastLoss);
     }
     if (stop.requested) await stopped();
-    console.log(`=== grpo complete: ${step - startStep} updates in ${((Date.now() - t0) / 1000).toFixed(1)}s ===`);
+    console.log(
+      `=== grpo complete: ${step - startStep} updates in ${
+        ((Date.now() - t0) / 1000).toFixed(1)
+      }s ===`,
+    );
   } finally {
     if (installed) gpu?.uninstall();
     if (lora) clearLora(model);
@@ -589,31 +603,137 @@ A second request exits at once; a request on the last update finishes with exit 
     "grpo --resume instruct.gguf --out rl.gguf --source owner/math:default:question --template chat.template.txt --updates 100",
   ],
   flags: [
-    { name: "resume", type: "string", placeholder: "PATH", path: "file-in", required: true, describe: "base or previous GRPO GGUF checkpoint" },
-    { name: "out", type: "string", placeholder: "PATH", path: "file-out", required: true, describe: "where to write the atomic GGUF and optimizer-state checkpoints" },
-    { name: "data", type: "string", placeholder: "PATH", path: "file-in", describe: "local JSONL rows with a prompt field and optional answer/extra fields" },
-    { name: "source", type: "string", placeholder: "ID:CONFIG:FIELD", describe: "Hugging Face prompt dataset instead of --data" },
-    { name: "eval-data", type: "string", placeholder: "PATH", path: "file-in", describe: "held-out local JSONL prompts for temperature-0 accuracy reports" },
-    { name: "template", type: "string", placeholder: "PATH", path: "file-in", describe: "Jinja chat template to render prompts and embed in exports" },
-    { name: "reward", type: "string", default: "last-number", describe: "built-in last-number/boxed/exact/substring, or path/to/file.ts:name" },
+    {
+      name: "resume",
+      type: "string",
+      placeholder: "PATH",
+      path: "file-in",
+      required: true,
+      describe: "base or previous GRPO GGUF checkpoint",
+    },
+    {
+      name: "out",
+      type: "string",
+      placeholder: "PATH",
+      path: "file-out",
+      required: true,
+      describe: "where to write the atomic GGUF and optimizer-state checkpoints",
+    },
+    {
+      name: "data",
+      type: "string",
+      placeholder: "PATH",
+      path: "file-in",
+      describe: "local JSONL rows with a prompt field and optional answer/extra fields",
+    },
+    {
+      name: "source",
+      type: "string",
+      placeholder: "ID:CONFIG:FIELD",
+      describe: "Hugging Face prompt dataset instead of --data",
+    },
+    {
+      name: "eval-data",
+      type: "string",
+      placeholder: "PATH",
+      path: "file-in",
+      describe: "held-out local JSONL prompts for temperature-0 accuracy reports",
+    },
+    {
+      name: "template",
+      type: "string",
+      placeholder: "PATH",
+      path: "file-in",
+      describe: "Jinja chat template to render prompts and embed in exports",
+    },
+    {
+      name: "reward",
+      type: "string",
+      default: "last-number",
+      describe: "built-in last-number/boxed/exact/substring, or path/to/file.ts:name",
+    },
     { name: "prompts", type: "number", default: 16, describe: "prompt rows per update" },
     { name: "samples", type: "number", default: 8, describe: "rollout completions per prompt" },
-    { name: "max-new-tokens", type: "number", default: 256, describe: "maximum completion tokens per rollout" },
-    { name: "updates", type: "number", required: true, describe: "total optimizer updates to reach, including --start-step" },
+    {
+      name: "max-new-tokens",
+      type: "number",
+      default: 256,
+      describe: "maximum completion tokens per rollout",
+    },
+    {
+      name: "updates",
+      type: "number",
+      required: true,
+      describe: "total optimizer updates to reach, including --start-step",
+    },
     { name: "start-step", type: "number", default: 0, describe: "resume the update counter here" },
-    { name: "max-rounds", type: "number", describe: "maximum rollout rounds without a usable update (default: 10 x --updates)" },
+    {
+      name: "max-rounds",
+      type: "number",
+      describe: "maximum rollout rounds without a usable update (default: 10 x --updates)",
+    },
     { name: "seed", type: "number", default: 42, describe: "prompt order and rollout seed" },
-    { name: "zero-on-truncation", type: "boolean", default: true, describe: "give reward 0 when max-new-tokens is hit without EOS" },
-    { name: "eval-every", type: "number", default: 1, describe: "held-out evaluation cadence in updates" },
-    { name: "max-seq", type: "number", placeholder: "N", describe: "effective context length; cannot exceed the checkpoint context" },
-    { name: "lr", type: "number", default: 0.001, describe: "Muon learning rate; sweep and record it in docs/notes" },
-    { name: "aux-lr", type: "number", default: 0.003, describe: "AdamW learning rate for embeddings, norms and LoRA adapters" },
-    { name: "lora-rank", type: "number", default: 0, describe: "train rank-N LoRA adapters instead of full fine-tuning (0 = full)" },
+    {
+      name: "zero-on-truncation",
+      type: "boolean",
+      default: true,
+      describe: "give reward 0 when max-new-tokens is hit without EOS",
+    },
+    {
+      name: "eval-every",
+      type: "number",
+      default: 1,
+      describe: "held-out evaluation cadence in updates",
+    },
+    {
+      name: "max-seq",
+      type: "number",
+      placeholder: "N",
+      describe: "effective context length; cannot exceed the checkpoint context",
+    },
+    {
+      name: "lr",
+      type: "number",
+      default: 0.001,
+      describe: "Muon learning rate; sweep and record it in docs/notes",
+    },
+    {
+      name: "aux-lr",
+      type: "number",
+      default: 0.003,
+      describe: "AdamW learning rate for embeddings, norms and LoRA adapters",
+    },
+    {
+      name: "lora-rank",
+      type: "number",
+      default: 0,
+      describe: "train rank-N LoRA adapters instead of full fine-tuning (0 = full)",
+    },
     { name: "lora-alpha", type: "number", default: 16, describe: "LoRA scaling numerator" },
-    { name: "loss-chunk", type: "number", default: 0, describe: "stream readout+cross-entropy in vocab chunks of N (0 = dense)" },
-    { name: "checkpoint-precision", type: "string", default: "f32", choices: ["f32", "f16"], describe: "checkpoint storage precision" },
-    { name: "cold-optimizer", type: "boolean", describe: "ignore the resume checkpoint's optimizer sidecar" },
-    { name: "name", type: "string", placeholder: "STR", describe: "general.name in exported GGUF checkpoints" },
+    {
+      name: "loss-chunk",
+      type: "number",
+      default: 0,
+      describe: "stream readout+cross-entropy in vocab chunks of N (0 = dense)",
+    },
+    {
+      name: "checkpoint-precision",
+      type: "string",
+      default: "f32",
+      choices: ["f32", "f16"],
+      describe: "checkpoint storage precision",
+    },
+    {
+      name: "cold-optimizer",
+      type: "boolean",
+      describe: "ignore the resume checkpoint's optimizer sidecar",
+    },
+    {
+      name: "name",
+      type: "string",
+      placeholder: "STR",
+      describe: "general.name in exported GGUF checkpoints",
+    },
   ],
   run: async (v) => {
     const stop = watchStopRequests(process.env[STOP_FILE_ENV] || undefined);

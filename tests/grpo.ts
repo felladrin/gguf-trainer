@@ -128,18 +128,31 @@ check(
 check("fallback batch varies seeds by prompt", seeds.join(",") === "10,12");
 
 const stats = groupStats([1, 0, 1, 0]);
-check("Dr. GRPO centers without std division", stats.mean === 0.5 && stats.std === 0.5 &&
-  stats.advantages.join(",") === "0.5,-0.5,0.5,-0.5");
-check("equal-reward groups are marked", groupStats([2, 2]).equal &&
-  groupStats([2, 2]).advantages.join(",") === "0,0");
-check("prompt order is seeded and update-dependent",
+check(
+  "Dr. GRPO centers without std division",
+  stats.mean === 0.5 && stats.std === 0.5 &&
+    stats.advantages.join(",") === "0.5,-0.5,0.5,-0.5",
+);
+check(
+  "equal-reward groups are marked",
+  groupStats([2, 2]).equal &&
+    groupStats([2, 2]).advantages.join(",") === "0,0",
+);
+check(
+  "prompt order is seeded and update-dependent",
   JSON.stringify(promptOrder(8, 3, 0, 42)) === JSON.stringify(promptOrder(8, 3, 0, 42)) &&
-  JSON.stringify(promptOrder(8, 3, 0, 42)) !== JSON.stringify(promptOrder(8, 3, 1, 42)));
+    JSON.stringify(promptOrder(8, 3, 0, 42)) !== JSON.stringify(promptOrder(8, 3, 1, 42)),
+);
 check("shuffle preserves the row set", shuffled([1, 2, 3, 4], 7).sort().join(",") === "1,2,3,4");
-check("completion targets ignore prompt positions",
-  completionTargets(2, [10, 11, 12, 13]).join(",") === "-1,12,13");
-check("importance weights cap at two", importanceWeight(0, -1) === 2 &&
-  importanceWeight(-1, -1) === 1);
+check(
+  "completion targets ignore prompt positions",
+  completionTargets(2, [10, 11, 12, 13]).join(",") === "-1,12,13",
+);
+check(
+  "importance weights cap at two",
+  importanceWeight(0, -1) === 2 &&
+    importanceWeight(-1, -1) === 1,
+);
 const parity = parityStats([0, 1, 2, 3]);
 check("parity mean and nearest-rank p95", parity.mean === 1.5 && parity.p95 === 3);
 
@@ -153,9 +166,18 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     fs.writeFileSync(placeholder, "");
     const missing = Bun.spawnSync(
       [
-        process.execPath, "--no-install", path.join(root, "cli.ts"), "grpo",
-        "--resume", placeholder, "--out", path.join(dir, "out.gguf"), "--data", placeholder,
-        "--updates", "1",
+        process.execPath,
+        "--no-install",
+        path.join(root, "cli.ts"),
+        "grpo",
+        "--resume",
+        placeholder,
+        "--out",
+        path.join(dir, "out.gguf"),
+        "--data",
+        placeholder,
+        "--updates",
+        "1",
       ],
       {
         cwd: root,
@@ -248,27 +270,52 @@ if (!gpu) {
           stderr: "pipe",
         },
       );
-      return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+      return {
+        code: result.exitCode,
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+      };
     };
     try {
       const { modelPath, dataPath } = await makeToy(dir);
       const common = [
-        "--resume", modelPath,
-        "--data", dataPath,
-        "--prompts", "1",
-        "--max-new-tokens", "1",
+        "--resume",
+        modelPath,
+        "--data",
+        dataPath,
+        "--prompts",
+        "1",
+        "--max-new-tokens",
+        "1",
         "--no-zero-on-truncation",
-        "--seed", "42",
-        "--reward", "exact",
-        "--checkpoint-precision", "f16",
+        "--seed",
+        "42",
+        "--reward",
+        "exact",
+        "--checkpoint-precision",
+        "f16",
       ];
       const learnPath = path.join(dir, "learn.gguf");
       const learned = runCli([
-        "grpo", ...common, "--out", learnPath, "--updates", "5", "--samples", "32",
-        "--max-rounds", "25", "--lr", "0.0001", "--aux-lr", "0.0001",
+        "grpo",
+        ...common,
+        "--out",
+        learnPath,
+        "--updates",
+        "5",
+        "--samples",
+        "32",
+        "--max-rounds",
+        "25",
+        "--lr",
+        "0.0001",
+        "--aux-lr",
+        "0.0001",
       ]);
       if (learned.code !== 0) {
-        throw new Error(`GRPO learning run failed (${learned.code}): ${learned.stderr}\n${learned.stdout}`);
+        throw new Error(
+          `GRPO learning run failed (${learned.code}): ${learned.stderr}\n${learned.stdout}`,
+        );
       }
       const updates = learned.stdout.split("\n").flatMap((line) => {
         const parsed = parseGrpoLine(line);
@@ -280,19 +327,43 @@ if (!gpu) {
         updates.length === 5 && updates[4].rewardMean > updates[0].rewardMean,
         updates.map((u) => u.rewardMean).join(" -> "),
       );
-      check("learning writes a checkpoint pair", fs.existsSync(learnPath) && fs.existsSync(`${learnPath}.optstate`));
+      check(
+        "learning writes a checkpoint pair",
+        fs.existsSync(learnPath) && fs.existsSync(`${learnPath}.optstate`),
+      );
 
       const resumedPath = path.join(dir, "resumed.gguf");
       const resumed = runCli([
-        "grpo", ...common, "--resume", learnPath, "--out", resumedPath,
-        "--updates", "5", "--start-step", "5", "--samples", "2",
+        "grpo",
+        ...common,
+        "--resume",
+        learnPath,
+        "--out",
+        resumedPath,
+        "--updates",
+        "5",
+        "--start-step",
+        "5",
+        "--samples",
+        "2",
       ]);
       check("resume from a completed checkpoint exits 0", resumed.code === 0, resumed.stderr);
-      check("resume writes a matching pair", fs.existsSync(resumedPath) && fs.existsSync(`${resumedPath}.optstate`));
+      check(
+        "resume writes a matching pair",
+        fs.existsSync(resumedPath) && fs.existsSync(`${resumedPath}.optstate`),
+      );
 
       const corrupted = runCli([
-        "grpo", ...common, "--out", path.join(dir, "corrupt.gguf"), "--updates", "1",
-        "--samples", "8", "--max-rounds", "1",
+        "grpo",
+        ...common,
+        "--out",
+        path.join(dir, "corrupt.gguf"),
+        "--updates",
+        "1",
+        "--samples",
+        "8",
+        "--max-rounds",
+        "1",
       ], { GGUF_TRAINER_TEST_GRPO_CORRUPT_LOGPROBS: "1" });
       check(
         "corrupted rollout log-probs exit 2 with parity evidence",
@@ -305,8 +376,18 @@ if (!gpu) {
       const zeroPath = path.join(dir, "zero-reward.ts");
       fs.writeFileSync(zeroPath, "export function zero() { return 0; }\n");
       const zero = runCli([
-        "grpo", ...common, "--out", path.join(dir, "zero.gguf"), "--updates", "1",
-        "--samples", "2", "--max-rounds", "1", "--reward", `${zeroPath}:zero`,
+        "grpo",
+        ...common,
+        "--out",
+        path.join(dir, "zero.gguf"),
+        "--updates",
+        "1",
+        "--samples",
+        "2",
+        "--max-rounds",
+        "1",
+        "--reward",
+        `${zeroPath}:zero`,
       ]);
       check(
         "always-zero reward gets the no-signal exit",
@@ -321,8 +402,18 @@ if (!gpu) {
       const child = spawn(
         process.execPath,
         [
-          "--no-install", path.join(root, "cli.ts"), "grpo", ...common,
-          "--out", stopOut, "--updates", "100", "--samples", "8", "--max-rounds", "1000",
+          "--no-install",
+          path.join(root, "cli.ts"),
+          "grpo",
+          ...common,
+          "--out",
+          stopOut,
+          "--updates",
+          "100",
+          "--samples",
+          "8",
+          "--max-rounds",
+          "1000",
         ],
         {
           cwd: root,
@@ -338,9 +429,13 @@ if (!gpu) {
       let stopStderr = "";
       child.stdout.on("data", (chunk) => {
         stopStdout += chunk.toString();
-        if (stopStdout.includes("[ckpt @ 1]") && !fs.existsSync(stopPath)) fs.writeFileSync(stopPath, "");
+        if (stopStdout.includes("[ckpt @ 1]") && !fs.existsSync(stopPath)) {
+          fs.writeFileSync(stopPath, "");
+        }
       });
-      child.stderr.on("data", (chunk) => { stopStderr += chunk.toString(); });
+      child.stderr.on("data", (chunk) => {
+        stopStderr += chunk.toString();
+      });
       const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
       const stopCode = await new Promise<number | null>((resolve, reject) => {
         child.on("error", reject);
@@ -349,8 +444,10 @@ if (!gpu) {
       clearTimeout(timer);
       check(
         "stop request saves a pair and exits 2",
-        stopCode === 2 && stopStdout.includes("[ckpt @ 1]") && stopStdout.includes("Stop requested") &&
-          stopStdout.includes("--start-step 1") && fs.existsSync(stopOut) && fs.existsSync(`${stopOut}.optstate`),
+        stopCode === 2 && stopStdout.includes("[ckpt @ 1]") &&
+          stopStdout.includes("Stop requested") &&
+          stopStdout.includes("--start-step 1") && fs.existsSync(stopOut) &&
+          fs.existsSync(`${stopOut}.optstate`),
         stopStderr,
       );
 
@@ -362,8 +459,18 @@ if (!gpu) {
           const grpo = spawn(
             process.execPath,
             [
-              "--no-install", path.join(root, "cli.ts"), "grpo", ...common,
-              "--out", out, "--updates", "100", "--samples", String(samples), "--max-rounds", "1000",
+              "--no-install",
+              path.join(root, "cli.ts"),
+              "grpo",
+              ...common,
+              "--out",
+              out,
+              "--updates",
+              "100",
+              "--samples",
+              String(samples),
+              "--max-rounds",
+              "1000",
             ],
             {
               cwd: root,
@@ -373,8 +480,12 @@ if (!gpu) {
             },
           );
           const output = { stdout: "", stderr: "" };
-          grpo.stdout.on("data", (chunk) => { output.stdout += chunk.toString(); });
-          grpo.stderr.on("data", (chunk) => { output.stderr += chunk.toString(); });
+          grpo.stdout.on("data", (chunk) => {
+            output.stdout += chunk.toString();
+          });
+          grpo.stderr.on("data", (chunk) => {
+            output.stderr += chunk.toString();
+          });
           const exited = new Promise<number | null>((resolve, reject) => {
             grpo.on("error", reject);
             grpo.on("close", resolve);
@@ -431,7 +542,8 @@ if (!gpu) {
         if (orphaned) process.kill(nowServer!, "SIGKILL");
         check(
           "a second stop request exits at once without leaving its rollout server running",
-          nowServer !== null && nowCode === 2 && nowRun.output.stderr.includes("says now") && !orphaned,
+          nowServer !== null && nowCode === 2 && nowRun.output.stderr.includes("says now") &&
+            !orphaned,
           `${nowRun.output.stderr} server ${nowServer} orphaned ${orphaned}`,
         );
       }
