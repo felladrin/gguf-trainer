@@ -88,9 +88,10 @@ try {
       ok(v.status === "ok", `${p} must be stamped after the split: ${JSON.stringify(v)}`);
     }
 
-    // No boundary within one held-out length: cut mid-document at the target.
+    // The only boundary is further back than one held-out length: cut
+    // mid-document at the target rather than hold out almost the whole stream.
     const flat = join(dir, "flat.tokens");
-    const flatStream = Array.from({ length: 20 }, () => 5);
+    const flatStream = [5, eos, ...Array.from({ length: 18 }, () => 5)];
     await writeTokenFile(flat, flatStream, bpt);
     const f = await splitHoldout(flat, 10, base.export(), base.vocabSize, eos, 3);
     ok(f.train === 18 && f.holdout === 2 && !f.atBoundary, `flat split: ${JSON.stringify(f)}`);
@@ -225,6 +226,10 @@ try {
       JSON.parse(await readFile(`${stem}.tokenizer.json`, "utf8")) as TokenizerData,
     );
     const pb = tokenBytes(tok.vocabSize);
+    ok(
+      existsSync(`${stem}.holdout.tokens`),
+      "pretrain --holdout must rebuild and split, not reuse the unsplit raw.tokens",
+    );
     const ptrain = await ids(`${stem}.tokens`, pb), pheld = await ids(`${stem}.holdout.tokens`, pb);
     ok(
       p.out.includes(`${stem}.tokens`) && p.out.includes(`${stem}.holdout.tokens`),
