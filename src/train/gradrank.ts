@@ -120,7 +120,7 @@ export function fitBasisHost(
   // A = S_jittered^T is [inDim, rank], column-major access as A[i * rank + k].
   const m = inDim;
   const n = rank;
-  const A = new Float64Array(m * n);
+  const A = new Float32Array(m * n);
   for (let k = 0; k < n; k++) {
     for (let i = 0; i < m; i++) {
       A[i * n + k] = S[k * inDim + i] + jitter * randn(rng);
@@ -128,12 +128,12 @@ export function fitBasisHost(
   }
 
   // Householder QR (thin): reflectors H_0..H_{n-1} and R diagonals.
-  const vs: Float64Array[] = [];
+  const vs: Float32Array[] = [];
   const betas: number[] = [];
   const diag: number[] = [];
   for (let j = 0; j < n; j++) {
     const len = m - j;
-    const v = new Float64Array(len);
+    const v = new Float32Array(len);
     let norm = 0;
     for (let i = 0; i < len; i++) {
       const x = A[(j + i) * n + j];
@@ -164,7 +164,7 @@ export function fitBasisHost(
 
   // Q_full = H_0 H_1 ... H_{n-1} E, E the first n columns of I_m. Build by
   // applying reflectors to E in reverse order.
-  const B = new Float64Array(m * n);
+  const B = new Float32Array(m * n);
   for (let k = 0; k < n; k++) B[k * n + k] = 1;
   for (let j = n - 1; j >= 0; j--) {
     const v = vs[j];

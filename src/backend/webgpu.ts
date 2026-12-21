@@ -1609,6 +1609,18 @@ export class WebGPUBackend implements OpsBackend {
   }
 
   /**
+   * Upload one refit's Omega into a pooled transient buffer. It is bound only
+   * by the calibration dispatches and is recycled by the following sync; it is
+   * never optimizer state or checkpoint data.
+   */
+  uploadTransientF32(values: Float32Array): GpuBuffer {
+    if (values.length === 0) throw new Error("uploadTransientF32: empty array");
+    const buf = this.acquireTransient(values.length * 4);
+    this.queue.writeBuffer(buf, 0, values);
+    return buf;
+  }
+
+  /**
    * Read a state buffer's contents back to the host, for checkpointing
    * optimizer state (momentum, Adam moments). Flushes pending encoder work,
    * copies to a mappable staging buffer, and returns `elems` f32 values. Call

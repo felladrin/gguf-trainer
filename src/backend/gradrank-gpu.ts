@@ -53,7 +53,7 @@ interface ProjectionState {
   q: GpuBuffer;
   qAlt: GpuBuffer;
   s: GpuBuffer;
-  omega: GpuBuffer;
+  omega: GpuBuffer | null;
   m: GpuBuffer;
   v: GpuBuffer;
   g: GpuBuffer;
@@ -271,7 +271,6 @@ export class GradRankGpu {
       const q = stateBuffer(p.rank * p.inDim);
       const qAlt = stateBuffer(p.rank * p.inDim);
       const s = stateBuffer(p.rank * p.inDim);
-      const omega = stateBuffer(p.rank * opts.seqLen);
       const m = stateBuffer(p.outDim * p.rank);
       const v = stateBuffer(p.outDim);
       const g = stateBuffer(p.outDim * p.rank);
@@ -282,7 +281,7 @@ export class GradRankGpu {
         q,
         qAlt,
         s,
-        omega,
+        omega: null,
         m,
         v,
         g,
@@ -389,6 +388,7 @@ export class GradRankGpu {
       throw new Error(`grad-rank sketch: expected ${this.opts.seqLen} tokens, got ${tokens}`);
     }
     const { p } = s;
+    if (!s.omega) throw new Error("grad-rank sketch: Omega buffer is not active");
     sketchAccumulateGpu(this.gpu, s.omega, input, s.s, p.rank, p.inDim, tokens);
   }
 
@@ -477,7 +477,7 @@ export class GradRankGpu {
       const rng = gradRankRng(seed, i, refitIndex);
       s.rng = rng;
       const omega = generateOmega(rng, s.p.rank, this.opts.seqLen);
-      this.gpu.writeStateBuffer(s.omega, omega);
+      s.omega = this.gpu.uploadTransientF32(omega);
       s.zeroS();
     }
     const hook: LinearForwardHook = (weight, input, inputData) => {
@@ -498,6 +498,7 @@ export class GradRankGpu {
       setLinearForwardHook(null);
     }
     await this.gpu.sync([]);
+    for (const s of this.states) s.omega = null;
 
     for (const s of this.states) {
       if (!s.rng) throw new Error("grad-rank refit: missing projection rng");
