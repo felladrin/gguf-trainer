@@ -220,6 +220,12 @@ async function run(v: Values, stop: StopState): Promise<void> {
   const zeroOnTruncation = v.bool("zero-on-truncation");
   const coldOptimizer = v.bool("cold-optimizer");
   const reward = await loadReward(v.str("reward")).catch((e: Error) => die(e.message));
+  const serverName = process.env.GGUF_TRAINER_LLAMA_SERVER || "llama-server";
+  const serverBinary = Bun.which(serverName) ??
+    die(
+      `cannot find llama-server (${serverName}), which grpo runs for its rollouts: install ` +
+        "llama.cpp, or set GGUF_TRAINER_LLAMA_SERVER to the binary's path",
+    );
 
   const input = await inputRows(v.opt("data"), v.opt("source"));
   const loaded = await loadModelFromGGUFFile(resumePath).catch(
@@ -325,6 +331,7 @@ async function run(v: Values, stop: StopState): Promise<void> {
       modelPath: rolloutPath,
       maxSeq,
       eosId: tokenizer.eosId,
+      binary: serverBinary,
     });
     const optStatePath = `${outPath}.optstate`;
     const t0 = Date.now();

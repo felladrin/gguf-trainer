@@ -145,6 +145,37 @@ check("parity mean and nearest-rank p95", parity.mean === 1.5 && parity.p95 === 
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+{
+  // Refused before the GPU or the checkpoint is touched, so placeholder files do.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-grpo-bin-"));
+  try {
+    const placeholder = path.join(dir, "placeholder");
+    fs.writeFileSync(placeholder, "");
+    const missing = Bun.spawnSync(
+      [
+        process.execPath, "--no-install", path.join(root, "cli.ts"), "grpo",
+        "--resume", placeholder, "--out", path.join(dir, "out.gguf"), "--data", placeholder,
+        "--updates", "1",
+      ],
+      {
+        cwd: root,
+        env: { ...process.env, GGUF_TRAINER_LLAMA_SERVER: path.join(dir, "no-llama-server") },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const stderr = missing.stderr.toString();
+    check(
+      "a missing llama-server is a usage error that names the fix",
+      missing.exitCode === 1 && stderr.includes("cannot find llama-server") &&
+        stderr.includes("GGUF_TRAINER_LLAMA_SERVER"),
+      stderr,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function makeToy(dir: string): Promise<{ modelPath: string; dataPath: string }> {
   const { BPETokenizer } = await import("../src/tokenizer/bpe.ts");
   const { gemma3 } = await import("../src/arch/gemma3.ts");
