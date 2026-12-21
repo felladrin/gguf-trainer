@@ -31,6 +31,7 @@ import {
   scale,
   setCheckpointing,
   setLoraAdapters,
+  setProjectedGradients,
   silu,
   softCrossEntropy,
   Tensor,
@@ -48,6 +49,7 @@ import { trainLM } from "../src/train/trainer.ts";
 import { diskTokenSource, memTokenSource, tokenBytes, writeTokenFile } from "../src/data/tokens.ts";
 import { assistantLossMask, maskedTargets } from "../src/data/chat.ts";
 import { f16BitsToF32, f32ToF16Bits } from "../src/gguf/f16.ts";
+import { fitBasisHost, momentumCarryHost, projectGradHost } from "../src/train/gradrank.ts";
 
 // Storage is f32, so the finite difference carries ~1e-6 forward-rounding noise;
 // ε=1e-2 keeps both that noise (δ/2ε) and the O(ε²) truncation well under tol.
@@ -298,6 +300,51 @@ async function main() {
           adapterGrad > 0 ? "nonzero" : "ZERO"
         } ` +
         `merge delta=${mergeDelta.toExponential(2)}`,
+    );
+  }
+  {
+    // Projected linear backward is the dense dW times Q^T, with dX unchanged
+    // and no dense gradient on the frozen projected weight. The refit carry is
+    // the identity when the basis does not change.
+    const T = 4, inDim = 5, outDim = 6, rank = 3;
+    const xDense = randTensor([T, inDim], rng);
+    const wDense = randTensor([outDim, inDim], rng);
+    const xProj = randTensor([T, inDim], rng);
+    const wProj = Tensor.zeros([outDim, inDim], false);
+    xProj.data.set(xDense.data);
+    wProj.data.set(wDense.data);
+    const gradOut = new Float32Array(T * outDim);
+    for (let i = 0; i < gradOut.length; i++) gradOut[i] = randn(rng) * 0.5;
+    const denseOut = linear(xDense, wDense);
+    backwardFrom(denseOut, gradOut);
+    const S = randTensor([rank, inDim], rng).data;
+    const Q = fitBasisHost(S, rank, inDim, mulberry32(0x6a));
+    const G = new Float32Array(outDim * rank);
+    setProjectedGradients(new Map([[wProj, { rank, inDim, outDim, Q, G }]]));
+    const projectedOut = linear(xProj, wProj);
+    backwardFrom(projectedOut, gradOut);
+    setProjectedGradients(new Map());
+    const expected = projectGradHost(wDense.grad, outDim, inDim, Q, rank);
+    let gradientError = 0, inputError = 0, frozenError = 0;
+    for (let i = 0; i < G.length; i++) {
+      gradientError = Math.max(gradientError, Math.abs(G[i] - expected[i]));
+    }
+    for (let i = 0; i < xProj.grad.length; i++) {
+      inputError = Math.max(inputError, Math.abs(xProj.grad[i] - xDense.grad[i]));
+    }
+    for (const g of wProj.grad) frozenError = Math.max(frozenError, Math.abs(g));
+    const M = randTensor([outDim, rank], rng).data;
+    const carried = momentumCarryHost(M, outDim, rank, inDim, Q, Q);
+    let carryError = 0;
+    for (let i = 0; i < M.length; i++) {
+      carryError = Math.max(carryError, Math.abs(carried[i] - M[i]));
+    }
+    const ok = gradientError < 1e-4 && inputError < 1e-4 && frozenError === 0 && carryError < 1e-4;
+    if (!ok) failures++;
+    console.log(
+      `  ${ok ? "ok " : "FAIL"} grad-rank projected gradient + refit identity ` +
+        `grad=${gradientError.toExponential(2)} dX=${inputError.toExponential(2)} ` +
+        `frozen=${frozenError.toExponential(2)} carry=${carryError.toExponential(2)}`,
     );
   }
   {
