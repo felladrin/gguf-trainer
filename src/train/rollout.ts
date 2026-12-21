@@ -80,7 +80,38 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+// Servers this process started and has not stopped yet. A stop request that
+// exits at once (process.exit) or a SIGTERM/SIGHUP skips the finally that stops
+// them, so these handlers kill them instead of leaving one holding the GPU.
+const liveServers = new Set<Bun.Subprocess>();
+let exitHandlersInstalled = false;
+
+function killLiveServers(): void {
+  for (const child of liveServers) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+  liveServers.clear();
+}
+
+function installExitHandlers(): void {
+  if (exitHandlersInstalled) return;
+  exitHandlersInstalled = true;
+  process.on("exit", killLiveServers);
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+    process.once(signal, () => {
+      killLiveServers();
+      // With this one-shot listener gone, the signal's default action ends the process.
+      process.kill(process.pid, signal);
+    });
+  }
+}
+
 async function stopChild(child: Bun.Subprocess): Promise<void> {
+  liveServers.delete(child);
   if (child.exitCode !== null) return;
   try {
     child.kill("SIGTERM");
@@ -220,6 +251,7 @@ export class LlamaServerRolloutEngine implements RolloutEngine {
     const binary = this.options.binary ?? process.env.GGUF_TRAINER_LLAMA_SERVER ?? "llama-server";
     const host = this.options.host ?? "127.0.0.1";
     const port = this.options.port ?? (await freePort());
+    installExitHandlers();
     const child = Bun.spawn({
       cmd: [
         binary,
@@ -238,7 +270,11 @@ export class LlamaServerRolloutEngine implements RolloutEngine {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "pipe",
+      // Its own session, so a terminal Ctrl+C reaches only this process: the
+      // first request must let the current update finish its rollouts.
+      detached: true,
     });
+    liveServers.add(child);
     const stderr = new Response(child.stderr).text();
     const result: RolloutSample[][] = [];
     let failure: unknown = null;
