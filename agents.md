@@ -161,8 +161,9 @@ bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
 bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
 
-# 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER
-bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json
+# 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER, holding out the last 1% for evaluation
+bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json \
+  --holdout 1
 
 # 5. Train, repeating the flags inspect printed
 bun cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
@@ -173,7 +174,8 @@ bun cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
 
 Step 4 is the one that goes wrong. `tokenize` now requires the base tokenizer explicitly
 (`--tokenizer`) or a `.tokenizer.json` already beside the output prefix, and aborts before
-training a fresh vocab when neither exists.
+training a fresh vocab when neither exists. `--holdout 1` writes `data/more.tokens` to train on
+and `data/more.holdout.tokens` for "Evaluate" below.
 
 ### Fine-tune a downloaded checkpoint
 
@@ -213,10 +215,11 @@ not have to match ours.
 ```
 bun cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
 bun cli.ts pretrain --data corpus/blend-p1.txt,corpus/blend-p2.txt,corpus/blend-p3.txt,corpus/blend-p4.txt,corpus/blend-p5.txt --out out/base.gguf \
-  --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01
+  --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01 --holdout 1
 ```
 
 For a raw `.txt` corpus, `pretrain` trains a tokenizer inline and writes `<corpus-stem>.tokenizer.json` and `<corpus-stem>.tokens` beside the raw input. With comma-separated parts, it reads each part separately and uses the first part's stem for those derived files.
+`--holdout 1` moves the last 1% of that token stream into `<corpus-stem>.holdout.tokens` before training, so the run never sees it; a holdout run always rebuilds the stream rather than reusing an existing `.tokens`.
 The inline tokenizer has a fixed cap of 16384 tokens (smaller on a small sample) and reserves `CURRICULUM_SPECIALS`, including ChatML. Reuse that tokenizer verbatim for every later `tokenize` or `chat-corpus` run.
 If you pretokenize separately, pass `--tokenizer` to `tokenize` (or place a `.tokenizer.json` beside the output prefix); `tokenize` aborts before training a fresh vocab when neither exists.
 
@@ -236,7 +239,7 @@ rate it overwrites it.
 ### Evaluate
 
 ```
-bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.tokens   # trend across checkpoints
+bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.holdout.tokens --holdout 1
 bun cli.ts eval-choice --model out/base.gguf --task hellaswag --limit 500
 bun cli.ts generate --model out/base.gguf --prompt "Once upon a time"
 ```
@@ -253,10 +256,7 @@ both were measured on Deno (wgpu).
 Any new forward-only command wants the same line, in the command rather than in `greedyComplete` or
 `sequenceLoss`: those are shared, and the freeze is a one-way mutation of a model the caller owns.
 
-Split a held-out set off the corpus BEFORE tokenizing it, or you cannot compare two checkpoints
-that trained for different numbers of epochs: whatever you hold out from the shorter run is
-training data for the longer one. `eval-loss --holdout 1` wants a separate `.tokens` file;
-its default 1% tail is corpus the run has already seen.
+Hold the evaluation set out BEFORE training, or you cannot compare two checkpoints that trained for different numbers of epochs: whatever you hold out from the shorter run is training data for the longer one. `tokenize --holdout P` and raw-text `pretrain --holdout P` do it: they move the last P percent of the token stream into `<prefix>.holdout.tokens`, stamped like the train file, and the recipes above pass `--holdout 1`. Score that file with `eval-loss --holdout 1`, which reads all of it. Mind the units: the split's `--holdout` is a percent, and `eval-loss --holdout` is a fraction of its file, so `1` means 1% in one and the whole file in the other. The split moves back to a document boundary within one held-out length, so the held-out file holds between P% and 2P%; with no boundary that close it cuts a document in two. Without a held-out file, `eval-loss`'s default 1% tail is corpus the run has already seen.
 
 Never pick between checkpoints on the training loss. A longer SFT run reached a lower training loss
 and was the worse model on every other axis, benchmarks included (`docs/evaluation.md`,
