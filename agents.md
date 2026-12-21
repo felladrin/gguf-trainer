@@ -109,8 +109,9 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    Every fine-tune must reuse the base's `tokenizer.json` byte for byte. A resume compares the
    current tokenizer fingerprint with the checkpoint's run record and refuses a mismatch before
    the GPU adapter, even when the vocab size is unchanged but merges or specials differ.
-   `chat-corpus` aborts if the tokenizer lacks the ChatML specials; `tokenize` silently trains a new
-   vocab if you point it at a prefix with no tokenizer beside it.
+   `chat-corpus` aborts if the tokenizer lacks the ChatML specials; `tokenize` requires a tokenizer
+   (pass `--tokenizer` or place a `.tokenizer.json` beside the output prefix) and aborts before
+   training a fresh vocab when neither exists.
 2. **`--resume` requires an exact architecture match.** Every field the resume gate covers must
    equal the checkpoint's. A mismatch aborts before any compute and names the flag, and
    `inspect` prints the correct flags in its resume line.
@@ -193,8 +194,7 @@ bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
 
 # 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER
-cp base/tokenizer.json data/more.tokenizer.json
-bun cli.ts tokenize --text corpus/more.txt --out data/more --vocab 32768
+bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json
 
 # 5. Train, repeating the flags inspect printed. --start-step 0 asks for a new
 #    schedule on these weights; a finished recorded run takes the same rule
@@ -206,8 +206,9 @@ bun cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
   --start-step 0 --steps 5000 --seq-len 2048 --batch 8 --lr 0.01 --checkpoint-every 500
 ```
 
-Step 4 is the one that goes wrong. `tokenize` reuses a tokenizer that already sits at the output
-prefix and trains a fresh, incompatible one if it does not. Copy the file first, every time.
+Step 4 is the one that goes wrong. `tokenize` now requires the base tokenizer explicitly
+(`--tokenizer`) or a `.tokenizer.json` already beside the output prefix, and aborts before
+training a fresh vocab when neither exists.
 
 ### Fine-tune a downloaded checkpoint
 
@@ -246,20 +247,19 @@ not have to match ours.
 
 ```
 bun cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
-bun cli.ts tokenize --text corpus/blend-p1.txt,corpus/blend-p2.txt --out data/blend \
-  --vocab 32768 --curriculum-specials
-bun cli.ts pretrain --data data/blend.tokens --out out/base.gguf \
+bun cli.ts pretrain --data corpus/blend-p1.txt,corpus/blend-p2.txt,corpus/blend-p3.txt,corpus/blend-p4.txt,corpus/blend-p5.txt --out out/base.gguf \
   --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01
 ```
 
-Pass `--curriculum-specials` unless you are certain the model will never be fine-tuned for chat.
-Adding a special token later is impossible without discarding the trained embeddings.
+For a raw `.txt` corpus, `pretrain` trains a tokenizer inline and writes `<corpus-stem>.tokenizer.json` and `<corpus-stem>.tokens` beside the raw input. With comma-separated parts, it reads each part separately and uses the first part's stem for those derived files.
+The inline tokenizer has a fixed cap of 16384 tokens (smaller on a small sample) and reserves `CURRICULUM_SPECIALS`, including ChatML. Reuse that tokenizer verbatim for every later `tokenize` or `chat-corpus` run.
+If you pretokenize separately, pass `--tokenizer` to `tokenize` (or place a `.tokenizer.json` beside the output prefix); `tokenize` aborts before training a fresh vocab when neither exists.
 
 ### Fine-tune for chat
 
 ```
 bun cli.ts chat-corpus --data HuggingFaceTB/smol-smoltalk \
-  --tokenizer data/blend.tokenizer.json --out data/chat
+  --tokenizer corpus/blend-p1.tokenizer.json --out data/chat
 bun cli.ts finetune --data data/chat.tokens --mask data/chat.mask \
   --template data/chat.template.txt --resume out/base.gguf --out out/instruct.gguf \
   --hidden 640 --layers 12 --steps 300 --seq-len 1024 --batch 8 --lr 0.001
@@ -271,7 +271,7 @@ rate it overwrites it.
 ### Evaluate
 
 ```
-bun cli.ts eval-loss --model out/base.gguf --data data/blend.tokens   # trend across checkpoints
+bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.tokens   # trend across checkpoints
 bun cli.ts eval-choice --model out/base.gguf --task hellaswag --limit 500
 bun cli.ts generate --model out/base.gguf --prompt "Once upon a time"
 ```
@@ -389,7 +389,7 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 | `--resume mode mismatch (checkpoint pretrain vs current finetune)` (or the reverse)                                       | a continuation or unfinished resume would change the recorded run mode and could import the wrong optimizer sidecar                                                 | use the recorded mode, or pass `--start-step 0` for an explicit cold new run in the current mode; `--no-cold-optimizer` is refused                                                                                                                                                                                                                                                                         |
 | `--resume tokenizer mismatch (checkpoint ... vs current ...)`                                                             | the current tokenizer fingerprint differs from the checkpoint's record, even at the same vocab size                                                                 | reuse the checkpoint's tokenizer byte for byte; rebuild the data with that tokenizer (invariant 1)                                                                                                                                                                                                                                                                                                         |
 | `no sibling tokenizer <prefix>.tokenizer.json`                                                                            | `pretrain` got a `.tokens` file with no tokenizer next to it                                                                                                        | keep the pair together, or re-run `tokenize`                                                                                                                                                                                                                                                                                                                                                               |
-| `does not encode [...] atomically`                                                                                        | fine-tuning a base whose vocab has no ChatML tokens                                                                                                                 | a base trained here needs `tokenize --curriculum-specials`; a downloaded one must already carry ChatML in its specials list                                                                                                                                                                                                                                                                                |
+| `does not encode [...] atomically`                                                                                        | fine-tuning a base whose vocab has no ChatML tokens                                                                                                                 | the base tokenizer must already carry ChatML in its specials list; raw-text `pretrain` reserves CURRICULUM_SPECIALS inline                                                                                                                                                                                                                                                                                 |
 | `mask <path> has N tokens, corpus has M`                                                                                  | `.mask` and `.tokens` are from different `chat-corpus` runs                                                                                                         | rebuild both together                                                                                                                                                                                                                                                                                                                                                                                      |
 | `mask supervises nothing`                                                                                                 | the template rendered no assistant turns                                                                                                                            | check the dataset actually has `assistant` roles                                                                                                                                                                                                                                                                                                                                                           |
 | `no GPU adapter found, and <command> needs one`                                                                           | the machine has no usable GPU adapter                                                                                                                               | there is no CPU execution path, by decision rather than omission. For training on a CPU, use `transformers` with `peft`: readme.md, "If you only have a CPU"                                                                                                                                                                                                                                               |

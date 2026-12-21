@@ -8,10 +8,11 @@
 //   finetune  the same loop with --mask, so only the assistant turns are
 //             supervised, plus a chat template embedded in the export.
 //
-// Two input modes, picked from the file extension:
-//   *.tokens  pretokenized (see `tokenize`), with its sibling <name>.tokenizer.json
-//   *.txt     a raw corpus: the tokenizer is trained inline (one file, under
-//             ~480 MB, because V8 caps a single string at ~512 MB)
+// Two input modes:
+//   a .tokens file (see `tokenize`), with its sibling <name>.tokenizer.json
+//   raw .txt corpus part(s), comma-separated: the tokenizer is trained inline.
+//             Each part is read separately and must stay under ~480 MB (V8 caps a
+//             single string at ~512 MB)
 //
 // The vocab and embedding matrix freeze the moment pretraining starts, so every
 // special token a later stage needs is reserved up front (CURRICULUM_SPECIALS:
@@ -20,14 +21,14 @@
 // projection, so pretraining spends every step pushing them down as never-correct
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
-import { readFileText, writeFileBytes } from "../io.ts";
+import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
   formatCkptLine,
   formatMem,
@@ -63,10 +64,11 @@ import {
   checkTokenFileId,
   diskTokenSource,
   idArrayFor,
+  openTokenFile,
   stampTokenFile,
   tokenBytes,
+  tokenIdPath,
   tokenizerFingerprint,
-  writeTokenFile,
 } from "../data/tokens.ts";
 import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
@@ -294,6 +296,17 @@ export function stepCheckpointPath(outPath: string, step: number): string {
 }
 
 async function run(v: Values, mode: "pretrain" | "finetune") {
+  const inputPath = v.str("data");
+  const inputPaths = inputPath.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  if (inputPaths.length === 0) die(`no corpus files in --data ${inputPath}`);
+  // Validate list syntax before stop-file, GPU, or corpus I/O. In particular,
+  // never let a .tokens entry become the derived output of a raw list.
+  const invalid = inputPath.includes(",")
+    ? inputPaths.find((p) => !p.toLowerCase().endsWith(".txt"))
+    : undefined;
+  if (invalid) {
+    die(`comma-separated --data parts must all be raw .txt files; got ${invalid} in ${inputPath}`);
+  }
   // From the start, so a request while the run still loads its data or its
   // model ends it at once (nothing to save yet) rather than going unseen.
   const stopFile = process.env[STOP_FILE_ENV] || undefined;
@@ -309,7 +322,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     );
   }
   const stop = watchStopRequests(stopFile);
-  const inputPath = v.str("data");
   const resumeFlag = v.opt("resume");
   let resumeRecordRead: ReturnType<typeof readRunRecord> | undefined;
   // A checkpoint knows its own architecture, so --resume decides and --arch only
@@ -444,8 +456,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   let tok: BPETokenizer;
   let src: TokenSource;
   // The file the source actually reads, which in the .txt branch is the derived
-  // .tokens beside it. An error naming the .txt would send you to retokenize
-  // when the fix is deleting the stale .tokens the branch below reuses.
+  // .tokens beside the first raw input. An error naming the .txt would send you
+  // to retokenize when the fix is deleting the stale .tokens the branch below reuses.
   let srcPath: string;
   if (inputPath.endsWith(".tokens")) {
     tok = await siblingTokenizer(inputPath);
@@ -454,23 +466,59 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     srcPath = inputPath;
     console.log(`Tokens: ${inputPath} (${(src.length / 1e6).toFixed(1)}M, pretokenized)`);
   } else {
-    const corpus = await readFileText(inputPath).catch(() =>
-      die(`cannot read corpus ${inputPath}`)
-    );
-    if (corpus.length === 0) die(`${inputPath} is empty`);
-    console.log(`Corpus: ${inputPath} (${(corpus.length / 1e6).toFixed(1)}M chars)`);
-    const stem = inputPath.replace(/\.[a-z]+$/i, "");
-    tok = await sharedTokenizer(`${stem}.tokenizer.json`, corpus);
-    const bpt = tokenBytes(tok.vocabSize);
+    const stem = inputPaths[0].replace(/\.[a-z]+$/i, "");
+    const tokenizerPath = `${stem}.tokenizer.json`;
     const tokensPath = `${stem}.tokens`;
-    if (await fileExists(tokensPath)) {
+    const multipleParts = inputPaths.length > 1;
+    let firstCorpus: string | undefined;
+    const readPart = async (path: string): Promise<string> => {
+      const corpus = await readFileText(path).catch(() => die(`cannot read corpus ${path}`));
+      if (corpus.length === 0) die(`${path} is empty`);
+      console.log(`Corpus: ${path} (${(corpus.length / 1e6).toFixed(1)}M chars)`);
+      return corpus;
+    };
+    if (await fileExists(tokenizerPath)) {
+      tok = await sharedTokenizer(tokenizerPath, "");
+    } else {
+      // The corpus command shuffles its parts, so the first part is the
+      // representative tokenizer sample, just as it is for `tokenize`.
+      firstCorpus = await readPart(inputPaths[0]);
+      tok = await sharedTokenizer(tokenizerPath, firstCorpus);
+    }
+    const bpt = tokenBytes(tok.vocabSize);
+    if (!multipleParts && await fileExists(tokensPath)) {
       // The reuse this guards. sharedTokenizer retrains the vocab whenever the
       // json is missing, so deleting it, or changing VOCAB, leaves a .tokens
       // built from a vocab that no longer exists. Every id in it is legal, so
       // assertCorpusFitsVocab below cannot see it.
+      if (firstCorpus === undefined) await readPart(inputPaths[0]);
       await assertTokenFileId(tokensPath, tok);
     } else {
-      await writeTokenFile(tokensPath, encodeCorpus(tok, corpus), bpt);
+      // A stamp identifies the tokenizer, not the list of raw parts. Rebuild a
+      // multi-part stream so changing parts cannot reuse an older token file.
+      const writePath = multipleParts ? `${tokensPath}.part` : tokensPath;
+      const out = await openTokenFile(writePath, bpt);
+      try {
+        try {
+          for (let p = 0; p < inputPaths.length; p++) {
+            const corpus = p === 0 && firstCorpus !== undefined
+              ? firstCorpus
+              : await readPart(inputPaths[p]);
+            out.write(encodeCorpus(tok, corpus));
+            if (p === 0) firstCorpus = undefined;
+          }
+        } finally {
+          out.close();
+        }
+        if (multipleParts) {
+          // Invalidate the old stamp before publishing the new token stream.
+          await removeIfPresent(tokenIdPath(tokensPath));
+          renameSync(writePath, tokensPath);
+        }
+      } catch (e) {
+        if (multipleParts) await removeIfPresent(writePath);
+        throw e;
+      }
       await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
     }
     src = await diskTokenSource(tokensPath, bpt);
@@ -489,8 +537,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
 
   const tokenizerHash = await tokenizerFingerprint(tok.export());
-  const dataName = basename(inputPath);
-  const dataBytes = statSync(inputPath).size;
+  const dataName = inputPaths.map((p) => basename(p)).join(",");
+  const dataBytes = inputPaths.reduce((sum, p) => sum + statSync(p).size, 0);
   if (recorded && tokenizerHash !== recorded.tokenizer) {
     die(
       `--resume tokenizer mismatch (checkpoint ${recorded.tokenizer} vs current ${tokenizerHash}); ` +
@@ -1046,10 +1094,11 @@ const SHARED_FLAGS: Flag[] = [
   {
     name: "data",
     type: "string",
-    placeholder: "PATH",
+    placeholder: "PATH[,PATH]",
     path: "file-in",
     required: true,
-    describe: "training data: a .tokens file from `tokenize`/`chat-corpus`, or a raw .txt corpus",
+    describe:
+      "training data: a .tokens file from `tokenize`/`chat-corpus`, or raw .txt corpus part(s), comma-separated; every raw part must be .txt",
   },
   {
     name: "out",
@@ -1234,6 +1283,11 @@ export const pretrainCommand: Command = {
   gpu: true,
   summary: "Train a base model from scratch, or continue one with --resume.",
   details: `Full-sequence next-token loss on unlabeled text. Every token is a target.
+
+Raw .txt input may be one file or comma-separated parts. Each part is read separately;
+comma-separated parts must all be .txt files; mixed .tokens and text lists are refused.
+derived .tokens and .tokenizer.json files use the first part's stem. The inline tokenizer
+reserves CURRICULUM_SPECIALS.
 
 To CONTINUE an existing model (for example the published Minueza-3-95M-Base), pass --resume
 and repeat that checkpoint's architecture flags exactly; a mismatch aborts before any
