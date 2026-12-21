@@ -315,9 +315,10 @@ child process, so every invariant in this file applies to what it runs, and its 
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
 
 Its Chat page keeps the conversation per model session and sends the full turn list to one
-`generate --chat` job per turn, so each turn still loads the model once. It runs `inspect --json
---full` to show which template is in use: the checkpoint's own `tokenizer.chat_template` when
-present, otherwise the default ChatML template from `src/data/chat.ts`.
+`generate --chat` job per turn, so each turn still loads the model once. The app writes the complete
+conversation to a run input file and passes its path, so a long session does not exceed argv limits.
+It runs `inspect --json --full` to show which template is in use: the checkpoint's own
+`tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
 
 ## Architectures
 
