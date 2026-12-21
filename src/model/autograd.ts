@@ -307,6 +307,59 @@ export function setLoraAdapters(m: Map<Tensor, LoraAdapter>) {
   loraAdapters = m;
 }
 
+/**
+ * A projected gradient for one frozen-weight but full-precision matrix: the
+ * activation basis Q [rank, inDim] and the projected gradient accumulator G
+ * [outDim, rank]. The reference path uses host Q/G; a device backend uses the
+ * opaque device callbacks installed by its projected optimizer.
+ */
+export interface ProjectedGradDevice {
+  /** Accumulate G += dY^T (X Q^T) for one micro-batch (device buffers). */
+  backward(xBuf: unknown, dyBuf: unknown, tokens: number): void;
+  /** Accumulate the calibration sketch S += Omega X from a forward input. */
+  sketch(inputBuf: unknown, tokens: number): void;
+}
+
+export interface ProjectedGrad {
+  rank: number;
+  inDim: number;
+  outDim: number;
+  /** Host basis Q [rank, inDim], required on the reference path. */
+  Q?: Float32Array;
+  /** Host accumulator G [outDim, rank], required on the reference path. */
+  G?: Float32Array;
+  device?: ProjectedGradDevice;
+}
+
+let projectedGradients: Map<Tensor, ProjectedGrad> = new Map();
+
+/** Route `linear` gradients of the listed weights through projected spaces. */
+export function setProjectedGradients(m: Map<Tensor, ProjectedGrad>) {
+  projectedGradients = m;
+}
+
+export function projectedGradFor(w: Tensor): ProjectedGrad | undefined {
+  return projectedGradients.get(w);
+}
+
+/**
+ * Scoped forward hook for the forward-only calibration pass that sketches each
+ * projected projection's inputs. `inputData` is the host Float32Array on the
+ * reference path and the opaque device buffer on a device backend.
+ */
+export type LinearForwardHook = (
+  weight: Tensor,
+  input: Tensor,
+  inputData: unknown,
+) => void;
+let linearForwardHook: LinearForwardHook | null = null;
+export function setLinearForwardHook(h: LinearForwardHook | null) {
+  linearForwardHook = h;
+}
+export function getLinearForwardHook(): LinearForwardHook | null {
+  return linearForwardHook;
+}
+
 /** y = x · Wᵀ, plus the low-rank update when `w` carries an adapter. */
 export function linear(x: Tensor, w: Tensor): Tensor {
   if (loraAdapters.size > 0) {
@@ -345,6 +398,8 @@ function linearRaw(x: Tensor, w: Tensor): Tensor {
     );
   }
   if (opsBackend) return opsBackend.linear(x, w);
+  linearForwardHook?.(w, x, x.data);
+  const pg = projectedGradFor(w);
   const out = Tensor.zeros([T, outDim]);
   for (let t = 0; t < T; t++) {
     for (let o = 0; o < outDim; o++) {
@@ -356,7 +411,7 @@ function linearRaw(x: Tensor, w: Tensor): Tensor {
     }
   }
   out._prev = [x, w];
-  const wantsDW = w.requiresGrad; // a frozen LoRA base accumulates nothing
+  const wantsDW = w.requiresGrad && !pg; // a frozen base or projected weight accumulates nothing
   out._backward = () => {
     for (let t = 0; t < T; t++) {
       for (let o = 0; o < outDim; o++) {
@@ -374,8 +429,50 @@ function linearRaw(x: Tensor, w: Tensor): Tensor {
         }
       }
     }
+    if (pg) projectedGradHostBackward(pg, x.data, out.grad, T, inDim, outDim);
   };
   return out;
+}
+
+/** Reference backward for a projected weight: G += dY^T (X Q^T). */
+function projectedGradHostBackward(
+  pg: ProjectedGrad,
+  xData: Float32Array,
+  dy: Float32Array,
+  T: number,
+  inDim: number,
+  outDim: number,
+) {
+  const { rank, Q, G } = pg;
+  if (!Q || !G) {
+    throw new Error(
+      "linear: projected weight has no host basis Q/G; the reference path needs both",
+    );
+  }
+  if (Q.length !== rank * inDim || G.length !== outDim * rank) {
+    throw new Error(
+      `linear: projected basis shape mismatch: Q ${Q.length} vs ${rank * inDim}, ` +
+        `G ${G.length} vs ${outDim * rank}`,
+    );
+  }
+  const xq = new Float32Array(T * rank);
+  for (let t = 0; t < T; t++) {
+    const xb = t * inDim;
+    for (let k = 0; k < rank; k++) {
+      let acc = 0;
+      const qb = k * inDim;
+      for (let i = 0; i < inDim; i++) acc += xData[xb + i] * Q[qb + i];
+      xq[t * rank + k] = acc;
+    }
+  }
+  for (let t = 0; t < T; t++) {
+    const yb = t * outDim;
+    for (let k = 0; k < rank; k++) {
+      const xv = xq[t * rank + k];
+      if (xv === 0) continue;
+      for (let o = 0; o < outDim; o++) G[o * rank + k] += dy[yb + o] * xv;
+    }
+  }
 }
 
 /** Elementwise add, same shape. Used for residuals. */
