@@ -57,7 +57,9 @@ import {
   WebGPUBackend,
   WritableBindingAliasError,
 } from "../src/backend/webgpu.ts";
-import { bindF32, MAX_WG, srcElementwise } from "../src/backend/wgsl.ts";
+import { bindF32, grid2D, MAX_WG, srcElementwise } from "../src/backend/wgsl.ts";
+import { srcRowAdamState } from "../src/backend/gradrank-gpu.ts";
+import { rowAdamStateHost } from "../src/train/gradrank.ts";
 import { MuonGpu, newtonSchulzGpu } from "../src/backend/muon-gpu.ts";
 import { AdamWGpu } from "../src/backend/adamw-gpu.ts";
 import { trainLMGpuResident } from "../src/backend/train-gpu.ts";
@@ -1013,6 +1015,7 @@ async function main() {
   await newtonSchulzParity(gpu);
   await muonMomentumPersistence(gpu);
   await adamwGpuParity(gpu);
+  await gradRankRowAdamParity(gpu);
   await muonTrajectoryParity(gpu);
   await wsdScheduleParity(gpu);
   await qkClipTrajectoryParity(gpu);
@@ -1160,6 +1163,52 @@ async function adamwGpuParity(gpu: WebGPUBackend) {
   }
   if (!ok) failures++;
   console.log(`  ${ok ? "ok " : "FAIL"} GPU AdamW vs reference (3 steps, grad-norm clip triggers)`);
+}
+
+/** The one new WGSL kernel in --grad-rank: row-wise Adam in the projected basis. */
+async function gradRankRowAdamParity(gpu: WebGPUBackend) {
+  const rng = mulberry32(0x57ad);
+  const outDim = 2, rank = 3, inDim = 5, t = 3;
+  const beta1 = 0.9, beta2 = 0.95, eps = 1e-8, lr = 0.01, clipScale = 0.7;
+  const G = randTensor([outDim, rank], rng).data;
+  const M = randTensor([outDim, rank], rng, 0.1).data;
+  const v = randTensor([outDim], rng, 0.1).data;
+  const U = new Float32Array(outDim * rank);
+  const hyp = Float32Array.of(lr, 1 - Math.pow(beta1, t), 1 - Math.pow(beta2, t));
+  const scale = Float32Array.of(clipScale);
+  const mk = (a: Float32Array) => {
+    const b = gpu.createStateBuffer(a.length * 4);
+    gpu.writeStateBuffer(b, a);
+    return b;
+  };
+  const gBuf = mk(G), mBuf = mk(M), vBuf = mk(v), uBuf = mk(U);
+  const hypBuf = mk(hyp), scaleBuf = mk(scale);
+  const grid = grid2D(outDim);
+  const dispatch = gpu.prepareDispatch(
+    srcRowAdamState(outDim, rank, inDim, beta1, beta2, eps),
+    [gBuf, mBuf, vBuf, uBuf, hypBuf, scaleBuf],
+    grid.x,
+    grid.y,
+    "gradrank-row-adam",
+  );
+  dispatch();
+  await gpu.sync();
+  const want = rowAdamStateHost(G, M, v, {
+    outDim,
+    inDim,
+    rank,
+    t,
+    lr,
+    clipScale,
+    beta1,
+    beta2,
+    eps,
+  });
+  const ok = compare("gradRankRowAdam.M", await gpu.readStateBuffer(mBuf, M.length), want.M, BWD) &&
+    compare("gradRankRowAdam.v", await gpu.readStateBuffer(vBuf, v.length), want.v, BWD) &&
+    compare("gradRankRowAdam.U", await gpu.readStateBuffer(uBuf, U.length), want.U, BWD);
+  if (!ok) failures++;
+  console.log(`  ${ok ? "ok " : "FAIL"} grad-rank row-wise Adam GPU parity`);
 }
 
 /**
