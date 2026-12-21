@@ -239,7 +239,7 @@ rate it overwrites it.
 ### Evaluate
 
 ```
-bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.holdout.tokens --holdout 1
+bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.holdout.tokens --holdout 1   # trend across checkpoints
 bun cli.ts eval-choice --model out/base.gguf --task hellaswag --limit 500
 bun cli.ts generate --model out/base.gguf --prompt "Once upon a time"
 ```
