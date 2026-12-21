@@ -2,16 +2,27 @@
 // and the small engine interface. The end-to-end GPU cases are added below the
 // command implementation.
 
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { boxedAnswer, lastNumber, loadReward } from "../src/train/rewards.ts";
 import {
   generateRolloutBatch,
   parseCompletionPayload,
   type RolloutEngine,
 } from "../src/train/rollout.ts";
+import { parseGrpoLine } from "../src/train/progress.ts";
+import {
+  completionTargets,
+  groupStats,
+  importanceWeight,
+  parityStats,
+  promptOrder,
+  shuffled,
+} from "../src/train/grpo.ts";
 
 let failures = 0;
 function check(name: string, condition: boolean, detail = "") {
@@ -116,7 +127,291 @@ check(
 );
 check("fallback batch varies seeds by prompt", seeds.join(",") === "10,12");
 
+const stats = groupStats([1, 0, 1, 0]);
+check("Dr. GRPO centers without std division", stats.mean === 0.5 && stats.std === 0.5 &&
+  stats.advantages.join(",") === "0.5,-0.5,0.5,-0.5");
+check("equal-reward groups are marked", groupStats([2, 2]).equal &&
+  groupStats([2, 2]).advantages.join(",") === "0,0");
+check("prompt order is seeded and update-dependent",
+  JSON.stringify(promptOrder(8, 3, 0, 42)) === JSON.stringify(promptOrder(8, 3, 0, 42)) &&
+  JSON.stringify(promptOrder(8, 3, 0, 42)) !== JSON.stringify(promptOrder(8, 3, 1, 42)));
+check("shuffle preserves the row set", shuffled([1, 2, 3, 4], 7).sort().join(",") === "1,2,3,4");
+check("completion targets ignore prompt positions",
+  completionTargets(2, [10, 11, 12, 13]).join(",") === "-1,12,13");
+check("importance weights cap at two", importanceWeight(0, -1) === 2 &&
+  importanceWeight(-1, -1) === 1);
+const parity = parityStats([0, 1, 2, 3]);
+check("parity mean and nearest-rank p95", parity.mean === 1.5 && parity.p95 === 3);
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+async function makeToy(dir: string): Promise<{ modelPath: string; dataPath: string }> {
+  const { BPETokenizer } = await import("../src/tokenizer/bpe.ts");
+  const { gemma3 } = await import("../src/arch/gemma3.ts");
+  const { mulberry32 } = await import("../src/model/autograd.ts");
+  const { writeGGUFFile } = await import("../src/gguf/gguf.ts");
+  const corpus = `
+the cat sat on the mat. the cat saw a red ball. the dog ran to the cat.
+the dog and the cat played with the red ball on the mat. the sun was warm.
+a bird sang in the tree. the cat looked at the bird. the bird flew away.
+the dog ran after the ball. the cat sat on the mat and slept in the sun.
+`.trim().repeat(12);
+  const tokenizer = new BPETokenizer();
+  tokenizer.train(corpus, 280);
+  const cfg = {
+    ...gemma3.tinyConfig(tokenizer.vocabSize),
+    hiddenSize: 96,
+    nLayers: 3,
+    nHeads: 4,
+    nKVHeads: 2,
+    headDim: 24,
+    ffnDim: 256,
+    maxSeq: 128,
+    tieEmbeddings: false,
+    slidingWindow: 64,
+    swaPattern: 6,
+  };
+  const model = gemma3.build(cfg, mulberry32(1234)) as import("../src/arch/gemma3.ts").Gemma3Model;
+  const promptIds = tokenizer.encode("1 +");
+  const { hidden, readout } = model.forwardToReadout(promptIds);
+  if (readout === model.tokenEmbd) throw new Error("the toy fixture needs an untied readout");
+  const target = tokenizer.idOf("1")!;
+  for (let v = 0; v < cfg.vocabSize; v++) {
+    for (let h = 0; h < cfg.hiddenSize; h++) {
+      readout.data[v * cfg.hiddenSize + h] = v === target ? hidden.data[h] * 0.2 : 0;
+    }
+  }
+  const modelPath = path.join(dir, "toy-target.gguf");
+  await writeGGUFFile(
+    modelPath,
+    gemma3.exportGGUF(model, tokenizer.export(), cfg, { quant: "f16", name: "grpo-toy" }),
+  );
+  const dataPath = path.join(dir, "prompts.jsonl");
+  fs.writeFileSync(dataPath, `${JSON.stringify({ prompt: "1 +", answer: "1" })}\n`);
+  return { modelPath, dataPath };
+}
+
+const gpuRuntime = await import("../src/cli/gpu.ts");
+const { initWebGPU } = await import("../src/backend/webgpu.ts");
+const gpu = await initWebGPU();
+const gpuLoadError = gpuRuntime.gpuRuntimeLoadError();
+if (gpuLoadError) throw new Error(`WebGPU runtime failed to load: ${gpuLoadError.message}`);
+if (!gpu) {
+  if (process.env.GGUF_TRAINER_REQUIRE_GPU === "1") {
+    throw new Error("no GPU adapter found, and GGUF_TRAINER_REQUIRE_GPU=1 forbids a SKIP");
+  }
+  console.log("SKIP: no GPU adapter found, so the GRPO end-to-end checks were skipped.");
+} else {
+  const server = process.env.GGUF_TRAINER_LLAMA_SERVER ?? Bun.which("llama-server");
+  if (!server) {
+    console.log("SKIP: llama-server not found, so the GRPO end-to-end checks were skipped.");
+  } else {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-grpo-e2e-"));
+    const runCli = (args: string[], extraEnv: Record<string, string> = {}) => {
+      const result = Bun.spawnSync(
+        [process.execPath, "--no-install", path.join(root, "cli.ts"), ...args],
+        {
+          cwd: root,
+          env: { ...process.env, GGUF_TRAINER_REQUIRE_GPU: "1", ...extraEnv },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+    };
+    try {
+      const { modelPath, dataPath } = await makeToy(dir);
+      const common = [
+        "--resume", modelPath,
+        "--data", dataPath,
+        "--prompts", "1",
+        "--max-new-tokens", "1",
+        "--no-zero-on-truncation",
+        "--seed", "42",
+        "--reward", "exact",
+        "--checkpoint-precision", "f16",
+      ];
+      const learnPath = path.join(dir, "learn.gguf");
+      const learned = runCli([
+        "grpo", ...common, "--out", learnPath, "--updates", "5", "--samples", "32",
+        "--max-rounds", "25", "--lr", "0.0001", "--aux-lr", "0.0001",
+      ]);
+      if (learned.code !== 0) {
+        throw new Error(`GRPO learning run failed (${learned.code}): ${learned.stderr}\n${learned.stdout}`);
+      }
+      const updates = learned.stdout.split("\n").flatMap((line) => {
+        const parsed = parseGrpoLine(line);
+        return parsed ? [parsed] : [];
+      });
+      check("five GRPO updates stepped", updates.length === 5, learned.stdout);
+      check(
+        "mean reward rises on the toy task",
+        updates.length === 5 && updates[4].rewardMean > updates[0].rewardMean,
+        updates.map((u) => u.rewardMean).join(" -> "),
+      );
+      check("learning writes a checkpoint pair", fs.existsSync(learnPath) && fs.existsSync(`${learnPath}.optstate`));
+
+      const resumedPath = path.join(dir, "resumed.gguf");
+      const resumed = runCli([
+        "grpo", ...common, "--resume", learnPath, "--out", resumedPath,
+        "--updates", "5", "--start-step", "5", "--samples", "2",
+      ]);
+      check("resume from a completed checkpoint exits 0", resumed.code === 0, resumed.stderr);
+      check("resume writes a matching pair", fs.existsSync(resumedPath) && fs.existsSync(`${resumedPath}.optstate`));
+
+      const corrupted = runCli([
+        "grpo", ...common, "--out", path.join(dir, "corrupt.gguf"), "--updates", "1",
+        "--samples", "8", "--max-rounds", "1",
+      ], { GGUF_TRAINER_TEST_GRPO_CORRUPT_LOGPROBS: "1" });
+      check(
+        "corrupted rollout log-probs exit 2 with parity evidence",
+        corrupted.code === 2 && corrupted.stderr.includes("rollout parity failed") &&
+          corrupted.stderr.includes("mean absolute") && corrupted.stderr.includes("p95") &&
+          corrupted.stderr.includes("first prompt row"),
+        corrupted.stderr,
+      );
+
+      const zeroPath = path.join(dir, "zero-reward.ts");
+      fs.writeFileSync(zeroPath, "export function zero() { return 0; }\n");
+      const zero = runCli([
+        "grpo", ...common, "--out", path.join(dir, "zero.gguf"), "--updates", "1",
+        "--samples", "2", "--max-rounds", "1", "--reward", `${zeroPath}:zero`,
+      ]);
+      check(
+        "always-zero reward gets the no-signal exit",
+        zero.code === 2 && zero.stderr.includes(
+          "only 0 of 1 updates had a usable reward signal: check the reward and the task",
+        ),
+        zero.stderr,
+      );
+
+      const stopPath = path.join(dir, "stop");
+      const stopOut = path.join(dir, "stopped.gguf");
+      const child = spawn(
+        process.execPath,
+        [
+          "--no-install", path.join(root, "cli.ts"), "grpo", ...common,
+          "--out", stopOut, "--updates", "100", "--samples", "8", "--max-rounds", "1000",
+        ],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            GGUF_TRAINER_REQUIRE_GPU: "1",
+            GGUF_TRAINER_STOP_FILE: stopPath,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let stopStdout = "";
+      let stopStderr = "";
+      child.stdout.on("data", (chunk) => {
+        stopStdout += chunk.toString();
+        if (stopStdout.includes("[ckpt @ 1]") && !fs.existsSync(stopPath)) fs.writeFileSync(stopPath, "");
+      });
+      child.stderr.on("data", (chunk) => { stopStderr += chunk.toString(); });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+      const stopCode = await new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      clearTimeout(timer);
+      check(
+        "stop request saves a pair and exits 2",
+        stopCode === 2 && stopStdout.includes("[ckpt @ 1]") && stopStdout.includes("Stop requested") &&
+          stopStdout.includes("--start-step 1") && fs.existsSync(stopOut) && fs.existsSync(`${stopOut}.optstate`),
+        stopStderr,
+      );
+
+      if (process.platform !== "win32") {
+        // Ctrl+C in a terminal signals the whole process group. The rollout
+        // server must not be in it, or the first request kills the update's
+        // rollouts instead of letting the update finish and save.
+        const startGrpo = (out: string, env: Record<string, string> = {}) => {
+          const grpo = spawn(
+            process.execPath,
+            [
+              "--no-install", path.join(root, "cli.ts"), "grpo", ...common,
+              "--out", out, "--updates", "100", "--samples", "256", "--max-rounds", "1000",
+            ],
+            {
+              cwd: root,
+              env: { ...process.env, GGUF_TRAINER_REQUIRE_GPU: "1", ...env },
+              stdio: ["ignore", "pipe", "pipe"],
+              detached: true,
+            },
+          );
+          const output = { stdout: "", stderr: "" };
+          grpo.stdout.on("data", (chunk) => { output.stdout += chunk.toString(); });
+          grpo.stderr.on("data", (chunk) => { output.stderr += chunk.toString(); });
+          const exited = new Promise<number | null>((resolve, reject) => {
+            grpo.on("error", reject);
+            grpo.on("close", resolve);
+          });
+          return { grpo, output, exited };
+        };
+        // The llama-server that grpo spawned, once one is running.
+        const serverChild = async (pid: number): Promise<number | null> => {
+          const deadline = Date.now() + 30_000;
+          while (Date.now() < deadline) {
+            const found = Bun.spawnSync(["pgrep", "-P", String(pid), "-f", "llama-server"]);
+            const line = found.stdout.toString().trim().split("\n")[0];
+            if (line) return Number(line);
+            await Bun.sleep(20);
+          }
+          return null;
+        };
+        const alive = (pid: number) => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        const intOut = path.join(dir, "sigint.gguf");
+        const run = startGrpo(intOut);
+        const server = await serverChild(run.grpo.pid!);
+        if (server !== null) process.kill(-run.grpo.pid!, "SIGINT");
+        const timer = setTimeout(() => process.kill(-run.grpo.pid!, "SIGKILL"), 60_000);
+        const intCode = await run.exited;
+        clearTimeout(timer);
+        check(
+          "a process-group SIGINT during rollouts finishes the update, saves a pair and exits 2",
+          server !== null && intCode === 2 && run.output.stdout.includes("Stopped on request") &&
+            fs.existsSync(intOut) && fs.existsSync(`${intOut}.optstate`),
+          run.output.stderr,
+        );
+
+        const nowFile = path.join(dir, "stop-now");
+        const nowRun = startGrpo(path.join(dir, "now.gguf"), { GGUF_TRAINER_STOP_FILE: nowFile });
+        const nowServer = await serverChild(nowRun.grpo.pid!);
+        if (nowServer !== null) {
+          fs.writeFileSync(nowFile, "");
+          await Bun.sleep(300);
+          fs.writeFileSync(nowFile, "now");
+        }
+        const nowTimer = setTimeout(() => process.kill(-nowRun.grpo.pid!, "SIGKILL"), 60_000);
+        const nowCode = await nowRun.exited;
+        clearTimeout(nowTimer);
+        await Bun.sleep(200);
+        const orphaned = nowServer !== null && alive(nowServer);
+        if (orphaned) process.kill(nowServer!, "SIGKILL");
+        check(
+          "a second stop request exits at once without leaving its rollout server running",
+          nowServer !== null && nowCode === 2 && !orphaned,
+          `${nowRun.output.stderr} server ${nowServer} orphaned ${orphaned}`,
+        );
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      gpu.destroy();
+    }
+  }
+}
+
 console.log(
-  failures === 0 ? "\n=== grpo unit checks passed ===" : `\n=== ${failures} FAILURES ===`,
+  failures === 0 ? "\n=== grpo checks passed ===" : `\n=== ${failures} FAILURES ===`,
 );
-if (failures > 0) throw new Error(`${failures} grpo unit failures`);
+if (failures > 0) throw new Error(`${failures} grpo failures`);

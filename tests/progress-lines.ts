@@ -10,9 +10,11 @@
 import { fmtEta } from "../src/eta.ts";
 import {
   formatCkptLine,
+  formatGrpoLine,
   formatMem,
   formatStepLine,
   parseCkptLine,
+  parseGrpoLine,
   parseStepLine,
 } from "../src/train/progress.ts";
 
@@ -125,6 +127,33 @@ check("parseStepLine refuses a ckpt line", parseStepLine(ckptLine) === null);
 check("parseCkptLine refuses a step line", parseCkptLine(stepLine) === null);
 check("parseStepLine refuses other output", parseStepLine("Training: 100 steps") === null);
 check("parseCkptLine refuses other output", parseCkptLine("Wrote out/base.gguf") === null);
+
+const grpo = {
+  update: 12,
+  rewardMean: 0.25,
+  rewardStd: 0.5,
+  equalFraction: 0.125,
+  meanCompletionLength: 7.5,
+  gradNorm: 1.25,
+  parityMean: 0.01,
+  parityP95: 0.02,
+  seconds: 3.25,
+};
+const grpoLine = formatGrpoLine(grpo);
+const grpoParsed = parseGrpoLine(grpoLine);
+check("grpo line parses back", same(grpoParsed, {
+  ...grpo,
+  rewardMean: 0.25,
+  rewardStd: 0.5,
+  equalFraction: 0.125,
+  meanCompletionLength: 7.5,
+  gradNorm: 1.25,
+  parityMean: 0.01,
+  parityP95: 0.02,
+  seconds: 3.3,
+}), grpoLine);
+check("grpo parser refuses a pretrain line", parseGrpoLine(stepLine) === null);
+check("pretrain parsers refuse a grpo line", parseStepLine(grpoLine) === null && parseCkptLine(grpoLine) === null);
 
 console.log(
   failures === 0 ? "\n=== progress line checks passed ===" : `\n=== ${failures} FAILURES ===`,
