@@ -1,8 +1,10 @@
 # Grad-rank projected gradients: measured comparison (2026-12-21)
 
 This is a point-in-time record for issue #137. The measurement used the tiny qwen3 shape below,
-not a published model. The corpus, token, and checkpoint files it names were local and are not in
-the repository.
+not a published model. It is a record of one local run, not a recipe: the corpus was synthetic
+(generated word lists and templated question/answer chats), the script that generated it was not
+kept, and none of its files are in the repository. Rerunning the commands below on other data
+gives other numbers.
 
 ## Setup
 
