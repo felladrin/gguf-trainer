@@ -119,14 +119,22 @@ export function stepCheckpointPath(out: string, step: number): string {
   return out.replace(/(\.gguf)?$/, `-step${step}.gguf`);
 }
 
+/** The optimizer sidecar beside a checkpoint (agents.md, invariant 3). */
+export function checkpointSidecarPath(checkpointPath: string): string {
+  return `${checkpointPath}.optstate`;
+}
+
 export interface Checkpoint {
   step: number;
   /** The file holding this checkpoint now: its own file with --keep-checkpoints, else --out, which later checkpoints overwrite. */
   path: string;
   /** False when a later checkpoint has since overwritten the same file. */
   current: boolean;
+  /** The file exists on disk now. */
+  exists: boolean;
   sizeMB: number;
-  loss: number;
+  /** Loss from the log, or null when the file was found on disk but not in this run's log. */
+  loss: number | null;
 }
 
 /** Every checkpoint a training run's log reports, oldest first. */
@@ -139,9 +147,100 @@ export function checkpointsFromLog(argv: string[], lines: string[]): Checkpoint[
     step: c.step,
     path: keep ? stepCheckpointPath(out, c.step) : out,
     current: keep || i === found.length - 1,
+    exists: keep || i === found.length - 1,
     sizeMB: c.sizeMB,
     loss: c.loss,
   }));
+}
+
+export interface DiskCheckpointFile {
+  path: string;
+  sizeMB: number;
+  /** Parsed from the file name, or null when the name gives no step. */
+  step: number | null;
+}
+
+/** Parse the step number from a checkpoint file named like `<out>-stepN.gguf`. */
+export function stepFromCheckpointPath(out: string, path: string): number | null {
+  const dot = out.lastIndexOf(".");
+  const slash = Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\"));
+  const base = dot > slash ? out.slice(0, dot) : out;
+  const ext = dot > slash ? out.slice(dot) : ".gguf";
+  const prefix = `${base}-step`;
+  if (!path.startsWith(prefix) || !path.endsWith(ext)) return null;
+  const mid = path.slice(prefix.length, path.length - ext.length);
+  if (!/^[0-9]+$/.test(mid)) return null;
+  return Number(mid);
+}
+
+/**
+ * Checkpoint rows derived from files on disk, merged with loss/time metadata from the log.
+ * Kept and hand-copied files appear when they follow the run's checkpoint naming. The
+ * canonical `--out` file is included when it exists.
+ */
+export function checkpointsFromFiles(
+  argv: string[],
+  lines: string[],
+  files: DiskCheckpointFile[],
+): Checkpoint[] {
+  const out = flagValue(argv, "out");
+  if (!out) return [];
+  const logged = lines
+    .map(parseCkptLine)
+    .filter((c): c is NonNullable<typeof c> => c !== null);
+  const byStep = new Map<number, { loss: number; sizeMB: number }>();
+  for (const c of logged) byStep.set(c.step, { loss: c.loss, sizeMB: c.sizeMB });
+  const lastLogged = logged.at(-1)?.step ?? null;
+  const keep = argv.includes("--keep-checkpoints");
+
+  const rows = new Map<string, Checkpoint>();
+  const key = (step: number, path: string) => `${step}\0${path}`;
+  const add = (row: Checkpoint) => {
+    const k = key(row.step, row.path);
+    const prev = rows.get(k);
+    // Prefer a row that carries log metadata / exists.
+    if (!prev || (prev.loss === null && row.loss !== null) || (!prev.exists && row.exists)) {
+      rows.set(k, row);
+    }
+  };
+
+  for (const f of files) {
+    const step = f.step ?? (f.path === out ? lastLogged : null);
+    if (step === null) continue;
+    const meta = byStep.get(step);
+    add({
+      step,
+      path: f.path,
+      current: keep ? true : step === lastLogged,
+      exists: true,
+      sizeMB: f.sizeMB,
+      loss: meta?.loss ?? null,
+    });
+  }
+
+  // A log entry whose file is gone: show it only when no file exists for that
+  // step (so the "overwritten by a later one" note is truthful).
+  for (const c of logged) {
+    const path = keep ? stepCheckpointPath(out, c.step) : out;
+    const stepHasFile = [...rows.values()].some((r) => r.step === c.step && r.exists);
+    if (keep) {
+      if (stepHasFile) continue;
+      add({ step: c.step, path, current: true, exists: false, sizeMB: c.sizeMB, loss: c.loss });
+    } else {
+      const isLatest = c.step === lastLogged;
+      if (stepHasFile) continue; // represented by an on-disk file (canonical or kept copy)
+      add({
+        step: c.step,
+        path: out,
+        current: isLatest,
+        exists: false,
+        sizeMB: c.sizeMB,
+        loss: c.loss,
+      });
+    }
+  }
+
+  return [...rows.values()].sort((a, b) => a.step - b.step || a.path.localeCompare(b.path));
 }
 
 /** The loss curve, as parallel arrays: all points, kept for the hover readout and redraws. */

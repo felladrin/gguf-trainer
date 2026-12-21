@@ -25,9 +25,10 @@ import {
   readSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { resolveArgvPaths } from "../shared/argv.ts";
 import {
   type JobEvent,
@@ -40,7 +41,12 @@ import {
   stopAcknowledged,
 } from "../shared/jobs.ts";
 import { STOP_FILE_ENV } from "../../../src/train/progress.ts";
-import { checkpointsFromLog, seriesFromLines } from "../shared/runs.ts";
+import {
+  checkpointsFromFiles,
+  flagValue,
+  seriesFromLines,
+  stepFromCheckpointPath,
+} from "../shared/runs.ts";
 import type { CliSchema } from "../shared/schema.ts";
 
 /**
@@ -592,13 +598,72 @@ export class JobRunner {
     if (!s) throw new Error(`no run ${id}`);
     const lines = readRecord(this.dir(id)).map((l) => l.text);
     const times = new Map((s.checkpoints ?? []).map((c) => [c.step, c.at]));
+    const out = (flagValue(s.argv, "out") ?? "").trim();
+    const files = out ? this.scanCheckpointFiles(out) : [];
     return {
       series: seriesFromLines(lines),
-      checkpoints: checkpointsFromLog(s.argv, lines).map((c) => ({
+      checkpoints: checkpointsFromFiles(s.argv, lines, files).map((c) => ({
         ...c,
         at: times.get(c.step) ?? null,
       })),
     };
+  }
+
+  /** GGUF files in the output's folder that match this run's checkpoint naming. */
+  private scanCheckpointFiles(
+    out: string,
+  ): { path: string; sizeMB: number; step: number | null }[] {
+    const dir = dirname(out);
+    if (!existsSync(dir)) return [];
+    const outBase = basename(out);
+    const files: { path: string; sizeMB: number; step: number | null }[] = [];
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      const isCanonical = name === outBase;
+      const step = stepFromCheckpointPath(out, p) ?? stepFromCheckpointPath(outBase, name);
+      if (isCanonical || step !== null) {
+        try {
+          const st = statSync(p);
+          if (st.isFile()) files.push({ path: p, sizeMB: Math.round(st.size / 1e6), step });
+        } catch {
+          // raced with deletion
+        }
+      }
+    }
+    // Prefer the actual out path for the canonical file when it exists.
+    if (existsSync(out)) {
+      const has = files.some((f) => f.path === out);
+      if (!has) {
+        try {
+          const st = statSync(out);
+          if (st.isFile()) files.push({ path: out, sizeMB: Math.round(st.size / 1e6), step: null });
+        } catch {}
+      }
+    }
+    return files;
+  }
+
+  /** Delete a checkpoint GGUF and its .optstate sidecar. Only files that belong to this run. */
+  deleteCheckpoint(id: string, checkpointPath: string): { ok: boolean; deleted: string[] } {
+    const s = this.jobs.get(id);
+    if (!s) throw new Error(`no run ${id}`);
+    const out = (flagValue(s.argv, "out") ?? "").trim();
+    if (!out) throw new Error("this run has no --out");
+    const allowed = checkpointPath === out || stepFromCheckpointPath(out, checkpointPath) !== null;
+    if (!allowed) throw new Error("that file is not a checkpoint of this run");
+    const targets = [checkpointPath, `${checkpointPath}.optstate`];
+    const deleted: string[] = [];
+    for (const p of targets) {
+      try {
+        if (existsSync(p)) {
+          unlinkSync(p);
+          deleted.push(p);
+        }
+      } catch (e) {
+        throw new Error(`could not delete ${p}: ${(e as Error).message}`);
+      }
+    }
+    return { ok: true, deleted };
   }
 
   log(id: string, tail: number): { lines: LogLine[]; total: number } {
