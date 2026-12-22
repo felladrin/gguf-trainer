@@ -24,6 +24,8 @@
 
 import { basename } from "node:path";
 import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
+import { readGGUFFileHeader } from "../gguf/gguf.ts";
+import { readRunRecord } from "../train/run-record.ts";
 import { freezeForScoring, lossChunkModelError, lossChunkValueError } from "../train/loss.ts";
 import { heldOutFrom, heldOutStarts, holdoutKind, mean, scoreWindows } from "../eval/held-out.ts";
 import { formatScore } from "../train/progress.ts";
@@ -63,6 +65,11 @@ async function evalLoss(v: Values) {
   // Scoring never runs backward, and a gradient buffer per parameter would be
   // allocated once and staged back to the host on every window.
   freezeForScoring(model);
+  // Which checkpoint was scored: --out is overwritten at every save, so the
+  // path alone does not say. Text output is unchanged; the JSON carries it.
+  const record = readRunRecord(await readGGUFFileHeader(modelPath));
+  if (record.kind === "invalid") console.log(`${record.message}; the result records no step`);
+  const step = record.kind === "record" ? record.record.step : null;
   if (seqLen > cfg.maxSeq) die(`--seqLen ${seqLen} exceeds model ctx ${cfg.maxSeq}`);
   const badForModel = lossChunkModelError(lossChunk, cfg.vocabSize, cfg.arch, model);
   if (badForModel) die(badForModel);
@@ -128,6 +135,7 @@ async function evalLoss(v: Values) {
   if (v.bool("json")) {
     writeJson({
       model: modelPath,
+      step,
       data: tokensPath,
       windows,
       seqLen,

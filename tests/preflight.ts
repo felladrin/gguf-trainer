@@ -292,6 +292,49 @@ try {
       pf(resumed.out, "resume"),
     );
 
+    // --grad-rank keeps less state than the estimate counts and writes no sidecar,
+    // as LoRA does. A large shape, so the disk figures differ past rounding; a dry
+    // run builds no model, so it costs nothing.
+    const wide = ["--hidden", "2048", "--layers", "24", "--head-dim", "64"];
+    const full = dry(
+      "--data",
+      tokens,
+      "--out",
+      out,
+      ...wide,
+      "--resume",
+      base,
+      "--start-step",
+      "0",
+    );
+    const projected = dry(
+      "--data",
+      tokens,
+      "--out",
+      out,
+      ...wide,
+      "--resume",
+      base,
+      "--start-step",
+      "0",
+      "--grad-rank",
+      "4",
+    );
+    check(
+      "--grad-rank: the memory line says the estimate does not count it",
+      pf(projected.out, "memory").includes("--grad-rank is not counted") &&
+        !pf(full.out, "memory").includes("not counted"),
+      pf(projected.out, "memory"),
+    );
+    const need = (out: string) =>
+      Number(/checkpoints need up to ([\d.]+) GiB/.exec(pf(out, "disk"))?.[1]);
+    check(
+      "--grad-rank: the disk line counts the GGUF without a sidecar, a third of a full pair",
+      // Each figure is rounded to 0.1 GiB, so 3x one can miss the other by 0.2.
+      Math.abs(need(projected.out) * 3 - need(full.out)) <= 0.2 + 1e-9,
+      `${pf(projected.out, "disk")} | ${pf(full.out, "disk")}`,
+    );
+
     // finetune takes the same pass; its mask count check runs on the way in.
     const mask = path.join(dir, "c.mask");
     const fine = (maskIds: number[]) => {

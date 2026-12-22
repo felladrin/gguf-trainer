@@ -845,6 +845,10 @@ details.more > .fields {
   border-top: 2px dashed var(--ok);
 }
 
+.link.best {
+  font-weight: 600;
+}
+
 .key.trend {
   border-top: 2px dashed var(--text);
 }

@@ -30,6 +30,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { resolveArgvPaths } from "../shared/argv.ts";
+import { EVAL_COMMANDS, scoreFromJob, type ScoreRead } from "../shared/compare.ts";
 import {
   type ChatMessage,
   type JobArgv,
@@ -623,6 +624,16 @@ export class JobRunner {
   }
 
   /** The loss curve and the checkpoints, with each checkpoint's time from the job state. */
+  /** What every eval run recorded, or why it recorded nothing readable. Reads logs only: no eval runs again. */
+  scores(): ScoreRead[] {
+    return this.list().filter((s) => EVAL_COMMANDS.has(s.command)).map((s) =>
+      scoreFromJob(
+        s,
+        readRecord(this.dir(s.id)).filter((l) => l.stream === "out").map((l) => l.text),
+      )!
+    );
+  }
+
   series(id: string) {
     const s = this.jobs.get(id);
     if (!s) throw new Error(`no run ${id}`);
