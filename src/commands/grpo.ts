@@ -39,7 +39,7 @@ import {
 } from "../train/checkpoint.ts";
 import { type StopState, watchStopRequests } from "../train/stop.ts";
 import { formatCkptLine, formatGrpoLine, STOP_FILE_ENV } from "../train/progress.ts";
-import { loadReward, type RewardFunction } from "../train/rewards.ts";
+import { BUILTIN_REWARD_NAMES, loadReward, type RewardFunction } from "../train/rewards.ts";
 import {
   generateRolloutBatch,
   LlamaServerRolloutEngine,
@@ -698,6 +698,7 @@ A new run (--start-step 0) cold-starts the optimizer, like finetune: the base ch
       type: "string",
       default: "last-number",
       describe: "built-in last-number/boxed/exact/substring, or path/to/file.ts:name",
+      loadsCode: BUILTIN_REWARD_NAMES,
     },
     { name: "prompts", type: "number", default: 16, describe: "prompt rows per update" },
     { name: "samples", type: "number", default: 8, describe: "rollout completions per prompt" },

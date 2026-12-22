@@ -122,8 +122,9 @@ runs it. --root may be left out only when every file is under the manifest's fol
 can come from anyone, so rerun checks every comma-separated part of every path flag's value.
 It refuses a part that is absolute or climbs out of --root with .., a part the manifest does
 not list as a path unless it is a Hugging Face dataset id naming nothing on disk, an output
-the manifest does not list as a path, any value naming a code module (grpo --reward
-file.ts:name: rerun never loads code a manifest names), and a command this CLI lacks. It
+the manifest does not list as a path, a value of a code-loading flag other than its
+built-in names (grpo --reward: rerun never loads code a manifest names), and a command
+this CLI lacks. It
 needs a GPU when the recorded command does. The same configuration runs again; bit-exact
 results are not claimed.
 

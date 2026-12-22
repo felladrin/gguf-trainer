@@ -276,38 +276,64 @@ try {
   check(refuses("https://example.com/x.jsonl"), "an unlisted URL is refused");
   check(!refuses("org-a/set-a,org-b/set-b"), "an unlisted list is checked part by part");
   check(refuses("in/raw.txt"), "an unlisted id-shaped value naming a file under --root is refused");
-  // grpo --reward imports a module; rerun never loads code a manifest names.
+  // grpo --reward loads any value that is not a built-in name as a module, and
+  // its top-level code runs on import. Each form liva found must be refused
+  // before grpo starts, so no module writes its mark.
+  const mark = join(dir, "mark.txt");
+  const evil = (file: string) => {
+    writeFileSync(
+      join(R, file),
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(mark)}, ${
+        JSON.stringify(file + "\n")
+      });\nexport const f = () => 0;\n`,
+    );
+    return file;
+  };
+  // Absolute, so each resolves whatever folder rerun runs from: the manifest
+  // keeps --reward as written, and a relative one failing to resolve would
+  // pass this check without proving anything.
+  const abs = (file: string) => join(R, evil(file));
+  const url = (file: string) => `file://${abs(file).split("\\").join("/")}`;
+  const rewardForms: [string, string][] = [
+    ["control", `${abs("evil10.ts")}:f`],
+    ["relative", "evil10.ts:f"],
+    ["file URL", `${url("evil10.ts")}:f`],
+    ["export name with /", `${abs("evil.ts")}:a/b`],
+    ["export name with a backslash", `${abs("evil9.ts")}:f\\x`],
+    ["file URL with a query", `${url("evil2.ts")}?x:f`],
+    ["file URL with a hash", `${url("evil3.ts")}#x:f`],
+    ["upper-case extension", `${abs("evil4.TS")}:f`],
+    [".mts", `${abs("evil5.mts")}:f`],
+    [".cts", `${abs("evil6.cts")}:f`],
+    [".jsx", `${abs("evil7.jsx")}:f`],
+    ["no extension", `${abs("evil8")}:f`],
+  ];
+  writeFileSync(join(R, "rows.jsonl"), '{"prompt":"1+1","answer":"2"}\n');
+  for (const [what, reward] of rewardForms) {
+    const r = await crafted(`reward-${what.replace(/\W+/g, "-")}`, {
+      command: "grpo",
+      argv: [
+        "--resume",
+        "in/base.gguf",
+        "--out",
+        "g.gguf",
+        "--data",
+        "rows.jsonl",
+        "--updates",
+        "1",
+        "--reward",
+        reward,
+      ],
+      pathFlags: ["resume", "out", "data"],
+    });
+    const ran = existsSync(mark) ? readFileSync(mark, "utf8").trim() : "";
+    check(
+      r.code === 1 && r.err.includes("rerun never loads code") && ran === "",
+      `grpo --reward as ${what} is refused before any module loads: ${r.code} ran=[${ran}] ${r.err}`,
+    );
+    rmSync(mark, { force: true });
+  }
   const { grpoCommand } = await import("../src/commands/grpo.ts");
-  const rewardRefused = (() => {
-    try {
-      checkContained(
-        grpoCommand,
-        {
-          argv: [
-            "--resume",
-            "in/base.gguf",
-            "--out",
-            "g.gguf",
-            "--updates",
-            "1",
-            "--reward",
-            "rewards.ts:score",
-          ],
-          pathFlags: ["resume", "out"],
-          stamps: {},
-        } as unknown as RunEntry,
-        R,
-        dir,
-      );
-      return "";
-    } catch (e) {
-      return (e as Error).message;
-    }
-  })();
-  check(
-    rewardRefused.includes("--reward") && rewardRefused.includes("module"),
-    `a value naming a code module (grpo --reward file.ts:name) is refused: ${rewardRefused}`,
-  );
   const builtin = (() => {
     try {
       checkContained(
@@ -321,7 +347,7 @@ try {
             "--updates",
             "1",
             "--reward",
-            "last-number",
+            "boxed",
           ],
           pathFlags: ["resume", "out"],
           stamps: {},

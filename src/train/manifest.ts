@@ -79,7 +79,13 @@ const toSlash = (p: string) => p.split(/[\\/]/).join("/");
 
 /** What the path rewriting needs of a command spec, so the app's parsed schema fits too. */
 export interface FlagSpec {
-  flags: { name: string; alias?: string | null; type?: string; path?: string | null }[];
+  flags: {
+    name: string;
+    alias?: string | null;
+    type?: string;
+    path?: string | null;
+    loadsCode?: readonly string[];
+  }[];
 }
 
 /** `argv` with each value of a string flag passed through `fn`, in every form `parse` accepts. */
@@ -225,18 +231,20 @@ function unsafeValue(value: string): string | null {
  * Anything else, a URL included, is refused. An output must be listed, and
  * every stamp key must be a contained path. The CLI's own flag definitions
  * decide which flags are paths, so a new path flag is covered without a list.
- * A value of any flag naming a code module (`file.ts:name`) is refused.
+ * A flag marked `loadsCode` takes only its built-in values: anything else would
+ * be imported, and a manifest never decides what code runs.
  */
 export function checkContained(cmd: FlagSpec, entry: RunEntry, root: string, cwd: string): void {
   const listed = new Set(entry.pathFlags);
   const hfId = /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/;
   mapValues(cmd, entry.argv, (f, value) => {
-    // grpo --reward path/to/file.ts:name imports that file: running it would
-    // run code the manifest's author chose.
-    if (/\.(ts|tsx|js|mjs|cjs):[^\\/]+$/.test(value)) {
+    // Decided by the flag's kind, not the value's shape: the loader imports any
+    // file name and any file: URL, query and hash included.
+    if (f.loadsCode && !f.loadsCode.includes(value.trim())) {
       throw new UsageError(
-        `--${f.name} ${value} names a code module, and rerun never loads code a manifest names; ` +
-          `read it, then run the command yourself`,
+        `--${f.name} ${value} is not one of its built-in values (${f.loadsCode.join(", ")}), ` +
+          `and anything else is imported as code; rerun never loads code a manifest names. ` +
+          `Read it, then run the command yourself`,
       );
     }
     if (!f.path) return value;
