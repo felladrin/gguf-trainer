@@ -9,7 +9,7 @@
     "selftest": "bun scripts/selftest.ts"
   },
   "devDependencies": {
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "electrobun": "2.0.8"
   }
 }

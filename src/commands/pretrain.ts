@@ -23,7 +23,13 @@
 
 import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
+import {
+  type GGUFHeader,
+  type GGUFWriter,
+  readGGUFFile,
+  readGGUFFileHeader,
+  writeGGUFFile,
+} from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
@@ -33,6 +39,7 @@ import {
   formatCkptLine,
   formatMem,
   formatStepLine,
+  progressObject,
   STOP_FILE_ENV,
   STOP_LINE,
 } from "../train/progress.ts";
@@ -74,6 +81,7 @@ import {
 import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
+import { preflight, type PreflightData } from "../train/preflight.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
@@ -86,6 +94,7 @@ import {
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
+import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
@@ -330,6 +339,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const stop = watchStopRequests(stopFile);
   const resumeFlag = v.opt("resume");
   let resumeRecordRead: ReturnType<typeof readRunRecord> | undefined;
+  let resumeHead: GGUFHeader | undefined;
   // A checkpoint knows its own architecture, so --resume decides and --arch only
   // has to agree. Without a checkpoint, --arch decides.
   // oxlint-disable-next-line typescript/no-explicit-any
@@ -340,6 +350,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     const head = await readGGUFFileHeader(resumeFlag).catch(
       unreadable(`cannot read --resume ${resumeFlag}`),
     );
+    resumeHead = head;
     resumeRecordRead = readRunRecord(head);
     arch = archFromGGUF(head);
     if (v.given("arch") && v.str("arch") !== arch.name) {
@@ -376,6 +387,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   if (loraRank === 0 && v.given("lora-alpha")) {
     die("--lora-alpha does nothing without --lora-rank");
+  }
+  if (v.given("bench-report") && !v.bool("dry-run")) {
+    die("--bench-report does nothing without --dry-run");
   }
   const lossChunk = v.num("loss-chunk");
   // A fractional width would reach WGSL as `const N: u32 = 8192.5u;` and fail as
@@ -457,6 +471,47 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       }
     })()
     : [];
+  const ckptEvery = flags.get("ckpt")
+    ? Number(flags.get("ckpt"))
+    : Math.min(1000, Math.max(1, Math.round(steps / 20)));
+  // --dry-run (src/train/preflight.ts): every check above has passed; the pass checks the
+  // rest without building the model, and returns before the run asks for the GPU.
+  const dryRun = v.bool("dry-run")
+    ? async (data: PreflightData, vocabSize: number) => {
+      const checks = await preflight({
+        arch,
+        cfg: arch.configFromFlags(
+          { vocabSize, hiddenSize: hidden, nLayers: layers, maxSeq, headDim },
+          v,
+        ),
+        data,
+        seqLen,
+        batch,
+        steps,
+        startStep,
+        lossChunk,
+        reclaim: flags.has("reclaim"),
+        recompute: flags.has("recompute"),
+        loraRank,
+        resume: resumePath && resumeHead
+          ? {
+            path: resumePath,
+            head: resumeHead,
+            kind: verdict.kind === "continue" ? "continue" : "new",
+          }
+          : null,
+        outPath,
+        precision: quant,
+        keepCheckpoints: v.bool("keep-checkpoints"),
+        checkpointEvery: ckptEvery,
+        benchReport: v.opt("bench-report"),
+      }).finally(() => stop.dispose());
+      const failed = checks.filter((c) => c.status === "FAIL").length;
+      // The JSON Lines run's result: the checks themselves, written whether or not they pass.
+      if (v.bool("json")) writeJsonLine({ type: "preflight", ok: failed === 0, checks });
+      if (failed > 0) die(`preflight: ${failed} of ${checks.length} checks failed`);
+    }
+    : null;
 
   console.log(`=== ${mode}: ${arch.name} -> GGUF ===\n`);
   for (const line of verdict.lines) console.log(line);
@@ -491,6 +546,20 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     const tokenizerPath = `${stem}.tokenizer.json`;
     const tokensPath = `${stem}.tokens`;
     const multipleParts = inputPaths.length > 1;
+    if (
+      dryRun &&
+      (multipleParts || !(await fileExists(tokenizerPath)) || !(await fileExists(tokensPath)))
+    ) {
+      // The run would train a tokenizer or write a token file first, and a dry run writes
+      // nothing, so the checks that need the tokens wait for the run.
+      const vocab = await fileExists(tokenizerPath)
+        ? (await sharedTokenizer(tokenizerPath, "")).vocabSize
+        : VOCAB;
+      return dryRun({
+        pending: `${inputPath} is not tokenized yet, so the token count, ids and mask are not ` +
+          `checked here and vocab ${vocab} is assumed; the run tokenizes it first`,
+      }, vocab);
+    }
     let firstCorpus: string | undefined;
     const readPart = async (path: string): Promise<string> => {
       const corpus = await readFileText(path).catch(() => die(`cannot read corpus ${path}`));
@@ -589,6 +658,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     dataBytes,
     tokenizer: tokenizerHash,
   };
+  if (dryRun) return dryRun({ tokens: src, path: srcPath, mask: maskPath }, tok.vocabSize);
   const gpu = await requireGPU("training");
   console.log("Device:");
   for (const line of gpu.describeDevice()) console.log(line);
@@ -842,9 +912,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     }
     after();
   };
-  const ckptEvery = flags.get("ckpt")
-    ? Number(flags.get("ckpt"))
-    : Math.min(1000, Math.max(1, Math.round(steps / 20)));
   // Opt-in wall-clock cadence, so what an interruption costs is bounded in
   // minutes rather than in steps. Both can be on; either one fires a write.
   const ckptEveryMs = v.has("checkpoint-every-minutes")
@@ -892,7 +959,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     reclaimTransients: flags.has("reclaim"),
     lossChunk,
     logEvery: Math.max(1, Math.round(steps / 100)),
-    rng: mulberry32(7 + startStep), // vary batches across resume segments
+    // Each step draws its windows from (7, global step), so a resumed run sees
+    // the data the uninterrupted run would have.
+    seed: 7,
+    startStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     shouldStop: () => stop.requested,
@@ -983,6 +1053,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // Training is over, and the sample below is inference: no backward, so a
   // recompute boundary per layer per token buys nothing and costs a submit.
   setCheckpointing(false);
+  let summary = {
+    firstLoss: null as number | null,
+    lastLoss: null as number | null,
+    seconds: 0,
+    tokensPerSecond: 0,
+  };
   {
     const el = (Date.now() - t0) / 1000;
     const localSteps = steps - startStep;
@@ -996,6 +1072,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       `\nTraining: ${lossPart} in ${(el / 60).toFixed(1)}min, ` +
         `${tokPerSec.toFixed(0)} tok/s, peak ${mem()}`,
     );
+    summary = {
+      firstLoss: trend?.first ?? null,
+      lastLoss: trend?.last ?? null,
+      seconds: el,
+      tokensPerSecond: tokPerSec,
+    };
   }
 
   console.log(`\nSample:\n${await generateGpu(gpu, model, tok, SAMPLE_PROMPTS, 60)}`);
@@ -1012,6 +1094,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         lora ? "" : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
   );
+  if (v.bool("json")) {
+    writeJsonLine({
+      type: "result",
+      mode,
+      out: outPath,
+      step: steps,
+      bytes,
+      optstateBytes: lora ? null : optBytes,
+      ...summary,
+    });
+  }
 
   // Companion run script + optional deployment-quant copies, so the step after
   // a run is copy-paste and the model can be tried at deploy precision without
@@ -1109,6 +1202,25 @@ function watchStopRequests(stopFile: string | undefined) {
 }
 
 const SHARED_FLAGS: Flag[] = [
+  {
+    name: "dry-run",
+    type: "boolean",
+    describe:
+      "check the run without training: data, resume, buffers, memory, disk and the plan, one line each; exit 1 if any check fails. With --json, stdout gets one preflight object with every check",
+  },
+  {
+    name: "bench-report",
+    type: "string",
+    placeholder: "FILE",
+    describe:
+      "with --dry-run: `bench --suite shapes --json` output, for the measured rate (an ETA) and memory of this shape",
+  },
+  {
+    name: "json",
+    type: "boolean",
+    describe:
+      "write one JSON object per line to stdout: each step and checkpoint, then the result; the text goes to stderr",
+  },
   {
     name: "arch",
     type: "string",
@@ -1333,9 +1445,10 @@ ${STOP_DETAILS}`,
   examples: [
     "pretrain --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12",
     "pretrain --data more.tokens --out continued.gguf --steps 5000 --hidden 640 --layers 12 --resume Minueza-3-95M-Base.F32.gguf",
+    "pretrain --dry-run --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12 --bench-report shapes.json",
   ],
   flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS],
-  run: (v) => run(v, "pretrain"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "pretrain")),
 };
 
 export const finetuneCommand: Command = {
@@ -1379,5 +1492,5 @@ ${STOP_DETAILS}`,
         "chat template to embed in the exported GGUF (the .template.txt from `chat-corpus`)",
     },
   ],
-  run: (v) => run(v, "finetune"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "finetune")),
 };

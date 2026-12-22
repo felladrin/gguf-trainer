@@ -45,12 +45,21 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Exit codes.** `0` success. `1` usage error: a bad, missing or unknown flag, or an unreadable
   input. `2` runtime failure: the work started and could not finish. An unknown flag suggests the
   closest real one.
-- **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout.
+- **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout. With
+  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `tokenize`,
+  `eval-loss` and `eval-choice` take it, and the last three move their progress text to stderr.
+  Parse the document; do not scrape the text.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. Since #147
   the step line ends with `(<N> tok/s, aux grad norm <G>, <M>MB gpu)`: the grad norm is the
   pre-clip norm of the AdamW group only (embeddings, output head, norms; Muon computes none; with
-  `--lora-rank` the group is every adapter, so it covers all that trains), `--` when the clip is off. `parseStepLine` (`src/train/progress.ts`) reads both forms.
+  `--lora-rank` the group is every adapter, so it covers all that trains), `--` when the clip is
+  off. `parseStepLine` (`src/train/progress.ts`) reads both forms. With
+  `--json`, `pretrain` and `finetune` write JSON Lines instead: one `{"type":"step",...}` or
+  `{"type":"ckpt",...}` object per progress line (the fields `parseStepLine` and `parseCkptLine`
+  return), then one `{"type":"result",...}` with `mode`, `out`, `step`, `bytes`, `optstateBytes`
+  (null for LoRA), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
+  lines included, goes to stderr. A stop request writes no result.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
@@ -149,7 +158,11 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    both values. A mode change on a continuation or unfinished resume is also refused; an explicit
    new run uses `--start-step 0` (or a finished run without `--start-step`). Keep the flags constant
    across resumes and move `--start-step` only. Differences in `--batch`, `--seq-len`, `--lora-rank`,
-   data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1.
+   data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1. Each
+   step's windows are drawn from the global step, so with the same flags a resumed run trains on
+   the batches the uninterrupted run would have, and their loss curves compare step by step. A
+   checkpoint from before this rule resumes on different (still random) batches than its own run
+   drew, so that comparison holds only for runs started after it.
 7. **`--seq-len` must fit `--max-seq`,** checked before the GPU is requested, and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.
@@ -288,6 +301,19 @@ bun cli.ts generate --model out/instruct.gguf --chat --prompt "Who are you?"
 checkpoints. `eval-choice` at these sizes hovers near chance (25.0), so read the trend, not the
 number.
 
+With `--json`, each prints one document. `tests/json-output.ts` snapshots the shapes, so a change
+to a field fails there first:
+
+- `eval-loss`: `model`, `data`, `windows`, `seqLen`, `holdout`, `seed`, `lossChunk`, `region`
+  (`file` for `--holdout 1`, `tail` otherwise), `regionTokens` (the tokens the windows are drawn
+  from), `scoredTokens` (`windows` x `seqLen` target positions; windows may overlap), `losses` (one
+  per window), `loss` (their mean) and `perplexity`.
+- `eval-choice`: `model`, `task`, `shots`, `limit`, `chance`, `items`, `correct`, `correctNorm`,
+  `acc`, `accNorm` and `seconds`. `chance`, `acc` and `accNorm` are fractions; the text prints
+  percent.
+- `tokenize`: `tokensPath`, `tokenizerPath`, `tokenizerSource`, `bytesPerToken`, `parts` (each with
+  `path`, `chars`, `docs` and `tokens`), `tokenCount`, `chars`, `docs` and `seconds`.
+
 `eval-loss`, `eval-choice` and `generate` freeze every parameter before the first forward
 (`freezeForScoring`). Nothing there runs backward, and on the GPU an unfrozen parameter costs a
 gradient buffer allocated per run and copied back to the host on every `sync()`: 14.8% of
@@ -413,6 +439,18 @@ Adding an architecture is one file plus one registry line, and it inherits the g
 the round-trip test automatically: docs/adding-an-architecture.md.
 
 ## When something fails
+
+Add `--dry-run` to a `pretrain` or `finetune` command to hit these before any compute. It runs
+the flag, data, tokenizer-stamp, mask and resume-gate checks the run starts with. Then it adds what
+a run finds only after the GPU is requested, or hours in. Those are the corpus id scan, the resume
+shape match, the buffers of invariant 7 and the resident total against the adapter's limits
+(`src/train/memory-budget.ts`, the budget `bench --suite shapes` reports), and free disk for two
+checkpoint pairs. It prints one `preflight <check>: PASS|WARN|FAIL|INFO` line each, with the fix
+on a FAIL, and the plan: tokens, epochs, and an ETA when `--bench-report` gives a measured rate.
+It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
+`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
+`--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
+line, failing or not, each check as `{name, status, detail, fix?}`.
 
 | Message                                                                                                                   | Meaning                                                                                                                                                             | Fix                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

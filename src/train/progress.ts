@@ -109,6 +109,20 @@ const CKPT_RE = new RegExp(
     String.raw`loss (\S+), (\S+) st/s, eta (\S+), mem (\d+)MB gpu \(pool (\d+) \+ state (\d+)\)$`,
 );
 
+/**
+ * One progress line as a `--json` run writes it to stdout: the parsed fields
+ * with a type tag, or null for any other line. Built on the parsers, so a
+ * `--json` caller and the app's parse of the text read the same values.
+ */
+export function progressObject(
+  line: string,
+): ({ type: "step" } & StepLine) | ({ type: "ckpt" } & CkptLine) | null {
+  const s = parseStepLine(line);
+  if (s) return { type: "step", ...s };
+  const c = parseCkptLine(line);
+  return c ? { type: "ckpt", ...c } : null;
+}
+
 /** The step line's fields, or null when `line` is not one. */
 export function parseStepLine(line: string): StepLine | null {
   const m = STEP_RE.exec(line);
