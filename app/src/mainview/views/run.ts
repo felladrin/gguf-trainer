@@ -11,7 +11,10 @@ import {
   checkpointRowsStale,
   flagValue,
   optimizerSidecarPath,
+  parseRunLine,
   resumeArgv,
+  type RunShape,
+  timeAnchors,
 } from "../../shared/runs.ts";
 import { parseCkptLine, parseStepLine } from "../../../../src/train/progress.ts";
 import { go, listen, rpc, state } from "../app.ts";
@@ -71,6 +74,8 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const failureBox = el("div");
   const logState = { total: 0, loading: true };
   let chart: LossChart | null = null;
+  /** The CLI's Run line, for the chart's units and phase markers: from the whole log, or live. */
+  let runShape: RunShape | null = null;
   // Points that arrive while the whole-log series loads; replayed after it, past its last step.
   let early: { step: number; loss: number; ckpt: boolean }[] | null = [];
   let checkpoints: (Checkpoint & { at: number | null })[] = [];
@@ -408,6 +413,8 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     chartBox.append(el("h2", { textContent: "Loss" }), chart.element);
     void rpc.request.getRunSeries({ id }).then((s) => {
       checkpoints = s.checkpoints;
+      runShape ??= s.run;
+      chart!.setRun(runShape, timeAnchors(state.runs.get(id) ?? r0));
       chart!.set(s.series, s.checkpoints.map((c) => c.step));
       const last = s.series.steps.at(-1) ?? -Infinity;
       const lastCkpt = s.checkpoints.at(-1)?.step ?? -Infinity;
@@ -425,6 +432,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       if (job?.id !== id) return;
       const before = current;
       current = job;
+      chart?.setRun(runShape, timeAnchors(job));
       if (job.status !== before.status) void renderFailure(job);
       renderHead(job);
       // Row Resume buttons appear only once the run has ended.
@@ -449,6 +457,10 @@ export function renderRun(id: string, main: HTMLElement): () => void {
         else if (early && c) early.push({ step: c.step, loss: c.loss, ckpt: true });
         else if (s) chart?.add(s.step, s.loss);
         else if (c) chart?.addCheckpoint(c.step);
+        else if (!runShape) {
+          runShape = parseRunLine(l.text);
+          if (runShape) chart?.setRun(runShape, timeAnchors(state.runs.get(id) ?? r0));
+        }
       }
     },
   });

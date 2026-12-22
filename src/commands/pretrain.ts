@@ -89,8 +89,9 @@ import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
 
-/** The fixed seeds a training run uses, recorded in its run manifest. Batch order is
- * seeded with `batches + startStep`, so each resume segment draws different windows. */
+/** The fixed seeds a training run uses, recorded in its run manifest. Each step's
+ * windows are drawn from (`batches`, global step), so a resume from step N draws
+ * what the uninterrupted run drew at step N. */
 export const TRAIN_SEEDS = { init: 1234, lora: 4321, batches: 7 } as const;
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
@@ -904,7 +905,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     reclaimTransients: flags.has("reclaim"),
     lossChunk,
     logEvery: Math.max(1, Math.round(steps / 100)),
-    rng: mulberry32(TRAIN_SEEDS.batches + startStep), // vary batches across resume segments
+    // Each step draws its windows from (TRAIN_SEEDS.batches, global step), so a
+    // resumed run sees the data the uninterrupted run would have.
+    seed: TRAIN_SEEDS.batches,
+    startStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     shouldStop: () => stop.requested,
