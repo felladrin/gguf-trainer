@@ -248,10 +248,22 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       if (!plan.ok) items.push(el("span", { className: "note", textContent: plan.reason }));
     }
     if (ended) {
-      items.push(button("Run again", async () => {
-        const { id: next } = await rpc.request.startJob({ command: r.command, argv: r.argv });
-        go({ kind: "run", id: next });
-      }));
+      const againNote = el("span", { className: "note" });
+      items.push(
+        button("Run again", async () => {
+          const plan = await rpc.request.runAgainPlan({ id: r.id });
+          if (!plan.ok) {
+            againNote.textContent = plan.reason;
+            return;
+          }
+          const { id: next } = await rpc.request.startJob({
+            command: plan.command,
+            argv: plan.argv,
+          });
+          go({ kind: "run", id: next });
+        }),
+        againNote,
+      );
     }
     if (cmd) {
       items.push(

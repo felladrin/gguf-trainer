@@ -22,7 +22,7 @@
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
 import { existsSync, renameSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import {
   type GGUFHeader,
   type GGUFWriter,
@@ -42,7 +42,7 @@ import {
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
-import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
+import { acquireRunLock, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
   formatCkptLine,
   formatEvalLine,
@@ -108,6 +108,11 @@ import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
+
+/** The fixed seeds a training run uses, recorded in its run manifest. Each step's
+ * windows are drawn from (`batches`, global step), so a resume from step N draws
+ * what the uninterrupted run drew at step N. */
+export const TRAIN_SEEDS = { init: 1234, lora: 4321, batches: 7 } as const;
 
 export { stepCheckpointPath } from "../train/checkpoint.ts";
 
@@ -341,6 +346,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   // From the start, so a request while the run still loads its data or its
   // model ends it at once (nothing to save yet) rather than going unseen.
+  // Before any data is read: two runs on one --out would rename their
+  // checkpoints over each other. The exit handler removes it on every exit.
+  // A dry run writes nothing, so it neither takes the lock nor waits for one, and
+  // its disk check reports a missing --out folder with the other checks.
+  if (!v.bool("dry-run")) {
+    const outDir = dirname(resolve(v.str("out")));
+    if (!existsSync(outDir)) die(`the folder of --out does not exist: ${outDir}`);
+    const lock = await acquireRunLock(v.str("out"));
+    if (lock.kind === "held") die(lock.message);
+    if (lock.line) console.log(lock.line);
+  }
   const stop = watchStopRequests(process.env[STOP_FILE_ENV] || undefined);
   const resumeFlag = v.opt("resume");
   let resumeRecordRead: ReturnType<typeof readRunRecord> | undefined;
@@ -705,7 +721,11 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     v,
   );
   if (seqLen > cfg.maxSeq) die(`seqLen ${seqLen} exceeds context_length ${cfg.maxSeq}`);
-  const model = arch.build(cfg, mulberry32(1234), baseWidth === hidden ? undefined : { baseWidth });
+  const model = arch.build(
+    cfg,
+    mulberry32(TRAIN_SEEDS.init),
+    baseWidth === hidden ? undefined : { baseWidth },
+  );
   console.log(
     `Model: ${arch.describe(cfg)}, ~${(arch.paramCount(cfg) / 1e6).toFixed(1)}M params`,
   );
@@ -736,7 +756,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // build, and the freeze has to be in place before any forward materializes the
   // weights on device, or entryFor allocates a full-size gradient buffer for
   // every one of them and the memory win never appears.
-  const lora = loraRank > 0 ? applyLora(model, loraRank, loraAlpha, mulberry32(4321)) : null;
+  const lora = loraRank > 0
+    ? applyLora(model, loraRank, loraAlpha, mulberry32(TRAIN_SEEDS.lora))
+    : null;
   if (lora) {
     const total = arch.paramCount(cfg);
     console.log(
@@ -998,9 +1020,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     reclaimTransients: flags.has("reclaim"),
     lossChunk,
     logEvery: Math.max(1, Math.round(steps / 100)),
-    // Each step draws its windows from (7, global step), so a resumed run sees
-    // the data the uninterrupted run would have.
-    seed: 7,
+    // Each step draws its windows from (TRAIN_SEEDS.batches, global step), so a
+    // resumed run sees the data the uninterrupted run would have.
+    seed: TRAIN_SEEDS.batches,
     startStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,

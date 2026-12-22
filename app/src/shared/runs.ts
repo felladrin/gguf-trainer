@@ -35,6 +35,17 @@ export function setFlag(argv: string[], name: string, value: string): string[] {
 
 export type ResumePlan = { ok: true; argv: string[] } | { ok: false; reason: string };
 
+/** What "Run again" re-queues: from the job's run manifest, or the app's saved argv.json. */
+export type RunAgainPlan =
+  | {
+    ok: true;
+    from: "manifest" | "argv.json";
+    command: string;
+    argv: string[];
+    note: string | null;
+  }
+  | { ok: false; reason: string };
+
 /**
  * The argv that continues a training run from one of its checkpoints: by
  * default the last, in the run's own `--out`, which every checkpoint
