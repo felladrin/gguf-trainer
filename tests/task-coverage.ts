@@ -20,7 +20,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { testPlan } from "../scripts/run-tests.ts";
+import { runTests, type Spawn } from "../scripts/run-tests.ts";
 
 function ok(cond: boolean, msg: string): void {
   if (!cond) throw new Error(msg);
@@ -45,12 +45,24 @@ function testFiles(dir: string, prefix = ""): string[] {
     if (e.isDirectory()) {
       if (e.name === "fixtures") continue; // data the tests read, not tests
       out.push(...testFiles(path.join(dir, e.name), rel));
-    } else if (e.name.endsWith(".ts")) out.push(rel);
+    } else if (e.name.endsWith(".ts") && !e.name.endsWith(".d.ts")) out.push(rel);
   }
   return out.sort();
 }
 const onDisk = testFiles(path.join(root, "tests"));
-const plan = testPlan();
+// The runner's own loop, with a stub in place of spawning: what it would run, and how.
+const quiet = () => {};
+const plan: { file: string; argv: string[] }[] = [];
+const code = runTests((cmd, args) => {
+  const argv = [cmd, ...args];
+  const entry = argv.findIndex((a) => a.endsWith(".ts"));
+  plan.push({
+    file: path.relative(path.join(root, "tests"), argv[entry]).split(path.sep).join("/"),
+    argv,
+  });
+  return { status: 0, signal: null };
+}, quiet);
+ok(code === 0, `scripts/run-tests.ts exits ${code} when every test passes`);
 const run = new Set(plan.map((p) => p.file));
 
 for (const f of onDisk) {
@@ -63,6 +75,10 @@ for (const f of onDisk) {
 for (const { file } of plan) {
   ok(onDisk.includes(file), `\`bun run test\` runs tests/${file}, which is not on disk`);
 }
+ok(
+  plan.length === onDisk.length,
+  `\`bun run test\` runs ${plan.length} files for ${onDisk.length}`,
+);
 for (const { file, argv } of plan) {
   const entry = argv.findIndex((a) => path.resolve(a) === path.join(root, "tests", file));
   ok(
@@ -71,6 +87,26 @@ for (const { file, argv } of plan) {
       `so a missing npm package is downloaded at runtime instead of failing`,
   );
 }
+
+// A failing file stops the run with its own code, as the && chain did; a signal gives 128 + n.
+const failing = (result: ReturnType<Spawn>) => {
+  let calls = 0;
+  const c = runTests(() => {
+    calls++;
+    return result;
+  }, quiet);
+  return { code: c, calls };
+};
+const three = failing({ status: 3, signal: null });
+ok(
+  three.code === 3 && three.calls === 1,
+  `a first file that exits 3 gives exit ${three.code} after ${three.calls} files, not 3 after 1`,
+);
+const term = failing({ status: null, signal: "SIGTERM" });
+ok(
+  term.code === 143 && term.calls === 1,
+  `a first file killed by SIGTERM gives exit ${term.code} after ${term.calls} files, not 143 after 1`,
+);
 
 // The same holds for the formatter and the linter: a script nobody runs in CI
 // lets the tree drift until the next person to run it reformats everything.

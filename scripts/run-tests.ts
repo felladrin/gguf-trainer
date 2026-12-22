@@ -5,11 +5,12 @@
 // read). A shared helper belongs in src/ or under tests/fixtures/.
 //
 // The first file that fails stops the run with its exit code, as the `&&` chain this replaces
-// did. Each runs with `--no-install`: tests/task-coverage.ts says why, and checks both.
+// did (128 + the signal number for a file killed by one). Each runs with `--no-install`: tests/task-coverage.ts says why, and checks both.
 //
 // Run:  bun --no-install scripts/run-tests.ts
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -23,27 +24,34 @@ export function testFiles(dir = testsDir, prefix = ""): string[] {
     const rel = prefix ? `${prefix}/${e.name}` : e.name;
     if (e.isDirectory()) {
       if (rel !== "fixtures") out.push(...testFiles(path.join(dir, e.name), rel));
-    } else if (e.name.endsWith(".ts")) out.push(rel);
+    } else if (e.name.endsWith(".ts") && !e.name.endsWith(".d.ts")) out.push(rel);
   }
   return out.sort();
 }
 
-/** The command each file runs with. */
-export function testPlan(): { file: string; argv: string[] }[] {
-  return testFiles().map((file) => ({
-    file,
-    argv: [process.execPath, "--no-install", path.join(testsDir, file)],
-  }));
+/** What runTests needs from a spawned process: spawnSync's result, or a test's stub. */
+export type Spawn = (
+  cmd: string,
+  args: string[],
+  opts: { stdio: "inherit" },
+) => { status: number | null; signal: NodeJS.Signals | null; error?: Error };
+
+/**
+ * Run every test file in order and return the exit code: 0, or the first failing file's code.
+ * A file killed by a signal gives 128 + its number, as a shell does. tests/task-coverage.ts runs
+ * this with a stub `spawn`, so the loop itself is what it checks.
+ */
+export function runTests(spawn: Spawn = spawnSync, report = console.error): number {
+  for (const file of testFiles()) {
+    const r = spawn(process.execPath, ["--no-install", path.join(testsDir, file)], {
+      stdio: "inherit",
+    });
+    if (r.status === 0) continue;
+    report(`run-tests: tests/${file} failed (${r.error?.message ?? r.signal ?? r.status})`);
+    if (r.status !== null) return r.status;
+    return r.signal ? 128 + (os.constants.signals[r.signal] ?? 0) : 1;
+  }
+  return 0;
 }
 
-if (import.meta.main) {
-  for (const { file, argv } of testPlan()) {
-    const r = spawnSync(argv[0], argv.slice(1), { stdio: "inherit" });
-    if (r.status !== 0) {
-      console.error(
-        `run-tests: tests/${file} failed (${r.error?.message ?? r.signal ?? r.status})`,
-      );
-      process.exit(r.status || 1);
-    }
-  }
-}
+if (import.meta.main) process.exit(runTests());

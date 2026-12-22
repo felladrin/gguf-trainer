@@ -634,7 +634,7 @@ repo.
   emitted WGSL stays under WebGPU's 16 KiB portable floor: no runtime here validates that limit, so
   nothing else will tell you. `bun run test` must pass; it type-checks the tree first
   (`bun run check`) because `bun` runs a file without type-checking it. Then
-  `scripts/run-tests.ts` runs every `.ts` in `tests/` outside `tests/fixtures/`, in name order,
+  `scripts/run-tests.ts` runs every `.ts` (not `.d.ts`) in `tests/` outside `tests/fixtures/`, in name order,
   each with `--no-install`, and stops at the first that fails: a new test file needs no list
   entry, and a helper that is not a test goes in `src/` or `tests/fixtures/`. `bun run fmt:check` and
   `bun run lint` must pass too. CI runs all three on Linux, macOS and Windows. Two environment
