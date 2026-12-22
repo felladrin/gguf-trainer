@@ -6,7 +6,7 @@
 // Run: bun --no-install tests/tokenize-holdout.ts
 
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
@@ -177,6 +177,35 @@ try {
       doc.holdout?.atBoundary === true,
     `--json must give the train part's count and the held-out file: ${asJson.out}`,
   );
+
+  // A later part that is missing, or that fails only after the first part was
+  // encoded, leaves the earlier split exactly as it was, and no .part file.
+  const before = [trainPath, heldPath, `${trainPath}.id`, `${heldPath}.id`].map((p) =>
+    readFileSync(p)
+  );
+  const emptyPart = join(dir, "empty.txt");
+  writeFileSync(emptyPart, "");
+  for (const [what, later] of [["missing", join(dir, "missing.txt")], ["empty", emptyPart]]) {
+    const bad = await run([
+      "tokenize",
+      "--text",
+      `${textPath},${later}`,
+      "--out",
+      split,
+      "--tokenizer",
+      basePath,
+      "--holdout",
+      "10",
+    ]);
+    const after = [trainPath, heldPath, `${trainPath}.id`, `${heldPath}.id`].map((p) =>
+      existsSync(p) ? readFileSync(p) : null
+    );
+    ok(
+      bad.code === 1 && after.every((b, i) => b !== null && b.equals(before[i])) &&
+        !existsSync(`${trainPath}.part`) && !existsSync(`${heldPath}.part`),
+      `a ${what} later part must leave the earlier split untouched (exit ${bad.code}): ${bad.err}`,
+    );
+  }
 
   // A plain re-run writes the whole stream again, so the old held-out file is now
   // the tail of the training file. It must not survive to be scored.

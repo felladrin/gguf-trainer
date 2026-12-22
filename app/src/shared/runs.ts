@@ -3,7 +3,7 @@
 
 import type { FormValues } from "./argv.ts";
 import type { CliCommand } from "./schema.ts";
-import { parseCkptLine, parseStepLine } from "../../../src/train/progress.ts";
+import { parseCkptLine, parseStepLine, type StepLine } from "../../../src/train/progress.ts";
 
 /** The value after `--name` in an argv, or null when the flag is absent. */
 export function flagValue(argv: string[], name: string): string | null {
@@ -307,6 +307,33 @@ export function checkpointsFromFiles(
 }
 
 /**
+ * The run page's stats for a step line, as [label, value] pairs. The tokens/s,
+ * grad norm and GPU memory fields exist only on lines pretrain wrote since
+ * #147, so a run from before shows the first four alone.
+ */
+export function stepStats(step: StepLine, total: number | null): [string, string][] {
+  const stats: [string, string][] = [
+    ["step", total ? `${step.step} of ${total}` : String(step.step)],
+    ["loss", step.loss.toFixed(4)],
+    ["rate", `${step.rate.toFixed(3)} steps/s`],
+    ["time left", step.eta],
+  ];
+  if (step.tokPerSec !== undefined) {
+    stats.push(["tokens/s", step.tokPerSec.toLocaleString("en-US")]);
+  }
+  if (step.auxGradNorm !== undefined) {
+    stats.push([
+      "aux grad norm",
+      step.auxGradNorm === null ? "not computed (clip off)" : String(step.auxGradNorm),
+    ]);
+  }
+  if (step.memMB !== undefined) {
+    stats.push(["GPU memory", `${step.memMB.toLocaleString("en-US")} MB`]);
+  }
+  return stats;
+}
+
+/**
  * Whether the run page's checkpoint rows need a refetch after a job update: a
  * checkpoint line arrived, or the run just ended. A succeeded run's final
  * export rewrites --out with no checkpoint line, so the count alone misses it.
@@ -373,13 +400,32 @@ export function decimate(s: Series, from: number, to: number, buckets: number): 
 }
 
 /**
- * Exponential moving average of the loss, the smoothed line drawn over the raw
- * points. The factor follows the run's length, about a tenth of it: a fixed one
- * either barely moves on a 30-step run or barely smooths a 100k-step one.
+ * The default smoothing factor follows the run's length, about a tenth of it:
+ * a fixed one either barely moves on a 30-step run or barely smooths a
+ * 100k-step one.
  */
+export function defaultSmoothing(points: number): number {
+  return Math.min(0.3, Math.max(0.005, 10 / Math.max(1, points)));
+}
+
+/**
+ * The chart's smoothing slider runs 0 to 100: 0 is off (the raw line only), and
+ * each step up divides the factor by the same ratio, from about 1 (barely
+ * smoothed) down to 0.001 (a 1000-point average), so the slider feels even.
+ */
+export function smoothingAlpha(position: number): number | null {
+  return position <= 0 ? null : 10 ** (-3 * Math.min(100, position) / 100);
+}
+
+/** The slider position whose factor is nearest `alpha`. */
+export function smoothingPosition(alpha: number): number {
+  return Math.min(100, Math.max(1, Math.round((-100 * Math.log10(alpha)) / 3)));
+}
+
+/** Exponential moving average of the loss, the smoothed line drawn over the raw points. */
 export function smooth(
   losses: number[],
-  alpha = Math.min(0.3, Math.max(0.005, 10 / Math.max(1, losses.length))),
+  alpha = defaultSmoothing(losses.length),
 ): number[] {
   const out = new Array<number>(losses.length);
   let v = losses[0] ?? 0;
@@ -387,4 +433,155 @@ export function smooth(
     out[i] = v = i === 0 ? losses[0] : v + alpha * (losses[i] - v);
   }
   return out;
+}
+
+/** A loss on the chart's y axis: log10 on the log scale, where a loss at or below 0 has no place. */
+export function lossAxisValue(loss: number, log: boolean): number {
+  return !log ? loss : loss > 0 ? Math.log10(loss) : Number.NaN;
+}
+
+/** The least-squares line through the finite points, or null without two distinct x values. */
+export function leastSquares(
+  xs: number[],
+  ys: number[],
+): { slope: number; intercept: number } | null {
+  let n = 0, sx = 0, sy = 0;
+  for (let i = 0; i < xs.length; i++) {
+    if (!Number.isFinite(xs[i]) || !Number.isFinite(ys[i])) continue;
+    n++;
+    sx += xs[i];
+    sy += ys[i];
+  }
+  if (n < 2) return null;
+  // Centered sums: raw sums of squares lose every digit on token counts near 1e12.
+  const mx = sx / n, my = sy / n;
+  let sxx = 0, sxy = 0;
+  for (let i = 0; i < xs.length; i++) {
+    if (!Number.isFinite(xs[i]) || !Number.isFinite(ys[i])) continue;
+    sxx += (xs[i] - mx) ** 2;
+    sxy += (xs[i] - mx) * (ys[i] - my);
+  }
+  if (sxx === 0) return null;
+  const slope = sxy / sxx;
+  return { slope, intercept: my - slope * mx };
+}
+
+/** What the CLI's startup `Run:` line states, with every default already resolved. */
+export interface RunShape {
+  steps: number;
+  batch: number;
+  seqLen: number;
+  /** The whole run's epochs, as printed (one decimal). */
+  epochs: number;
+}
+
+/** Parses `Run: <steps> x <batch> x <seq-len> = ...M tokens (<epochs> epochs of ...` (src/commands/pretrain.ts). */
+export function parseRunLine(text: string): RunShape | null {
+  const m = /^Run: (\d+) x (\d+) x (\d+) = \S+ tokens \(([\d.]+) epochs of /.exec(text);
+  return m ? { steps: +m[1], batch: +m[2], seqLen: +m[3], epochs: +m[4] } : null;
+}
+
+/**
+ * Where the WSD phases change, as pretrain builds its schedule from --steps
+ * (src/commands/pretrain.ts): warmup is 10% of the steps and cooldown 20%
+ * (agents.md, invariant 6), so the markers sit at 10% and 80%.
+ */
+export function wsdPhases(steps: number): { warmupEnd: number; cooldownStart: number } {
+  const warmupEnd = Math.max(1, Math.round(steps * 0.1));
+  // The stable length uses the unclamped warmup, as pretrain does: under 5
+  // steps the cooldown then starts past the run's end, and none is drawn.
+  const stable = Math.max(0, steps - Math.round(steps * 0.1) - Math.round(steps * 0.2));
+  return { warmupEnd, cooldownStart: warmupEnd + stable };
+}
+
+export interface TimeAnchor {
+  step: number;
+  at: number;
+}
+
+/**
+ * The step/time pairs a run's wall clock is read from: its start at
+ * --start-step, each checkpoint's arrival, and its last step at the end. Step
+ * lines carry no time, and a running run's last step in the job state lags the
+ * log, so while it runs the clock ends at its last checkpoint.
+ */
+export function timeAnchors(
+  job: {
+    argv: string[];
+    startedAt: number | null;
+    endedAt: number | null;
+    lastStep: { step: number } | null;
+    checkpoints: { step: number; at: number }[];
+  },
+): TimeAnchor[] {
+  const out: TimeAnchor[] = [];
+  if (job.startedAt !== null) {
+    out.push({ step: Number(flagValue(job.argv, "start-step") ?? 0), at: job.startedAt });
+  }
+  for (const c of job.checkpoints) out.push({ step: c.step, at: c.at });
+  if (job.lastStep && job.endedAt !== null) out.push({ step: job.lastStep.step, at: job.endedAt });
+  return out;
+}
+
+/**
+ * Seconds since the first anchor at each step: linear between anchors, and at
+ * the last segment's rate past the last one. Null without two anchors at
+ * different steps.
+ */
+export function stepTimes(anchors: TimeAnchor[]): ((step: number) => number) | null {
+  const a: TimeAnchor[] = [];
+  for (const p of [...anchors].sort((x, y) => x.step - y.step)) {
+    const prev = a.at(-1);
+    if (prev && p.step === prev.step) continue;
+    // A clock that went back would fold the axis over itself.
+    a.push(prev && p.at < prev.at ? { step: p.step, at: prev.at } : p);
+  }
+  if (a.length < 2) return null;
+  const t0 = a[0].at;
+  return (step) => {
+    let i = 1;
+    while (i < a.length - 1 && a[i].step < step) i++;
+    const lo = a[i - 1], hi = a[i];
+    const t = step <= a[0].step
+      ? a[0].at
+      : lo.at + ((step - lo.step) / (hi.step - lo.step)) * (hi.at - lo.at);
+    return (t - t0) / 1000;
+  };
+}
+
+export type ChartX = "steps" | "tokens" | "epochs" | "time";
+
+/** Step to the chosen x unit, or the reason the unit is not available for this run. */
+export function xAxis(
+  unit: ChartX,
+  run: RunShape | null,
+  anchors: TimeAnchor[],
+): ((step: number) => number) | string {
+  if (unit === "steps") return (step) => step;
+  if (unit === "time") {
+    return stepTimes(anchors) ??
+      "Wall clock needs two known times: the start and a checkpoint or the end.";
+  }
+  if (!run) return "Tokens and epochs come from the run's Run line, which is not in its log yet.";
+  if (unit === "tokens") return (step) => step * run.batch * run.seqLen;
+  if (!(run.epochs > 0)) return "This run is under a twentieth of an epoch, too little to plot.";
+  return (step) => (step * run.epochs) / run.steps;
+}
+
+/** A tick or readout label for an x value in the chosen unit. */
+export function xLabel(unit: ChartX, v: number): string {
+  const short = (n: number) => String(Number(n.toPrecision(3)));
+  if (unit === "steps") return v >= 1e4 ? `${short(v / 1e3)}k` : String(Math.round(v));
+  if (unit === "epochs") return short(v);
+  if (unit === "tokens") {
+    if (v >= 1e9) return `${short(v / 1e9)}B`;
+    if (v >= 1e6) return `${short(v / 1e6)}M`;
+    if (v >= 1e3) return `${short(v / 1e3)}K`;
+    return String(Math.round(v));
+  }
+  const sec = Math.round(v);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  return `${s}s`;
 }

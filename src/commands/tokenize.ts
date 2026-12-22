@@ -28,18 +28,22 @@
 
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
-import { readFileText, writeFileBytes } from "../io.ts";
+import { renameSync } from "node:fs";
+import { access, constants } from "node:fs/promises";
+import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
+  cutHoldout,
   diskTokenSource,
   dropHoldout,
   holdoutPath,
+  type HoldoutSplit,
   openTokenFile,
-  splitHoldout,
   stampTokenFile,
   tokenBytes,
+  tokenIdPath,
 } from "../data/tokens.ts";
 import type { Command, Values } from "../cli/args.ts";
-import { UsageError } from "../cli/args.ts";
+import { unreadable, UsageError } from "../cli/args.ts";
 import { JSON_FLAG, withJsonOutput, writeJson } from "../cli/json-output.ts";
 
 const DOC_SEP = "<|endoftext|>";
@@ -98,6 +102,11 @@ async function tokenize(v: Values) {
     fail(`--holdout is a percent in [0, 100), got ${holdout}`);
   }
   const inPaths = inArg.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  // Every part, before anything is written: a missing third part must not cost
+  // the time to encode the first two, nor leave their tokens behind.
+  for (const p of inPaths) {
+    await access(p, constants.R_OK).catch(unreadable(`cannot read --text ${p}`));
+  }
 
   console.log("=== Felladrin's GGUF Trainer +∞ :: tokenize ===\n");
 
@@ -124,9 +133,6 @@ async function tokenize(v: Values) {
       );
     }
     tok = BPETokenizer.fromData(tokData);
-    if (tokenizerSource !== tokenizerPath) {
-      await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
-    }
     console.log(`Vocab: reused ${tokenizerSource} (${tok.vocabSize} tokens) -> ${tokenizerPath}`);
   } else {
     fail(
@@ -138,70 +144,95 @@ async function tokenize(v: Values) {
   const bpt = tokenBytes(tok.vocabSize);
 
   // 2. Encode part by part, appending each part's tokens to the output as we go
-  //    so peak memory stays O(one part) however large the whole corpus is.
+  //    so peak memory stays O(one part) however large the whole corpus is. The
+  //    tokens go to a .part file until the round trip below passes, as in
+  //    chat-corpus: a run that fails leaves the previous outputs as they were.
   const tokensPath = `${outPrefix}.tokens`;
-  // openTokenFile drops any stale stamp first: a stamp must never describe a
-  // file it did not see, including a run that dies before reaching the stamp below.
-  // A held-out file from an earlier split would overlap this new stream; a split
-  // below writes a fresh one.
-  await dropHoldout(tokensPath);
-  const out = await openTokenFile(tokensPath, bpt);
+  const partPath = `${tokensPath}.part`;
+  // The held-out tail is cut from the .part file into its own .part, so both
+  // files arrive together after the checks, or neither does.
+  const heldPartPath = `${holdoutPath(tokensPath)}.part`;
+  const out = await openTokenFile(partPath, bpt);
   let totalTokens = 0, totalChars = 0, totalDocs = 0;
   const parts: { path: string; chars: number; docs: number; tokens: number }[] = [];
   const probes: { offset: number; ids: number[] }[] = [];
+  let verified = false;
+  let split: HoldoutSplit | null = null;
   try {
-    for (let p = 0; p < inPaths.length; p++) {
-      if (p > 0) text = await readFileText(inPaths[p]);
-      if (text.length === 0) fail(`${inPaths[p]} is empty`);
-      const docs = text.split(DOC_SEP).map((d) => d.trim()).filter((d) => d.length > 0);
-      if (docs.length === 0) fail(`${inPaths[p]} has no non-empty documents`);
-      console.log(
-        `[${p + 1}/${inPaths.length}] ${inPaths[p]}: ${(text.length / 1e6).toFixed(1)}M chars, ` +
-          `${docs.length} docs`,
-      );
-      const tEnc = Date.now();
-      const ids = encodeDocs(tok, docs);
-      probes.push({ offset: totalTokens, ids: Array.from(ids.subarray(0, 32)) });
-      out.write(ids);
-      const chars = docs.reduce((s, d) => s + d.length, 0);
-      parts.push({ path: inPaths[p], chars, docs: docs.length, tokens: ids.length });
-      totalTokens += ids.length;
-      totalChars += chars;
-      totalDocs += docs.length;
-      console.log(
-        `  ${ids.length} tokens in ${((Date.now() - tEnc) / 1000).toFixed(1)}s ` +
-          `(running total ${totalTokens}, ${(totalChars / totalTokens).toFixed(2)} chars/token)`,
-      );
+    try {
+      for (let p = 0; p < inPaths.length; p++) {
+        if (p > 0) text = await readFileText(inPaths[p]);
+        if (text.length === 0) fail(`${inPaths[p]} is empty`);
+        const docs = text.split(DOC_SEP).map((d) => d.trim()).filter((d) => d.length > 0);
+        if (docs.length === 0) fail(`${inPaths[p]} has no non-empty documents`);
+        console.log(
+          `[${p + 1}/${inPaths.length}] ${inPaths[p]}: ${(text.length / 1e6).toFixed(1)}M chars, ` +
+            `${docs.length} docs`,
+        );
+        const tEnc = Date.now();
+        const ids = encodeDocs(tok, docs);
+        probes.push({ offset: totalTokens, ids: Array.from(ids.subarray(0, 32)) });
+        out.write(ids);
+        const chars = docs.reduce((s, d) => s + d.length, 0);
+        parts.push({ path: inPaths[p], chars, docs: docs.length, tokens: ids.length });
+        totalTokens += ids.length;
+        totalChars += chars;
+        totalDocs += docs.length;
+        console.log(
+          `  ${ids.length} tokens in ${((Date.now() - tEnc) / 1000).toFixed(1)}s ` +
+            `(running total ${totalTokens}, ${(totalChars / totalTokens).toFixed(2)} chars/token)`,
+        );
+      }
+    } finally {
+      out.close();
     }
-  } finally {
-    out.close();
-  }
 
+    // 4. Self-check: reopen the token file and confirm each part's head round-trips.
+    const src = await diskTokenSource(partPath, bpt);
+    if (src.length !== totalTokens) {
+      fail(`round-trip length mismatch: wrote ${totalTokens}, read ${src.length}`);
+    }
+    for (const probe of probes) {
+      const w = src.window(probe.offset, probe.ids.length);
+      for (let i = 0; i < probe.ids.length; i++) {
+        if (w[i] !== probe.ids[i]) fail(`round-trip mismatch at ${probe.offset + i}`);
+      }
+    }
+    src.close();
+    console.log(
+      `Round-trip: disk token file matches encoded ids at ${probes.length} part head(s) ✓`,
+    );
+    // Before the rename: new tokens must never sit beside an older tokenizer.json,
+    // even for the moment before the stamp is written.
+    if (tokenizerSource !== tokenizerPath) {
+      await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
+    }
+    if (holdout > 0) {
+      split = await cutHoldout(partPath, heldPartPath, holdout, tok.vocabSize, tok.eosId);
+    }
+    verified = true;
+  } finally {
+    if (!verified) {
+      await removeIfPresent(partPath);
+      await removeIfPresent(heldPartPath);
+    }
+  }
+  // The old stamp goes before the new file arrives: a stamp never describes a
+  // file it did not see. An earlier held-out file goes too: unsplit, the new
+  // stream would overlap it, and a split brings its own.
+  await removeIfPresent(tokenIdPath(tokensPath));
+  await dropHoldout(tokensPath);
+  if (split) renameSync(heldPartPath, holdoutPath(tokensPath));
+  renameSync(partPath, tokensPath);
   console.log(
     `\nWrote ${tokensPath} (${bpt} B/token, ${((totalTokens * bpt) / 1e6).toFixed(1)} MB, ` +
-      `${totalDocs} docs); tokenizer already at ${tokenizerPath}`,
+      `${totalDocs} docs) and ${tokenizerPath}`,
   );
-
-  // 4. Self-check: reopen the token file and confirm each part's head round-trips.
-  const src = await diskTokenSource(tokensPath, bpt);
-  if (src.length !== totalTokens) {
-    fail(`round-trip length mismatch: wrote ${totalTokens}, read ${src.length}`);
-  }
-  for (const probe of probes) {
-    const w = src.window(probe.offset, probe.ids.length);
-    for (let i = 0; i < probe.ids.length; i++) {
-      if (w[i] !== probe.ids[i]) fail(`round-trip mismatch at ${probe.offset + i}`);
-    }
-  }
-  src.close();
-  console.log(`Round-trip: disk token file matches encoded ids at ${probes.length} part head(s) ✓`);
   // After the self-check, not before it. A file that fails the round trip must
   // not ship with a valid identity beside it, or the next `pretrain` accepts it.
-  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
-  const split = holdout > 0
-    ? await splitHoldout(tokensPath, holdout, tok.export(), tok.vocabSize, tok.eosId)
-    : null;
+  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt, split ? "train" : undefined);
   if (split) {
+    await stampTokenFile(holdoutPath(tokensPath), tok.export(), tok.vocabSize, bpt, "holdout");
     console.log(
       `Split: train part ${split.train} tokens -> ${tokensPath}\n` +
         `Split: held-out tail ${split.holdout} tokens ` +
