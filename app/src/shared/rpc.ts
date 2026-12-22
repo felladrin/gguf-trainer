@@ -49,6 +49,11 @@ export type AppRPC = {
         params: { id: string };
         response: { series: Series; checkpoints: (Checkpoint & { at: number | null })[] };
       };
+      /** Delete a checkpoint GGUF and its .optstate sidecar. */
+      deleteCheckpoint: {
+        params: { id: string; path: string };
+        response: { ok: boolean; deleted: string[] };
+      };
       /** A quick CLI query (inspect --json) that is not recorded as a run. Commands that need the GPU are refused. */
       runQuick: {
         params: { args: string[] };
