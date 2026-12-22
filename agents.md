@@ -350,6 +350,11 @@ The app adds no engine code path. Every job is `bun --no-install cli.ts <command
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
 
+Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
+Hardware reality). The
+app starts that job once, at first launch (never in the self-test), and it queues behind a running
+GPU job like every other one; "Measure this machine" runs it again.
+
 Its Chat page keeps the conversation per model session and sends the full turn list to one
 `generate --chat` job per turn, so each turn still loads the model once. The app writes the complete
 conversation to a run input file and passes its path, so a long session does not exceed argv limits.
@@ -446,6 +451,15 @@ Strix (1.76x) and 2.40x on an M1 Max. 1588 is the SUSTAINED rate inside a real r
 measured 2651 tok/s over 150 steps on an idle GPU, and that 1.7x gap is not yet attributed (see
 `docs/performance.md`, "Where the step goes"). Run `bench` on the machine in front of you before planning around
 any of these.
+
+`bench --suite shapes` does that for whole training shapes: the app's Tiny and 95M recipes, the 95M
+shape at 8192 context and a 411M shape, plus a custom cell from `--hidden`, `--layers` and the other
+shape flags. Each cell trains a few steps at batch 1 and reports the measured rate and peak memory,
+then a verdict for its own batch (fits, tight or does not fit, with the buffer or total that binds)
+from `src/train/memory-budget.ts`, the one memory budget for a shape, fed those numbers and the
+adapter's limits. A cell whose estimate is over an adapter limit, or over half the free memory, is
+not measured. On the Strix Halo with no other GPU process at start or end (2026-12-22): 95M at seq 2048 trained at 2440 tok/s at batch 1
+with 6.5 GiB peak, and 411M at 501 tok/s; the 411M verdict at batch 8 was does not fit (127.9 GiB).
 
 The published model was trained on the pre-rewrite kernels, so its 1.95B tokens cost about 25 days
 of wall clock; at 1588 tok/s the same run is about 14.
