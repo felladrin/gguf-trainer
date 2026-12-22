@@ -964,7 +964,11 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     evalEvery,
-    onEval: scoreHeldOut && ((localStep) => scoreHeldOut(startStep + localStep)),
+    // A score carries the step of the file that holds its weights: a periodic
+    // checkpoint records its own step, and --out records the step count.
+    onEval: scoreHeldOut &&
+      ((localStep) =>
+        scoreHeldOut(startStep + localStep === steps - 1 ? steps : startStep + localStep)),
     shouldStop: () => stop.requested,
     onCheckpoint: async (localStep, stopping) => {
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_STOP=1 so

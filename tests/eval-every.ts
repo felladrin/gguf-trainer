@@ -1,6 +1,7 @@
 // `--eval-every N` (issue #145): the held-out score a run prints every N steps
-// is eval-loss's measurement of that step's checkpoint, it never changes the
-// run, and it scores the held-out split when one exists.
+// is eval-loss's measurement of the file that records that step (the periodic
+// checkpoint, or --out for the last score), it never changes the run, and it
+// scores the held-out split when one exists.
 //
 // The refusals run anywhere; the rest trains tiny models on the GPU and SKIPs
 // without an adapter unless GGUF_TRAINER_REQUIRE_GPU=1.
@@ -14,6 +15,8 @@ import { fileURLToPath } from "node:url";
 import { gpuRuntimeLoadError } from "../src/cli/gpu.ts";
 import { initWebGPU } from "../src/backend/webgpu.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
+import { readGGUFFileHeader } from "../src/gguf/gguf.ts";
+import { readRunRecord } from "../src/train/run-record.ts";
 import {
   type EvalLine,
   parseCkptLine,
@@ -33,6 +36,11 @@ function cli(...args: string[]) {
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 }
 const lines = (s: string) => s.split("\n");
+/** The step a checkpoint's run record carries, or null without a record. */
+async function recordedStep(file: string): Promise<number | null> {
+  const rec = readRunRecord(await readGGUFFileHeader(file));
+  return rec.kind === "record" ? rec.record.step : null;
+}
 const evals = (out: string) =>
   lines(out).map(parseEvalLine).filter((e): e is EvalLine => e !== null);
 /** `val loss 3.4567` from eval-loss's result line. */
@@ -115,8 +123,8 @@ try {
     check("pretrain --eval-every 2: exit 0", runA.code === 0, runA.err.slice(-300));
     const ea = evals(runA.out);
     check(
-      "scores at steps 2 and 4 (every 2, and the last)",
-      JSON.stringify(ea.map((e) => e.step)) === "[2,4]",
+      "scores at steps 2 and 5 (every 2, and the last, labelled as the final file is)",
+      JSON.stringify(ea.map((e) => e.step)) === "[2,5]",
       JSON.stringify(ea.map((e) => e.step)),
     );
     const tokens = path.join(dir, "corpus.tokens");
@@ -131,20 +139,18 @@ try {
       ),
       JSON.stringify(ea[0]),
     );
+    // The last score's weights are --out's, and --out records the step count;
+    // the others are the periodic checkpoints, which record their own step.
     for (const e of ea) {
-      const r = cli(
-        "eval-loss",
-        "--model",
-        path.join(dir, `a-step${e.step}.gguf`),
-        "--data",
-        tokens,
-        "--seq-len",
-        "32",
-      );
+      const file = e === ea.at(-1) ? a : path.join(dir, `a-step${e.step}.gguf`);
+      const r = cli("eval-loss", "--model", file, "--data", tokens, "--seq-len", "32");
+      const recorded = fs.existsSync(file) ? await recordedStep(file) : null;
       check(
-        `step ${e.step}: the in-training score equals eval-loss on that checkpoint`,
-        r.code === 0 && evalLossValue(r.out) === e.loss.toFixed(4),
-        `${e.loss.toFixed(4)} vs ${evalLossValue(r.out)} (exit ${r.code})`,
+        `step ${e.step}: ${
+          path.basename(file)
+        } records that step, and eval-loss on it gives the score`,
+        recorded === e.step && r.code === 0 && evalLossValue(r.out) === e.loss.toFixed(4),
+        `recorded ${recorded}; ${e.loss.toFixed(4)} vs ${evalLossValue(r.out)} (exit ${r.code})`,
       );
     }
 
@@ -206,8 +212,8 @@ try {
     const split = path.join(dir, "split.holdout.tokens");
     const ec = evals(runC.out);
     check(
-      "it scores the whole held-out file, at step 2 and the last step, 3",
-      JSON.stringify(ec.map((e) => e.step)) === "[2,3]" &&
+      "it scores the whole held-out file, at step 2 and at the end, 4",
+      JSON.stringify(ec.map((e) => e.step)) === "[2,4]" &&
         ec.every((e) =>
           e.data === split && e.holdout === 1 && e.kind === "held-out file" &&
           e.regionTokens === fs.statSync(split).size / 2
