@@ -26,6 +26,7 @@
     "app/src/shared/battery.ts",
     "app/src/shared/form.ts",
     "app/src/shared/jobs.ts",
+    "app/src/shared/machine-report.ts",
     "app/src/shared/recipes.ts",
     "app/src/shared/runs.ts",
     "app/src/shared/schema.ts",
