@@ -50,6 +50,8 @@ export interface JobStep extends BaseStep {
   outputs?: (values: FormValues, stdout: string[]) => Outputs;
   /** After the step: a reason to stop the recipe here, or null to go on. */
   gate?: (outputs: Outputs) => string | null;
+  /** The corpus this step reads, offered to `preview` before the step runs. */
+  preview?: (ctx: RecipeCtx) => string;
 }
 
 export interface PickStep extends BaseStep {
@@ -91,6 +93,11 @@ export function corpusParts(out: string, parts: number): string[] {
     { length: parts },
     (_, p) => dot > slash ? `${out.slice(0, dot)}-p${p + 1}${out.slice(dot)}` : `${out}-p${p + 1}`,
   );
+}
+
+/** The `preview` query a data step runs on its corpus, through runQuick. */
+export function previewArgv(data: string, samples: string): string[] {
+  return ["preview", "--data", data, "--samples", samples];
 }
 
 /** The stdout of `inspect --json`, as the object it printed. */
@@ -328,6 +335,7 @@ export function recipes(): Recipe[] {
           note: BUDGET_NOTE +
             " Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
           command: "pretrain",
+          preview: (c) => c.outputs.text ?? "",
           main: (c) =>
             c.outputs.size === "custom"
               ? [...archFlags(c.schema), "steps", "seq-len", "batch", "keep-checkpoints"]
@@ -365,6 +373,7 @@ export function recipes(): Recipe[] {
           note:
             "agents.md calls this the step that goes wrong. Tokenize now requires the base tokenizer explicitly and aborts before training a fresh vocab when it is missing.",
           command: "tokenize",
+          preview: (c) => c.outputs.text ?? "",
           main: () => ["tokenizer"],
           prefill: (c) => ({
             text: c.outputs.text ?? "",
@@ -442,6 +451,7 @@ export function recipes(): Recipe[] {
           note:
             'The learning rate starts at a tenth of pretraining\'s. Fine-tuning nudges a base model; at the pretraining rate it overwrites it (agents.md, "Fine-tune for chat").',
           command: "finetune",
+          preview: (c) => c.outputs.chatTokens ?? "",
           main: () => ["steps", "lr", "seq-len", "batch"],
           prefill: (c) => {
             const lr = command(c.schema, "pretrain").flags.find((f) => f.name === "lr")?.default;

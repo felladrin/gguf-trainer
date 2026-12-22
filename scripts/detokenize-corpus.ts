@@ -14,32 +14,10 @@
 //
 //   bun tests/detokenize-corpus.ts     # the rules, on fixtures
 
-/** One line, damage undone. Every rule is idempotent, so a re-run is a no-op. */
 import process from "node:process";
+import { detokenizeLine } from "../src/data/detokenize.ts";
 
-export function detokenizeLine(line: string): string {
-  return line
-    .replace(/``\s*/g, '"') // PTB open quote, plus the space it always trails
-    .replace(/\s*''/g, '"') // PTB close quote
-    .replace(/ n't\b/g, "n't") // could n't -> couldn't
-    .replace(/\b(gon|wan) na\b/g, "$1na")
-    .replace(/\bgot ta\b/g, "gotta")
-    .replace(/\(\s+/g, "(")
-    .replace(/\s+\)/g, ")")
-    .replace(/\[\s+/g, "[")
-    .replace(/\s+\]/g, "]")
-    .replace(/^[ \t]+|[ \t]+$/g, "");
-}
-
-/** Whole-text form: per-line rules, then collapse the blank runs that stripping
- * a space-only line leaves behind. */
-export function detokenize(text: string): string {
-  return text
-    .split("\n")
-    .map(detokenizeLine)
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n");
-}
+export { detokenize, detokenizeLine } from "../src/data/detokenize.ts";
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
