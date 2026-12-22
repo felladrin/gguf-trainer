@@ -27,8 +27,13 @@ export interface HeldOutWindows {
  * arguments give the same windows on every call, which is what makes scores
  * comparable across checkpoints. A string when the region holds no window.
  */
+/** The first token of the scored region: the last `holdout` fraction of the stream. */
+export function heldOutFrom(length: number, holdout: number): number {
+  return Math.floor(length * (1 - holdout));
+}
+
 export function heldOutStarts(length: number, w: HeldOutWindows): number[] | string {
-  const lo = Math.floor(length * (1 - w.holdout));
+  const lo = heldOutFrom(length, w.holdout);
   const hi = length - w.seqLen - 1; // last valid window start
   if (hi <= lo) {
     return `holdout region too small: need > ${w.seqLen + 1} tokens, have ${length - lo}`;
@@ -43,7 +48,7 @@ export function holdoutKind(holdout: number): string {
 }
 
 /**
- * Mean loss over the windows, one sync each. Forward only. The caller decides
+ * Each window's loss, one sync each, in `starts` order. Forward only. The caller decides
  * whether parameters are frozen: `eval-loss` freezes its own model, while a
  * training run scores its live model and has already kept its gradients on the
  * device (probeGpuLosses), so nothing is staged back.
@@ -55,9 +60,9 @@ export async function scoreWindows(
   starts: number[],
   seqLen: number,
   lossChunk: number,
-): Promise<number> {
+): Promise<number[]> {
   gpu.install();
-  let sum = 0;
+  const losses: number[] = [];
   try {
     for (const start of starts) {
       const loss = sequenceLoss(
@@ -67,10 +72,14 @@ export async function scoreWindows(
         lossChunk,
       );
       await gpu.sync([loss]); // recycles this window's transients too
-      sum += loss.data[0];
+      losses.push(loss.data[0]);
     }
   } finally {
     gpu.uninstall();
   }
-  return sum / starts.length;
+  return losses;
+}
+
+export function mean(xs: number[]): number {
+  return xs.reduce((a, b) => a + b, 0) / xs.length;
 }

@@ -205,13 +205,28 @@ async function stopCases(ch: Channel) {
     `t ${opt.adamT}, N ${n}`,
   );
   check(!fs.existsSync(path.join(dir, `${ch.tag}a.gguf.tmp`)), "no temp file is left behind");
-  check(!a.lines.some((l) => parseEvalLine(l) !== null), "a run without --resume scores no baseline");
+  check(
+    !a.lines.some((l) => parseEvalLine(l) !== null),
+    "a run without --resume scores no baseline",
+  );
 
   // What eval-loss says about the file b resumes from, before b overwrites it.
-  const ev = cli(["eval-loss", "--model", `${ch.tag}a.gguf`, "--data", "data.tokens", "--seq-len", "64"]);
+  const ev = cli([
+    "eval-loss",
+    "--model",
+    `${ch.tag}a.gguf`,
+    "--data",
+    "data.tokens",
+    "--seq-len",
+    "64",
+  ]);
   const rev = await ev.done;
   const evLine = ev.lines.find((l) => l.startsWith("val loss "));
-  check(rev.code === 0 && evLine !== undefined, "eval-loss scores the checkpoint", evLine ?? ev.stderr);
+  check(
+    rev.code === 0 && evLine !== undefined,
+    "eval-loss scores the checkpoint",
+    evLine ?? ev.stderr,
+  );
 
   console.log("--resume from that pair reads the sidecar and stops the same way");
   const b = cli([
@@ -235,7 +250,8 @@ async function stopCases(ch: Channel) {
   const base = baseAt >= 0 ? parseEvalLine(b.lines[baseAt]) : null;
   check(
     base !== null && base.baseline && base.step === n && base.windows === 64 &&
-      base.seqLen === 64 && base.seed === 1234,
+      base.seqLen === 64 && base.seed === 1234 && base.holdout === 0.01 &&
+      base.file === `${ch.tag}a.gguf` && base.data.endsWith("data.tokens"),
     "the resumed run prints its baseline at the resume step",
     baseAt >= 0 ? b.lines[baseAt] : "no [eval @ N] line",
   );
@@ -245,6 +261,14 @@ async function stopCases(ch: Channel) {
       evLine.startsWith(`val loss ${base.loss.toFixed(4)} `),
     "and it is the score eval-loss gives the same file",
     `${base?.loss} vs ${evLine}`,
+  );
+  // The region eval-loss reports for these windows: the tail of data.tokens
+  // (2-byte ids) from floor(length * 0.99).
+  const len = fs.statSync(path.join(dir, "data.tokens")).size / 2;
+  check(
+    base !== null && base.regionTokens === len - Math.floor(len * 0.99),
+    "with the region eval-loss scores",
+    `${base?.regionTokens} vs ${len - Math.floor(len * 0.99)}`,
   );
   check(b.lines.some((l) => l.startsWith("Resumed optimizer state")), "the sidecar was read");
   check(rb.code === 2, "the resumed run stops the same way", `code ${rb.code}`);
@@ -489,7 +513,11 @@ try {
       "says the base could not be scored",
       r.lines.find((l) => l.startsWith("Baseline")) ?? r.stderr.trim(),
     );
-    check(rr.code === 0 && r.lines.some(isStep), "and trains anyway", `code ${rr.code}; ${r.stderr.trim()}`);
+    check(
+      rr.code === 0 && r.lines.some(isStep),
+      "and trains anyway",
+      `code ${rr.code}; ${r.stderr.trim()}`,
+    );
   }
 
   // A stop file already there at start: a leftover when it is older than the

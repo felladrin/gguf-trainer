@@ -25,7 +25,14 @@ import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
-import { HELD_OUT_DEFAULTS, heldOutStarts, holdoutKind, scoreWindows } from "../eval/held-out.ts";
+import {
+  HELD_OUT_DEFAULTS,
+  heldOutFrom,
+  heldOutStarts,
+  holdoutKind,
+  mean,
+  scoreWindows,
+} from "../eval/held-out.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
@@ -182,6 +189,7 @@ async function printBaseline(
   gpu: WebGPUBackend,
   model: LanguageModel,
   src: TokenSource,
+  data: string,
   file: string,
   step: number,
   seqLen: number,
@@ -191,17 +199,21 @@ async function printBaseline(
   const starts = heldOutStarts(src.length, w);
   try {
     if (typeof starts === "string") throw new Error(starts);
-    const loss = await scoreWindows(gpu, model, src, starts, seqLen, lossChunk);
+    const loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
     console.log(formatEvalLine({
       step,
       baseline: true,
       loss,
       ...w,
       kind: holdoutKind(w.holdout),
-      file: basename(file),
+      file,
+      data,
+      regionTokens: src.length - heldOutFrom(src.length, w.holdout),
     }));
   } catch (e) {
-    console.log(`Baseline: cannot score ${basename(file)} (${(e as Error).message}); training goes on`);
+    console.log(
+      `Baseline: cannot score ${basename(file)} (${(e as Error).message}); training goes on`,
+    );
   }
 }
 
@@ -713,7 +725,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     if (fdrift > 1e-3 + 1e-3 * Math.abs(gpuLoss)) die("chunked/dense loss probe failed");
   }
 
-  if (resumePath) await printBaseline(gpu, model, src, resumePath, startStep, seqLen, lossChunk);
+  if (resumePath) {
+    // The file's own step, as eval-loss --json reports it, so a later eval of
+    // the same file lands beside this score; --start-step without a record.
+    const fileStep = recorded?.step ?? startStep;
+    await printBaseline(gpu, model, src, srcPath, resumePath, fileStep, seqLen, lossChunk);
+  }
 
   const groups = lora ? lora.groups : model.paramGroups();
   const opt = new MuonGpu(gpu, groups.muon, groups.aux, {

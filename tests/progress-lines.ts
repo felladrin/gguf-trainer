@@ -141,13 +141,17 @@ check("parseCkptLine refuses other output", parseCkptLine("Wrote out/base.gguf")
     kind: "in-distribution tail 1.0%",
     seed: 1234,
     file: "out/base gguf.gguf",
+    data: "data/my data.tokens",
+    holdout: 0.01,
+    regionTokens: 300,
   };
   const line = formatEvalLine(e);
   check(
     "eval line text",
     line ===
       "  [eval @ 2500, baseline] val loss 3.4568  ppl 31.71  (64 x 512 tok, in-distribution " +
-        "tail 1.0%, seed 1234)  out/base gguf.gguf",
+        "tail 1.0%, seed 1234)  out/base gguf.gguf  data data/my data.tokens, holdout 0.01, " +
+        "region 300 tok",
     line,
   );
   check("eval line parses back", same(parseEvalLine(line), { ...e, loss: 3.4568 }));
