@@ -40,6 +40,30 @@ for (const text of ["<| b then c", "a\n<|y| z", "x <|y| z", "if a <| b then c"])
   );
 }
 
+// A punctuation run can have the control shape and still be a regular token:
+// only membership in the specials tells them apart.
+const pipes = new BPETokenizer();
+pipes.train("<||>\nx\n".repeat(200), 270);
+check(
+  "the corpus teaches a regular token `<||>` that is not a special",
+  pipes.idOf("<||>") !== undefined && !pipes.specials.includes("<||>"),
+  JSON.stringify(pipes.specials),
+);
+{
+  const text = "<||>\nx";
+  const ids = pipes.encode(text);
+  check(
+    `${JSON.stringify(text)} round-trips through encode and decode`,
+    pipes.decode(ids) === text,
+    JSON.stringify(pipes.decode(ids)),
+  );
+  check(
+    `${JSON.stringify(text)}: byteLengths sums to its UTF-8 length`,
+    sum(pipes.byteLengths(ids)) === utf8(text),
+    `${sum(pipes.byteLengths(ids))} vs ${utf8(text)}`,
+  );
+}
+
 const eot = tok.idOf("<|endoftext|>")!;
 const withEot = tok.encode("a b<|endoftext|>c");
 check("a control special is still encoded as one token", withEot.includes(eot));
