@@ -30,6 +30,7 @@ import {
   checkpointsFromLog,
   decimate,
   flagValue,
+  heldOutFromLines,
   optimizerSidecarPath,
   resumeArgv,
   type Series,
@@ -41,7 +42,7 @@ import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema as cliSchema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
 import { stepCheckpointPath as engineStepPath } from "../src/commands/pretrain.ts";
-import { formatCkptLine, formatStepLine } from "../src/train/progress.ts";
+import { formatCkptLine, formatEvalLine, formatStepLine } from "../src/train/progress.ts";
 import { decideRunVerdict, type RunRecord } from "../src/train/run-record.ts";
 
 const RECORD: RunRecord = {
@@ -477,6 +478,43 @@ console.log("\n=== the chart and the checkpoints ===");
     "the series keeps finite losses only",
     same(seriesFromLines(lines), { steps: [1], losses: [6.5] }),
   );
+  const score = (step: number, loss: number, over: Record<string, unknown> = {}) =>
+    formatEvalLine({
+      step,
+      baseline: false,
+      loss,
+      windows: 64,
+      seqLen: 32,
+      kind: "in-distribution tail 1.0%",
+      seed: 1234,
+      file: "/o/m.gguf",
+      data: "/d/c.tokens",
+      holdout: 0.01,
+      regionTokens: 400,
+      ...over,
+    });
+  const held = heldOutFromLines([
+    score(0, 6.2, { baseline: true }),
+    ...lines,
+    score(2, 6.0),
+    formatStepLine(3, 5.9, 1, 1, 10),
+    score(4, 5.8),
+  ]);
+  check(
+    "held-out scores of one set form one line, a same-set baseline included, step lines left out",
+    same(held.steps, [0, 2, 4]) && same(held.losses, [6.2, 6, 5.8]),
+    JSON.stringify(held),
+  );
+  const switched = heldOutFromLines([
+    score(2, 6.0),
+    score(4, 5.8, { data: "/d/c.holdout.tokens", holdout: 1, kind: "held-out file" }),
+  ]);
+  check(
+    "a score of another eval set starts the line over: two sets never share a line",
+    same(switched.steps, [4]) && same(switched.losses, [5.8]),
+    JSON.stringify(switched),
+  );
+  check("no score lines: an empty line", heldOutFromLines(lines).steps.length === 0);
   const plain = checkpointsFromLog(["--out", "/o/m.gguf"], lines);
   check(
     "without --keep-checkpoints, every checkpoint is the same file and only the last is current",

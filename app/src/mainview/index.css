@@ -806,6 +806,10 @@ details.more > .fields {
   border-top: 2px dashed var(--ok);
 }
 
+.key.heldout {
+  border-color: var(--warn);
+}
+
 .table {
   width: 100%;
   border-collapse: collapse;

@@ -286,6 +286,14 @@ bun cli.ts generate --model out/instruct.gguf --chat --prompt "Who are you?"
 checkpoints. `eval-choice` at these sizes hovers near chance (25.0), so read the trend, not the
 number.
 
+`pretrain` and `finetune --eval-every N` print that number during the run, as `[eval @ N]` lines
+the app charts beside the training loss: every N steps and on the last, `eval-loss`'s 64 windows
+(seed 1234) at the run's `--seq-len`, on `<data>.holdout.tokens` (whole file) when the split exists,
+else on the data's last 1%. It equals `eval-loss --seq-len <same>` on that step's f32 checkpoint
+(`tests/eval-every.ts`). It scores the live weights without freezing them, since the freeze is
+one-way, and leaves the run unchanged: the same losses and a byte-identical model. Each score is 64
+forwards (126 ms at hidden 128, 2 layers, seq-len 128), so keep N large next to that cost.
+
 `eval-loss`, `eval-choice` and `generate` freeze every parameter before the first forward
 (`freezeForScoring`). Nothing there runs backward, and on the GPU an unfrozen parameter costs a
 gradient buffer allocated per run and copied back to the host on every `sync()`: 14.8% of

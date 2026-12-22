@@ -4,7 +4,7 @@
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
 import type { RecipeState } from "./recipes.ts";
-import type { Checkpoint, Series } from "./runs.ts";
+import type { Checkpoint, HeldOutSeries, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
 
 export type { LogLine };
@@ -52,7 +52,12 @@ export type AppRPC = {
       /** A training run's loss curve and checkpoints, from its whole log. */
       getRunSeries: {
         params: { id: string };
-        response: { series: Series; checkpoints: (Checkpoint & { at: number | null })[] };
+        response: {
+          series: Series;
+          /** The `[eval @ N]` scores (--eval-every), of the latest eval set. */
+          heldOut: HeldOutSeries;
+          checkpoints: (Checkpoint & { at: number | null })[];
+        };
       };
       /** Delete a checkpoint GGUF and its .optstate sidecar. */
       deleteCheckpoint: {

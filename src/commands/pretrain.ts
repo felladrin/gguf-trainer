@@ -25,12 +25,21 @@ import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
+import {
+  HELD_OUT_DEFAULTS,
+  heldOutFrom,
+  heldOutStarts,
+  holdoutKind,
+  mean,
+  scoreWindows,
+} from "../eval/held-out.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
 import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
   formatCkptLine,
+  formatEvalLine,
   formatMem,
   formatStepLine,
   STOP_FILE_ENV,
@@ -389,6 +398,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // a shader-compile error rather than a usage error.
   const badChunk = lossChunkValueError(lossChunk);
   if (badChunk) die(badChunk);
+  const evalEvery = v.has("eval-every") ? v.num("eval-every") : 0;
+  if (v.has("eval-every") && !(Number.isInteger(evalEvery) && evalEvery > 0)) {
+    die(`--eval-every must be a whole number of steps above 0, got ${evalEvery}`);
+  }
   const resumePath = v.opt("resume");
   const outPath = v.str("out");
   const name = v.opt("name") ?? (mode === "finetune" ? "finetune" : "pretrain-base");
@@ -709,6 +722,46 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     if (fdrift > 1e-3 + 1e-3 * Math.abs(gpuLoss)) die("chunked/dense loss probe failed");
   }
 
+  // Issue #145: eval-loss's fixed windows, scored on the live weights every
+  // --eval-every steps, so `[eval @ N]` equals eval-loss on the checkpoint of
+  // step N. The held-out file a split wrote (tokenize/pretrain --holdout) when
+  // there is one, else the tail of the training stream, as eval-loss's default.
+  let heldOut: TokenSource | null = null;
+  let scoreHeldOut: ((step: number) => Promise<void>) | undefined;
+  if (evalEvery > 0) {
+    const split = holdoutPath(srcPath);
+    const data = existsSync(split) ? split : srcPath;
+    const w = {
+      ...HELD_OUT_DEFAULTS,
+      seqLen,
+      holdout: data === split ? 1 : HELD_OUT_DEFAULTS.holdout,
+    };
+    heldOut = data === split ? await diskTokenSource(split, tokenBytes(cfg.vocabSize)) : src;
+    const starts = heldOutStarts(heldOut.length, w);
+    if (typeof starts === "string") die(`--eval-every: ${data}: ${starts}`);
+    const lo = heldOutFrom(heldOut.length, w.holdout);
+    assertCorpusFitsVocab(heldOut, cfg.vocabSize, data, { from: lo });
+    const scored = heldOut;
+    console.log(
+      `Held-out eval every ${evalEvery} steps: ${w.windows} x ${seqLen} tok of ${data} ` +
+        `(${holdoutKind(w.holdout)}, seed ${w.seed})`,
+    );
+    scoreHeldOut = async (step) => {
+      // The backend is installed by the training loop, and stays so.
+      const loss = mean(await scoreWindows(gpu, model, scored, starts, seqLen, lossChunk));
+      console.log(formatEvalLine({
+        step,
+        baseline: false,
+        loss,
+        ...w,
+        kind: holdoutKind(w.holdout),
+        file: outPath,
+        data,
+        regionTokens: scored.length - lo,
+      }));
+    };
+  }
+
   const groups = lora ? lora.groups : model.paramGroups();
   const opt = new MuonGpu(gpu, groups.muon, groups.aux, {
     lr: muonLr,
@@ -910,6 +963,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     rng: mulberry32(7 + startStep), // vary batches across resume segments
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
+    evalEvery,
+    onEval: scoreHeldOut && ((localStep) => scoreHeldOut(startStep + localStep)),
     shouldStop: () => stop.requested,
     onCheckpoint: async (localStep, stopping) => {
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_STOP=1 so
@@ -970,6 +1025,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     },
   });
   src.close();
+  if (heldOut !== src) heldOut?.close();
   injectSource?.close();
   if (stop.savedAt !== null) {
     stop.dispose();
@@ -1214,6 +1270,13 @@ const SHARED_FLAGS: Flag[] = [
     type: "number",
     placeholder: "MIN",
     describe: "also write it whenever this many minutes have passed since the last one",
+  },
+  {
+    name: "eval-every",
+    type: "number",
+    placeholder: "N",
+    describe:
+      "score eval-loss's fixed held-out windows every N steps (and on the last); the <data>.holdout.tokens split when present, else the data's last 1%",
   },
   {
     name: "keep-checkpoints",
