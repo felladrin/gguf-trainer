@@ -47,7 +47,11 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   closest real one.
 - **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
-  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file.
+  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. A run
+  with `--resume` first prints `[eval @ N, baseline]`: the resumed file's held-out loss on
+  `eval-loss`'s windows (64, seed 1234, last 1% of `--data`) at the run's `--seq-len`, so
+  `eval-loss --seq-len <same>` on the output is its "after". When the file cannot be scored, the
+  run prints `Baseline: cannot score` and trains anyway.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
