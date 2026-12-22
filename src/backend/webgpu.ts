@@ -47,11 +47,16 @@ import {
   srcAttnOut,
   srcAttnProbs,
   srcCeBwd,
+  srcCeBwdWeighted,
   srcCeChunkGrad,
+  srcCeChunkGradWeighted,
   srcCeChunkStats,
   srcCeFwd,
+  srcCeLogProbs,
+  srcCeLogProbsFromStats,
   srcCeLossFromStats,
   srcCeReduce,
+  srcCeReduceWeighted,
   srcElementwise,
   srcEmbeddingBwd,
   srcEmbeddingFwd,
@@ -478,7 +483,7 @@ export class WebGPUBackend implements OpsBackend {
    * touched since the last sync. After this resolves, those host arrays are
    * valid and all transient buffers are recycled.
    */
-  async sync(reads: Tensor[] = []): Promise<void> {
+  async sync(reads: Tensor[] = [], grads: Tensor[] = []): Promise<void> {
     this.endPass();
     if (!this.enc) this.enc = this.device.createCommandEncoder();
     // Only if a backward actually began. makeOut queues every intermediate's
@@ -522,10 +527,12 @@ export class WebGPUBackend implements OpsBackend {
       if (!e) continue; // never materialized on GPU: host copy is already authoritative
       stagings.push({ stage: this.copyToStaging(e.data, t.size * 4), dst: t.data });
     }
+    const stagedGrads = new Set<Tensor>();
     for (const t of this.touchedExternals) {
       const e = this.entries.get(t)!;
       if (t.requiresGrad && !this.gradKeptOnDevice.has(t)) {
         stagings.push({ stage: this.copyToStaging(e.grad, t.size * 4), dst: t.grad });
+        stagedGrads.add(t);
       }
       // Only a real accumulator needs zeroing. A frozen external shares the
       // 256-byte stub, which nothing ever writes, so re-arming it queued one
@@ -546,6 +553,17 @@ export class WebGPUBackend implements OpsBackend {
       // `regionFree` reach pool.release, so no real accumulator can alias it.
       // Make parameter gradients poolable and this breaks silently.
       e.gradNeedsClear = e.grad !== this.frozenStub;
+    }
+    // GRPO reads the accumulated parameter gradients for its norm before the
+    // optimizer consumes them. Those gradients normally stay on the device, so
+    // an explicit extra list stages them too, without changing clear state.
+    const stagedExtra = new Set<Tensor>();
+    for (const t of new Set(grads)) {
+      if (stagedGrads.has(t) || stagedExtra.has(t)) continue;
+      const e = this.entries.get(t);
+      if (!e || !t.requiresGrad) continue;
+      stagings.push({ stage: this.copyToStaging(e.grad, t.size * 4), dst: t.grad });
+      stagedExtra.add(t);
     }
     this.lastSyncReadbackBytes = stagings.reduce((a, s) => a + s.dst.length * 4, 0);
 
@@ -1328,6 +1346,7 @@ export class WebGPUBackend implements OpsBackend {
     targets: number[],
     chunk: number,
     kept: number,
+    weights?: number[],
   ): Tensor {
     this.beginForwardOp();
     this.curLabel = "fusedCe";
@@ -1337,6 +1356,7 @@ export class WebGPUBackend implements OpsBackend {
     const ew = this.entryFor(w);
     const tgtBuf = this.uploadU32(targets); // a target of -1 uploads as 0xffffffff (ignore)
     const divBuf = this.uploadF32([kept > 0 ? kept : 1]);
+    const weightBuf = weights === undefined ? null : this.uploadF32(weights);
 
     // Seeded by upload rather than by a clear: pooled buffers arrive dirty, and
     // the running maximum has to start below every real logit. -3.0e38 matches
@@ -1364,7 +1384,8 @@ export class WebGPUBackend implements OpsBackend {
     this.dispatch(srcCeLossFromStats(T), [mxBuf, sumBuf, tlBuf, tgtBuf, ltBuf], ceilDiv(T, 256));
 
     const { t: loss, e: eo } = this.makeOut([1], [hidden, w]);
-    this.dispatch(srcCeReduce(T), [ltBuf, divBuf, eo.data], 1);
+    if (weightBuf) this.dispatch(srcCeReduceWeighted(T), [ltBuf, weightBuf, eo.data], 1);
+    else this.dispatch(srcCeReduce(T), [ltBuf, divBuf, eo.data], 1);
 
     loss._backward = () => {
       // backward(loss, seed) wrote the seed into the HOST grad array; push it to
@@ -1375,12 +1396,21 @@ export class WebGPUBackend implements OpsBackend {
       for (const { v0, vc } of spans) {
         this.gemm("NT", false, T, vc, H, eh.data, ew.data, chunkBuf, v0);
         const g = grid2D(T * vc);
-        this.dispatch(
-          srcCeChunkGrad(T, vc, v0),
-          [chunkBuf, tgtBuf, mxBuf, sumBuf, eo.grad, divBuf],
-          g.x,
-          g.y,
-        );
+        if (weightBuf) {
+          this.dispatch(
+            srcCeChunkGradWeighted(T, vc, v0),
+            [chunkBuf, tgtBuf, mxBuf, sumBuf, eo.grad, weightBuf],
+            g.x,
+            g.y,
+          );
+        } else {
+          this.dispatch(
+            srcCeChunkGrad(T, vc, v0),
+            [chunkBuf, tgtBuf, mxBuf, sumBuf, eo.grad, divBuf],
+            g.x,
+            g.y,
+          );
+        }
         this.gemm("NN", true, T, H, vc, chunkBuf, ew.data, eh.grad, v0);
         if (w.requiresGrad) this.gemm("TN", true, vc, H, T, chunkBuf, eh.data, ew.grad, v0);
       }
@@ -1403,13 +1433,14 @@ export class WebGPUBackend implements OpsBackend {
    * registers an entry and queues a clear. (A frozen one takes one buffer plus
    * the shared stub and queues nothing, but every caller here is trainable.)
    */
-  crossEntropy(logits: Tensor, targets: number[], kept: number): Tensor {
+  crossEntropy(logits: Tensor, targets: number[], kept: number, weights?: number[]): Tensor {
     this.beginForwardOp();
     this.curLabel = "crossEntropy";
     const [T, V] = logits.shape;
     const el = this.entryFor(logits);
     const tgtBuf = this.uploadU32(targets); // a target of -1 uploads as 0xffffffff (ignore)
     const divBuf = this.uploadF32([kept > 0 ? kept : 1]); // mean over kept rows (== T unmasked)
+    const weightBuf = weights === undefined ? null : this.uploadF32(weights);
     // probs holds unnormalized exp(z-max); rowInv holds each row's 1/Σ, which
     // the backward applies (srcCeFwd).
     const probs = this.acquireTransient(T * V * 4);
@@ -1423,20 +1454,80 @@ export class WebGPUBackend implements OpsBackend {
       gRows.x,
       gRows.y,
     );
-    this.dispatch(srcCeReduce(T), [perRow, divBuf, eo.data], 1);
+    if (weightBuf) this.dispatch(srcCeReduceWeighted(T), [perRow, weightBuf, eo.data], 1);
+    else this.dispatch(srcCeReduce(T), [perRow, divBuf, eo.data], 1);
     loss._backward = () => {
       // backward(loss, seed) already wrote the seed into the HOST grad array;
       // push it into the GPU-side loss grad after the grad clears are flushed.
       this.ensureBackwardBegun();
       this.curLabel = "crossEntropy";
       this.queue.writeBuffer(eo.grad, 0, loss.grad);
-      this.dispatch(
-        srcCeBwd(T, V),
-        [probs, tgtBuf, eo.grad, divBuf, el.grad, rowInv],
-        ceilDiv(T * V, 256),
-      );
+      if (weightBuf) {
+        this.dispatch(
+          srcCeBwdWeighted(T, V),
+          [probs, tgtBuf, eo.grad, weightBuf, el.grad, rowInv],
+          ceilDiv(T * V, 256),
+        );
+      } else {
+        this.dispatch(
+          srcCeBwd(T, V),
+          [probs, tgtBuf, eo.grad, divBuf, el.grad, rowInv],
+          ceilDiv(T * V, 256),
+        );
+      }
     };
     return loss;
+  }
+
+  /** Forward-only per-row log probabilities for the GRPO parity check. */
+  tokenLogProbs(logits: Tensor, targets: number[]): Tensor {
+    this.beginForwardOp();
+    this.curLabel = "tokenLogProbs";
+    const [T, V] = logits.shape;
+    const el = this.entryFor(logits);
+    const tgtBuf = this.uploadU32(targets);
+    const { t: out, e: eo } = this.makeOut([T], []);
+    const gRows = gridRows(T);
+    this.dispatch(srcCeLogProbs(T, V), [el.data, tgtBuf, eo.data], gRows.x, gRows.y);
+    return out;
+  }
+
+  /** Chunked-readout form of tokenLogProbs. */
+  fusedTokenLogProbs(
+    hidden: Tensor,
+    w: Tensor,
+    targets: number[],
+    chunk: number,
+  ): Tensor {
+    this.beginForwardOp();
+    this.curLabel = "fusedTokenLogProbs";
+    const [T, H] = hidden.shape;
+    const [V] = w.shape;
+    const eh = this.entryFor(hidden);
+    const ew = this.entryFor(w);
+    const tgtBuf = this.uploadU32(targets);
+    const mxBuf = this.uploadF32(new Array(T).fill(-3.0e38));
+    const sumBuf = this.uploadF32(new Array(T).fill(0));
+    const tlBuf = this.acquireTransient(T * 4);
+    const chunkBuf = this.acquireTransient(T * Math.min(chunk, V) * 4);
+    const spans: { v0: number; vc: number }[] = [];
+    for (let v0 = 0; v0 < V; v0 += chunk) spans.push({ v0, vc: Math.min(chunk, V - v0) });
+    for (const { v0, vc } of spans) {
+      this.gemm("NT", false, T, vc, H, eh.data, ew.data, chunkBuf, v0);
+      this.dispatch(
+        srcCeChunkStats(T, vc, v0),
+        [chunkBuf, tgtBuf, mxBuf, sumBuf, tlBuf],
+        gridRows(T).x,
+        gridRows(T).y,
+      );
+    }
+    const { t: out, e: eo } = this.makeOut([T], []);
+    this.dispatch(
+      srcCeLogProbsFromStats(T),
+      [mxBuf, sumBuf, tlBuf, tgtBuf, eo.data],
+      ceilDiv(T, 256),
+    );
+    return out;
   }
 
   softCrossEntropy(
@@ -1592,6 +1683,29 @@ export class WebGPUBackend implements OpsBackend {
    */
   writeStateBuffer(buf: GpuBuffer, values: Float32Array) {
     this.queue.writeBuffer(buf, 0, values);
+  }
+
+  /**
+   * Read one tensor's device data without a full sync(). This is for a
+   * mid-graph value such as GRPO's per-token log-probs: the graph, its
+   * transients, touchedExternals and pending gradient clears all stay live for
+   * the backward that follows. The returned array is a snapshot; t.data is not
+   * changed. A tensor that was never materialized is already host-authoritative.
+   */
+  async readValues(t: Tensor): Promise<Float32Array> {
+    const e = this.entries.get(t);
+    if (!e) return new Float32Array(t.data);
+    this.endPass();
+    if (!this.enc) this.enc = this.device.createCommandEncoder();
+    const stage = this.copyToStaging(e.data, t.size * 4);
+    this.submit();
+    await stage.mapAsync(MAP_MODE_READ);
+    const out = new Float32Array(t.size);
+    out.set(new Float32Array(stage.getMappedRange(), 0, t.size));
+    stage.unmap();
+    stage.destroy();
+    if (this.deviceError) throw new Error(this.deviceError);
+    return out;
   }
 
   /**

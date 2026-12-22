@@ -42,6 +42,7 @@ import {
   smoothingPosition,
   stepCheckpointPath,
   stepFromCheckpointPath,
+  stepStats,
   stepTimes,
   timeAnchors,
   wsdPhases,
@@ -52,7 +53,7 @@ import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema as cliSchema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
 import { stepCheckpointPath as engineStepPath } from "../src/commands/pretrain.ts";
-import { formatCkptLine, formatStepLine } from "../src/train/progress.ts";
+import { formatCkptLine, formatStepLine, parseStepLine } from "../src/train/progress.ts";
 import { decideRunVerdict, type RunRecord } from "../src/train/run-record.ts";
 import { wsdSchedule } from "../src/train/schedule.ts";
 
@@ -832,6 +833,45 @@ console.log("\n=== loss chart controls ===");
       [30, true, true],
     ]),
     JSON.stringify(donePlain),
+  );
+}
+
+console.log("\n=== the run page's step stats ===");
+{
+  const mem = { pool: 6_000_000, state: 2_400_000, total: 8_400_000 };
+  const old = parseStepLine(formatStepLine(120, 3.25, 0.25, 480, 3600))!;
+  const now = parseStepLine(
+    formatStepLine(120, 3.25, 0.25, 480, 3600, { tokPerSec: 4096, gradNorm: 0.8123, mem }),
+  )!;
+  const off = parseStepLine(
+    formatStepLine(120, 3.25, 0.25, 480, 3600, { tokPerSec: 4096, gradNorm: null, mem }),
+  )!;
+  check(
+    "a line from before #147 shows step, loss, rate and time left only",
+    same(stepStats(old, 1000), [
+      ["step", "120 of 1000"],
+      ["loss", "3.2500"],
+      ["rate", "0.250 steps/s"],
+      ["time left", "0:01:00:00"],
+    ]),
+    JSON.stringify(stepStats(old, 1000)),
+  );
+  check(
+    "a line with the run fields adds tokens/s, the aux grad norm and GPU memory",
+    same(stepStats(now, null).slice(3), [
+      ["time left", "0:01:00:00"],
+      ["tokens/s", "4,096"],
+      ["aux grad norm", "0.8123"],
+      ["GPU memory", "8 MB"],
+    ]) && same(stepStats(now, null)[0], ["step", "120"]),
+    JSON.stringify(stepStats(now, null)),
+  );
+  check(
+    "with the clip off the grad norm says so instead of a number",
+    same(stepStats(off, null).find(([k]) => k === "aux grad norm"), [
+      "aux grad norm",
+      "not computed (clip off)",
+    ]),
   );
 }
 
