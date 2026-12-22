@@ -273,6 +273,13 @@ export interface TokenFileId {
    * `.id` stayed, or an `.id` moved beside a different file.
    */
   bytes: number;
+  /**
+   * Which half of a `--holdout` split this file is, absent for an unsplit
+   * stream. The stamp is otherwise identical before and after a split, so
+   * without this a reader could not tell a truncated train part from the whole
+   * corpus.
+   */
+  split?: "train" | "holdout";
 }
 
 export type TokenIdVerdict =
@@ -297,12 +304,14 @@ export async function stampTokenFile(
   tokenizerData: unknown,
   vocabSize: number,
   bytesPerToken: 2 | 4,
+  split?: TokenFileId["split"],
 ): Promise<void> {
   const id: TokenFileId = {
     tokenizer: await tokenizerFingerprint(tokenizerData),
     vocabSize,
     bytesPerToken,
     bytes: await fileSize(tokensPath),
+    ...(split ? { split } : {}),
   };
   await writeFileBytes(tokenIdPath(tokensPath), new TextEncoder().encode(JSON.stringify(id)));
 }
@@ -421,6 +430,30 @@ export function holdoutPath(tokensPath: string): string {
   return `${tokensPath.replace(/\.tokens$/, "")}.holdout.tokens`;
 }
 
+/**
+ * Remove the held-out file split from `tokensPath`, with its stamp. Call before
+ * rewriting `tokensPath` without a split: the old held-out tokens are then the
+ * tail of the new training stream, and their stamp, which only names the
+ * tokenizer, would still pass, so `eval-loss` would report the optimistic
+ * number the split exists to avoid.
+ */
+export async function dropHoldout(tokensPath: string): Promise<void> {
+  await removeIfPresent(tokenIdPath(holdoutPath(tokensPath)));
+  await removeIfPresent(holdoutPath(tokensPath));
+}
+
+/** The split a token file's stamp records, or null for an unsplit, unstamped or unreadable one. */
+export async function tokenFileSplit(tokensPath: string): Promise<TokenFileId["split"] | null> {
+  const raw = await readFileTextIfPresent(tokenIdPath(tokensPath));
+  if (raw === null) return null;
+  try {
+    const id = JSON.parse(raw) as Partial<TokenFileId> | null;
+    return id?.split === "train" || id?.split === "holdout" ? id.split : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface HoldoutSplit {
   /** Tokens left in the train file. */
   train: number;
@@ -498,7 +531,7 @@ export async function splitHoldout(
     src.close();
   }
   await truncateFile(tokensPath, cut * bpt);
-  await stampTokenFile(tokensPath, tokenizerData, vocabSize, bpt);
-  await stampTokenFile(heldPath, tokenizerData, vocabSize, bpt);
+  await stampTokenFile(tokensPath, tokenizerData, vocabSize, bpt, "train");
+  await stampTokenFile(heldPath, tokenizerData, vocabSize, bpt, "holdout");
   return { train: cut, holdout: total - cut, atBoundary };
 }

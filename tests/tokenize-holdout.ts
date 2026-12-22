@@ -155,6 +155,27 @@ try {
     `tokenize must print the train part's count:\n${res.out}`,
   );
 
+  // A plain re-run writes the whole stream again, so the old held-out file is now
+  // the tail of the training file. It must not survive to be scored.
+  const again = await run([
+    "tokenize",
+    "--text",
+    textPath,
+    "--out",
+    split,
+    "--tokenizer",
+    basePath,
+  ]);
+  ok(again.code === 0, `plain tokenize after a split failed: ${again.err || again.out}`);
+  ok(
+    !existsSync(heldPath) && !existsSync(`${heldPath}.id`),
+    "a plain tokenize must remove the held-out file it no longer matches",
+  );
+  ok(
+    (await ids(trainPath, bpt)).length === all.length,
+    "a plain tokenize after a split writes the whole stream",
+  );
+
   // 3. Out-of-range values are usage errors, refused before any file is written.
   for (const bad of ["100", "-1", "150"]) {
     const prefix = join(dir, `bad${bad}`);
@@ -243,6 +264,38 @@ try {
       const v = await checkTokenFileId(f, tok.export(), tok.vocabSize, pb);
       ok(v.status === "ok", `${f} must carry a valid stamp: ${JSON.stringify(v)}`);
     }
+
+    // A plain run after the split must train on the whole corpus, not reuse the
+    // truncated stream, and the held-out file it would now overlap must go.
+    const plain = await run(pre.slice(0, -2));
+    ok(plain.err.includes("--lora-rank needs --resume"), `plain rerun: ${plain.err}`);
+    ok(
+      !existsSync(`${stem}.holdout.tokens`) && !existsSync(`${stem}.holdout.tokens.id`),
+      "a plain pretrain after a split must remove the held-out file",
+    );
+    const full = await ids(`${stem}.tokens`, pb);
+    ok(
+      full.length === ptrain.length + pheld.length,
+      `a plain pretrain after a split must rebuild the whole stream: ${full.length} vs ` +
+        `${ptrain.length} + ${pheld.length}`,
+    );
+
+    // The same through the multi-part rebuild, which publishes by rename.
+    const raw2 = join(dir, "raw2.txt");
+    await writeFile(raw2, docs.slice(0, 20).join("<|endoftext|>"));
+    const parts = [...pre];
+    parts[parts.indexOf("--data") + 1] = `${rawText},${raw2}`;
+    const splitParts = await run(parts);
+    ok(
+      splitParts.err.includes("--lora-rank needs --resume") &&
+        existsSync(`${stem}.holdout.tokens`),
+      `multi-part --holdout must split: ${splitParts.err}`,
+    );
+    await run(parts.slice(0, -2));
+    ok(
+      !existsSync(`${stem}.holdout.tokens`) && !existsSync(`${stem}.holdout.tokens.id`),
+      "a plain multi-part pretrain after a split must remove the held-out file",
+    );
   }
 
   console.log("tokenize-holdout: all assertions passed");

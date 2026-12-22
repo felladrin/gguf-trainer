@@ -31,6 +31,7 @@ import type { TokenizerData } from "../tokenizer/bpe.ts";
 import { readFileText, writeFileBytes } from "../io.ts";
 import {
   diskTokenSource,
+  dropHoldout,
   holdoutPath,
   openTokenFile,
   splitHoldout,
@@ -136,6 +137,9 @@ async function run(v: Values) {
   const tokensPath = `${outPrefix}.tokens`;
   // openTokenFile drops any stale stamp first: a stamp must never describe a
   // file it did not see, including a run that dies before reaching the stamp below.
+  // A held-out file from an earlier split would overlap this new stream; a split
+  // below writes a fresh one.
+  await dropHoldout(tokensPath);
   const out = await openTokenFile(tokensPath, bpt);
   let totalTokens = 0, totalChars = 0, totalDocs = 0;
   const probes: { offset: number; ids: number[] }[] = [];
@@ -220,7 +224,9 @@ later. Raw-text pretrain reserves CURRICULUM_SPECIALS inline when it trains a ne
 --holdout P moves the last P percent of the stream (a percent, unlike eval-loss's
 --holdout fraction) into <out>.holdout.tokens, stamped like the train file. The cut moves
 back to a document boundary when one is near. Score it with eval-loss --holdout 1: the
-tail of the training file itself is text the run has seen.
+tail of the training file itself is text the run has seen. A run without --holdout removes
+an older <out>.holdout.tokens, which would overlap the new stream. The split does no dedup:
+remove repeated documents from the text first.
 
 --text accepts several comma-separated part files. Each part must stay under ~480 MB (V8
 caps a single string), but the token output is streamed, so the corpus itself can be

@@ -56,12 +56,14 @@ import {
   assertCorpusFitsVocab,
   checkTokenFileId,
   diskTokenSource,
+  dropHoldout,
   holdoutPath,
   idArrayFor,
   openTokenFile,
   splitHoldout,
   stampTokenFile,
   tokenBytes,
+  tokenFileSplit,
   tokenIdPath,
 } from "../data/tokens.ts";
 import type { IdArray } from "../data/tokens.ts";
@@ -459,9 +461,13 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       tok = await sharedTokenizer(tokenizerPath, firstCorpus);
     }
     const bpt = tokenBytes(tok.vocabSize);
-    // A split always rebuilds: the stamp does not record one, so an unsplit
-    // .tokens reused here would train on the tokens meant to be held out.
-    if (!multipleParts && holdout === 0 && await fileExists(tokensPath)) {
+    // A split always rebuilds, so an unsplit .tokens is never reused as a train
+    // part. A plain run never reuses a train part either: its stamp records the
+    // split, and it holds less than the corpus asked for.
+    if (
+      !multipleParts && holdout === 0 && await fileExists(tokensPath) &&
+      (await tokenFileSplit(tokensPath)) !== "train"
+    ) {
       // The reuse this guards. sharedTokenizer retrains the vocab whenever the
       // json is missing, so deleting it, or changing VOCAB, leaves a .tokens
       // built from a vocab that no longer exists. Every id in it is legal, so
@@ -472,6 +478,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       // A stamp identifies the tokenizer, not the list of raw parts. Rebuild a
       // multi-part stream so changing parts cannot reuse an older token file.
       const writePath = multipleParts ? `${tokensPath}.part` : tokensPath;
+      // An older held-out file overlaps the stream published here; a split
+      // below writes a fresh one.
+      if (!multipleParts) await dropHoldout(tokensPath);
       const out = await openTokenFile(writePath, bpt);
       try {
         try {
@@ -488,6 +497,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         if (multipleParts) {
           // Invalidate the old stamp before publishing the new token stream.
           await removeIfPresent(tokenIdPath(tokensPath));
+          await dropHoldout(tokensPath);
           renameSync(writePath, tokensPath);
         }
       } catch (e) {
