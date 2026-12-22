@@ -26,7 +26,7 @@ jobs:
       # @types/bun in package.json describes.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Check formatting
@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
       # The runtime and development packages Electrobun's Linux docs list: GTK 3,
       # WebKitGTK 4.1, Ayatana AppIndicator and librsvg (docs, "Linux Runtime
       # Packages"), and the build packages its README names for Ubuntu.
