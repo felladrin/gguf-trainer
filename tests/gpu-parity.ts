@@ -26,6 +26,7 @@ import {
   crossEntropy,
   embedding,
   fusedCrossEntropy,
+  fusedTokenLogProbs,
   gelu,
   linear,
   mul,
@@ -39,6 +40,7 @@ import {
   silu,
   softCrossEntropy,
   Tensor,
+  tokenLogProbs,
 } from "../src/model/autograd.ts";
 import { gemma3Config, Gemma3Model } from "../src/arch/gemma3.ts";
 import { getArch } from "../src/model/registry.ts";
@@ -109,6 +111,28 @@ function compare(
   }
   void worst;
   return true;
+}
+
+/** Forward-only parity for ops such as tokenLogProbs, which have no backward. */
+async function forwardCase(
+  gpu: WebGPUBackend,
+  name: string,
+  fwd: () => Tensor,
+  tol: typeof FWD = FWD,
+) {
+  const refOut = fwd();
+  const refData = refOut.data.slice();
+  gpu.install();
+  let ok = true;
+  try {
+    const gpuOut = fwd();
+    await gpu.sync([gpuOut]);
+    ok = compare(`${name}.out`, gpuOut.data, refData, tol) && ok;
+  } finally {
+    gpu.uninstall();
+  }
+  if (!ok) failures++;
+  console.log(`  ${ok ? "ok " : "FAIL"} ${name}`);
 }
 
 /** Reference pass, then the same call on the GPU, then element compare. */
@@ -189,7 +213,7 @@ async function profilerSmoke(gpu: WebGPUBackend) {
  * split and a single chunk wider than the vocab; the offset GEMM variants are
  * only exercised when there is more than one chunk. Row 1 is ignore-index.
  */
-async function fusedCeParity(gpu: WebGPUBackend) {
+async function fusedCeParity(gpu: WebGPUBackend, weighted = false) {
   // The last shape is the one that exercises the offset GEMM the way a real run
   // does. Below it every span sits inside a single 64x64 block with a K loop of
   // one BK=16 step, so `blockRow`, `blockCol` and the K stride are all pinned at
@@ -206,14 +230,17 @@ async function fusedCeParity(gpu: WebGPUBackend) {
       return { h: randTensor([T, H], r), w: randTensor([V, H], r) };
     };
     const c = mk();
-    const refLoss = crossEntropy(linear(c.h, c.w), targets);
+    const weights = weighted
+      ? Array.from({ length: T }, (_, i) => (i === 1 ? 0 : i % 2 === 0 ? 0.75 : -1.5))
+      : undefined;
+    const refLoss = crossEntropy(linear(c.h, c.w), targets, weights);
     backward(refLoss, 1);
 
     const g = mk();
     gpu.install();
     let ok = true;
     try {
-      const loss = fusedCrossEntropy(g.h, g.w, targets, chunk);
+      const loss = fusedCrossEntropy(g.h, g.w, targets, chunk, weights);
       backward(loss, 1);
       await gpu.sync([loss]);
       const dl = Math.abs(loss.data[0] - refLoss.data[0]);
@@ -228,7 +255,8 @@ async function fusedCeParity(gpu: WebGPUBackend) {
     }
     if (!ok) failures++;
     console.log(
-      `  ${ok ? "ok " : "FAIL"} fused chunked CE vs dense (T=${T} V=${V} chunk=${chunk})`,
+      `  ${ok ? "ok " : "FAIL"} fused chunked CE vs dense${weighted ? " weighted" : ""} ` +
+        `(T=${T} V=${V} chunk=${chunk})`,
     );
   }
 }
@@ -712,6 +740,7 @@ async function main() {
   await targetRangeGate(gpu);
   await allIgnoredGate(gpu);
   await fusedCeParity(gpu);
+  await fusedCeParity(gpu, true);
   await recomputeModelParity(gpu);
   await loraModelParity(gpu);
   await recomputeMemoryGate();
@@ -880,6 +909,57 @@ async function main() {
       [logits],
       () => crossEntropy(logits, targets),
     );
+  }
+  {
+    const T = 5, V = 17;
+    const logits = randTensor([T, V], rng);
+    const targets = [2, -1, 7, 0, 16];
+    const weights = [0.5, 99, -2, 0, 3];
+    await opCase(
+      gpu,
+      "crossEntropy (weights + ignore-index)",
+      [logits],
+      () => crossEntropy(logits, targets, weights),
+    );
+  }
+  {
+    // The wide row exercises the strided weighted backward as well as the
+    // workgroup reduction, not just the small single-pass case above.
+    const T = 3, V = 1000;
+    const logits = randTensor([T, V], rng);
+    const targets = [617, -1, 999];
+    const weights = [1, 50, -0.5];
+    await opCase(
+      gpu,
+      "crossEntropy (weights, V > workgroup)",
+      [logits],
+      () => crossEntropy(logits, targets, weights),
+    );
+  }
+  {
+    const T = 5, V = 17;
+    const logits = randTensor([T, V], rng);
+    const targets = [2, -1, 7, 0, 16];
+    await forwardCase(gpu, "tokenLogProbs", () => tokenLogProbs(logits, targets));
+  }
+  {
+    const T = 3, V = 1000;
+    const logits = randTensor([T, V], rng);
+    const targets = [617, -1, 999];
+    await forwardCase(gpu, "tokenLogProbs (V > workgroup)", () => tokenLogProbs(logits, targets));
+  }
+  {
+    const T = 4, H = 3, V = 9;
+    const targets = [2, -1, 5, 0];
+    for (const chunk of [4, 3, 20]) {
+      const hidden = randTensor([T, H], rng);
+      const w = randTensor([V, H], rng);
+      await forwardCase(
+        gpu,
+        `fusedTokenLogProbs(chunk=${chunk})`,
+        () => fusedTokenLogProbs(hidden, w, targets, chunk),
+      );
+    }
   }
   {
     // Soft-target CE (Phase B KL anchor): normalized row, truncated top-k row

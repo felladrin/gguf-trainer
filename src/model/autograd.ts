@@ -131,7 +131,7 @@ export interface OpsBackend {
    * loss denominator, so both implementations need the number, and a guard that
    * lives under a dispatch has to be repeated in each one.
    */
-  crossEntropy(logits: Tensor, targets: number[], kept: number): Tensor;
+  crossEntropy(logits: Tensor, targets: number[], kept: number, weights?: number[]): Tensor;
   /** Same as `crossEntropy`: validated above the dispatch, `kept` passed down. */
   fusedCrossEntropy(
     hidden: Tensor,
@@ -139,7 +139,12 @@ export interface OpsBackend {
     targets: number[],
     chunk: number,
     kept: number,
+    weights?: number[],
   ): Tensor;
+  /** Per-row log probabilities, forward-only, for the GRPO rollout parity check. */
+  tokenLogProbs(logits: Tensor, targets: number[]): Tensor;
+  /** Chunked readout form of `tokenLogProbs`. */
+  fusedTokenLogProbs(hidden: Tensor, w: Tensor, targets: number[], chunk: number): Tensor;
   /** Same again: `keptTeacherRows` validates and counts above the dispatch. */
   softCrossEntropy(
     logits: Tensor,
@@ -990,8 +995,23 @@ export function keptRowsInVocab(targets: number[], T: number, V: number, where: 
   return kept;
 }
 
+/** Validate per-row loss weights above the backend dispatch. */
+function validateLossWeights(weights: number[] | undefined, T: number, where: string): void {
+  if (weights === undefined) return;
+  if (weights.length !== T) {
+    throw new Error(
+      `${where}: ${weights.length} weights for ${T} logit rows. There must be one weight per row.`,
+    );
+  }
+  for (let t = 0; t < T; t++) {
+    if (typeof weights[t] !== "number" || !Number.isFinite(weights[t])) {
+      throw new Error(`${where}: weight ${weights[t]} at position ${t} is not finite`);
+    }
+  }
+}
+
 /** Softmax cross-entropy over logits:[T,V] vs integer targets:[T]. Returns scalar. */
-export function crossEntropy(logits: Tensor, targets: number[]): Tensor {
+export function crossEntropy(logits: Tensor, targets: number[], weights?: number[]): Tensor {
   assertMatrix(logits, "logits", "crossEntropy");
   const [T, V] = logits.shape;
   // Above the dispatch, like every id and shape validator in this file. It
@@ -1002,7 +1022,9 @@ export function crossEntropy(logits: Tensor, targets: number[]): Tensor {
   // under a dispatch has to be repeated in every implementation, and the one
   // nobody remembers is the one that ships unvalidated.
   const kept = keptRowsInVocab(targets, T, V, "crossEntropy");
-  if (opsBackend) return opsBackend.crossEntropy(logits, targets, kept);
+  validateLossWeights(weights, T, "crossEntropy");
+  const weighted = weights !== undefined;
+  if (opsBackend) return opsBackend.crossEntropy(logits, targets, kept, weights);
   const loss = Tensor.zeros([1]);
   const probs = new Float32Array(T * V);
   // A target < 0 marks an ignored position (e.g. prompt tokens under
@@ -1029,16 +1051,20 @@ export function crossEntropy(logits: Tensor, targets: number[]): Tensor {
       // 30 reported 27.54 against an exact 30, and a gap of 90 still reported
       // 27.63. The GPU kernel and `fusedCrossEntropy` were already computing it
       // this way, so the reference was the odd one out.
-      total += Math.log(sum) + maxL - logits.data[b + targets[t]];
+      const nll = Math.log(sum) + maxL - logits.data[b + targets[t]];
+      total += weighted ? weights![t] * nll : nll;
     }
   }
-  const denom = kept > 0 ? kept : 1;
-  loss.data[0] = total / denom;
+  // With weights the policy loss is a sum, not a mean: its denominator is the
+  // constant in the caller's objective. Without weights keep the historical
+  // mean over kept rows.
+  const denom = !weighted && kept > 0 ? kept : 1;
+  loss.data[0] = weighted ? total : total / denom;
   loss._prev = [logits];
   loss._backward = () => {
-    const scale = loss.grad[0] / denom;
     for (let t = 0; t < T; t++) {
       if (targets[t] < 0) continue; // ignored position: no gradient
+      const scale = loss.grad[0] * (weighted ? weights![t] : 1 / denom);
       const b = t * V;
       for (let v = 0; v < V; v++) {
         logits.grad[b + v] += scale * (probs[b + v] - (v === targets[t] ? 1 : 0));
@@ -1067,6 +1093,7 @@ export function fusedCrossEntropy(
   w: Tensor,
   targets: number[],
   chunk: number,
+  weights?: number[],
 ): Tensor {
   // Validated ABOVE the backend dispatch, or these run on the reference only
   // and every real run installs the GPU backend first.
@@ -1092,7 +1119,11 @@ export function fusedCrossEntropy(
   // after: an out-of-range target never falls inside any span, so `tgtLogit`
   // would stay 0 and the loss would be quietly wrong rather than NaN.
   const kept = keptRowsInVocab(targets, T, V, "fusedCrossEntropy");
-  if (opsBackend) return opsBackend.fusedCrossEntropy(hidden, w, targets, chunk, kept);
+  validateLossWeights(weights, T, "fusedCrossEntropy");
+  const weighted = weights !== undefined;
+  if (opsBackend) {
+    return opsBackend.fusedCrossEntropy(hidden, w, targets, chunk, kept, weights);
+  }
   const loss = Tensor.zeros([1]);
 
   // Online softmax over the chunked vocab: a chunk whose maximum beats the
@@ -1126,17 +1157,18 @@ export function fusedCrossEntropy(
   let total = 0;
   for (let t = 0; t < T; t++) {
     if (targets[t] < 0) continue; // ignored position: no loss, no gradient
-    total += Math.log(rowSum[t]) + rowMax[t] - tgtLogit[t];
+    const nll = Math.log(rowSum[t]) + rowMax[t] - tgtLogit[t];
+    total += weighted ? weights![t] * nll : nll;
   }
-  const denom = kept > 0 ? kept : 1;
-  loss.data[0] = total / denom;
+  const denom = !weighted && kept > 0 ? kept : 1;
+  loss.data[0] = weighted ? total : total / denom;
   loss._prev = [hidden, w];
   loss._backward = () => {
-    const scale = loss.grad[0] / denom;
     for (let v0 = 0; v0 < V; v0 += chunk) {
       const v1 = Math.min(v0 + chunk, V);
       for (let t = 0; t < T; t++) {
         if (targets[t] < 0) continue;
+        const scale = loss.grad[0] * (weighted ? weights![t] : 1 / denom);
         for (let v = v0; v < v1; v++) {
           const p = Math.exp(dot(t, v) - rowMax[t]) / rowSum[t];
           const d = scale * (p - (v === targets[t] ? 1 : 0));
@@ -1149,6 +1181,88 @@ export function fusedCrossEntropy(
     }
   };
   return loss;
+}
+
+/**
+ * Log probability of each target row, as a [T] tensor. This is the forward-only
+ * counterpart of crossEntropy for GRPO's rollout parity check: ignored rows are
+ * zero, and a kept row is -nll_t = log p_t. It deliberately has no backward:
+ * the caller reads these values, detaches them, and builds a separate weighted
+ * loss for the training graph.
+ */
+export function tokenLogProbs(logits: Tensor, targets: number[]): Tensor {
+  assertMatrix(logits, "logits", "tokenLogProbs");
+  const [T, V] = logits.shape;
+  keptRowsInVocab(targets, T, V, "tokenLogProbs");
+  if (opsBackend) return opsBackend.tokenLogProbs(logits, targets);
+  const out = Tensor.zeros([T]);
+  for (let t = 0; t < T; t++) {
+    const target = targets[t];
+    if (target < 0) continue;
+    const b = t * V;
+    let maxL = -Infinity;
+    for (let v = 0; v < V; v++) if (logits.data[b + v] > maxL) maxL = logits.data[b + v];
+    let sum = 0;
+    for (let v = 0; v < V; v++) sum += Math.exp(logits.data[b + v] - maxL);
+    out.data[t] = -(Math.log(sum) + maxL - logits.data[b + target]);
+  }
+  return out;
+}
+
+/** Chunked-readout form of tokenLogProbs, with the same streaming statistics
+ * as fusedCrossEntropy. */
+export function fusedTokenLogProbs(
+  hidden: Tensor,
+  w: Tensor,
+  targets: number[],
+  chunk: number,
+): Tensor {
+  assertMatrix(hidden, "hidden", "fusedTokenLogProbs");
+  assertMatrix(w, "w", "fusedTokenLogProbs");
+  const [T, H] = hidden.shape;
+  const [V, H2] = w.shape;
+  if (H !== H2) throw new Error(`fusedTokenLogProbs dim mismatch ${H} vs ${H2}`);
+  if (chunk <= 0) throw new Error(`fusedTokenLogProbs chunk must be positive, got ${chunk}`);
+  if (loraAdapters.has(w)) {
+    throw new Error(
+      "fusedTokenLogProbs: the readout weight carries a LoRA adapter, which this " +
+        "path cannot apply. Put the readout in the aux param group, or use --loss-chunk 0.",
+    );
+  }
+  keptRowsInVocab(targets, T, V, "fusedTokenLogProbs");
+  if (opsBackend) return opsBackend.fusedTokenLogProbs(hidden, w, targets, chunk);
+
+  const out = Tensor.zeros([T]);
+  const rowMax = new Float32Array(T).fill(-Infinity);
+  const rowSum = new Float32Array(T);
+  const tgtLogit = new Float32Array(T);
+  const dot = (t: number, v: number) => {
+    let acc = 0;
+    for (let i = 0; i < H; i++) acc += hidden.data[t * H + i] * w.data[v * H + i];
+    return acc;
+  };
+  for (let v0 = 0; v0 < V; v0 += chunk) {
+    const v1 = Math.min(v0 + chunk, V);
+    for (let t = 0; t < T; t++) {
+      let chunkMax = -Infinity;
+      for (let v = v0; v < v1; v++) {
+        const z = dot(t, v);
+        if (z > chunkMax) chunkMax = z;
+      }
+      const mNew = Math.max(rowMax[t], chunkMax);
+      let sum = 0;
+      for (let v = v0; v < v1; v++) sum += Math.exp(dot(t, v) - mNew);
+      rowSum[t] = rowSum[t] * Math.exp(rowMax[t] - mNew) + sum;
+      rowMax[t] = mNew;
+      const target = targets[t];
+      if (target >= v0 && target < v1) tgtLogit[t] = dot(t, target);
+    }
+  }
+  for (let t = 0; t < T; t++) {
+    if (targets[t] < 0) continue;
+    out.data[t] = -(Math.log(rowSum[t]) + rowMax[t] - tgtLogit[t]);
+  }
+  return out;
 }
 
 /**

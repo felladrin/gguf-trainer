@@ -133,6 +133,45 @@ export function parseCkptLine(line: string): CkptLine | null {
   };
 }
 
+/** One GRPO update's measurements, in the same line-oriented contract style. */
+export interface GrpoLine {
+  update: number;
+  rewardMean: number;
+  rewardStd: number;
+  equalFraction: number;
+  meanCompletionLength: number;
+  gradNorm: number;
+  parityMean: number;
+  parityP95: number;
+  seconds: number;
+}
+
+export function formatGrpoLine(c: GrpoLine): string {
+  return `  grpo @ ${c.update}  reward ${c.rewardMean.toFixed(4)} std ${c.rewardStd.toFixed(4)} ` +
+    `equal ${c.equalFraction.toFixed(3)} len ${c.meanCompletionLength.toFixed(1)} ` +
+    `grad ${c.gradNorm.toFixed(4)} parity ${c.parityMean.toFixed(4)}/${c.parityP95.toFixed(4)}  ` +
+    `${c.seconds.toFixed(1)}s`;
+}
+
+const GRPO_RE =
+  /^ {2}grpo @ (\d+) {2}reward (\S+) std (\S+) equal (\S+) len (\S+) grad (\S+) parity (\S+)\/(\S+) {2}(\S+)s$/;
+
+export function parseGrpoLine(line: string): GrpoLine | null {
+  const m = GRPO_RE.exec(line);
+  if (!m) return null;
+  return {
+    update: Number(m[1]),
+    rewardMean: Number(m[2]),
+    rewardStd: Number(m[3]),
+    equalFraction: Number(m[4]),
+    meanCompletionLength: Number(m[5]),
+    gradNorm: Number(m[6]),
+    parityMean: Number(m[7]),
+    parityP95: Number(m[8]),
+    seconds: Number(m[9]),
+  };
+}
+
 /**
  * The first word of the line `pretrain` and `finetune` print when SIGINT asks
  * them to stop: the run is now saving a checkpoint and will exit by itself.
