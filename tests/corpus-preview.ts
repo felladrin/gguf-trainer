@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 import { stampTokenFile, tokenBytes, writeTokenFile } from "../src/data/tokens.ts";
-import { textSamples } from "../src/commands/preview.ts";
+import { textSamples, tokenSamples } from "../src/commands/preview.ts";
 
 function ok(cond: boolean, msg: string): void {
   if (!cond) throw new Error(msg);
@@ -83,6 +83,19 @@ try {
   const whole = await textSamples([long], 3);
   ok(whole.length === 1 && !whole[0].partial, "a file read to its end is not partial");
 
+  // One document is held to `cap` characters, and the scan goes on to the next
+  // one, so a single huge document cannot fill memory with text nobody sees.
+  const huge = join(dir, "huge.txt");
+  await writeFile(huge, "x".repeat(5000) + "<|endoftext|>after the huge one");
+  const held = await textSamples([huge], 2, undefined, 100);
+  ok(
+    held.length === 2 && held[0].text.length === 100 && held[0].partial &&
+      held[1].text === "after the huge one" && !held[1].partial,
+    `a text sample must stop at the cap and the next one still be found: ${
+      JSON.stringify(held.map((h) => [h.text.length, h.partial, h.text.slice(0, 20)]))
+    }`,
+  );
+
   // 4. A .tokens file decodes through the tokenizer beside it, to the exact text.
   const tok = new BPETokenizer();
   tok.train(docs.join(" "), 300);
@@ -131,6 +144,8 @@ try {
   await writeTokenFile(chatPath, chatIds, cbpt);
   await stampTokenFile(chatPath, chat.export(), chat.vocabSize, cbpt);
   await writeFile(join(dir, "chat.tokenizer.json"), JSON.stringify(chat.export()));
+  // chat-corpus writes the mask; it is what marks the file as a chat corpus.
+  await writeFile(join(dir, "chat.mask"), new Uint8Array(chatIds.length));
   const c = await run(["preview", "--data", chatPath, "--samples", "1"]);
   ok(c.code === 0, `preview of a chat .tokens file failed: ${c.err || c.out}`);
   ok(
@@ -140,6 +155,37 @@ try {
     `a chat sample must be the whole conversation with its control tokens:\n${c.out}`,
   );
   ok(c.out.includes("split on <|endoftext|>"), "the preview must say where samples split");
+
+  // The same chat tokenizer used by `tokenize` (continuing a chat model, or a
+  // foreign base whose EOS is <|im_end|>): documents end at EOS, there is no
+  // mask, and <|endoftext|> in the vocab must not merge them into one sample.
+  const contDocs = ["Story one is short.", "Story two is short too.", "Story three ends it."];
+  const contIds: number[] = [];
+  for (const d of contDocs) contIds.push(...chat.encode(d), chat.eosId);
+  const contPath = join(dir, "cont.tokens");
+  await writeTokenFile(contPath, contIds, cbpt);
+  await stampTokenFile(contPath, chat.export(), chat.vocabSize, cbpt);
+  await writeFile(join(dir, "cont.tokenizer.json"), JSON.stringify(chat.export()));
+  const cont = await run(["preview", "--data", contPath, "--samples", "3"]);
+  ok(cont.code === 0, `preview of a tokenize file with EOS <|im_end|> failed: ${cont.err}`);
+  ok(
+    cont.out.includes("sample 3 of 3") && contDocs.every((d) => cont.out.includes(`\n${d}\n`)) &&
+      cont.out.includes("split on <|im_end|>"),
+    `a tokenize file must split at its EOS, one document per sample:\n${cont.out}`,
+  );
+
+  // One .tokens sample is held to `cap` tokens, and the scan goes on to the next.
+  const bigIds = [...Array(300).fill(chat.encode("x")[0]), chat.eosId, ...chat.encode("after")];
+  const bigPath = join(dir, "big.tokens");
+  await writeTokenFile(bigPath, bigIds, cbpt);
+  const bigHeld = await tokenSamples(bigPath, chat, chat.eosId, 2, undefined, 50);
+  ok(
+    bigHeld.length === 2 && bigHeld[0].text.length === 50 && bigHeld[0].partial &&
+      bigHeld[1].text === "after",
+    `a .tokens sample must stop at the cap and the next one still be found: ${
+      JSON.stringify(bigHeld.map((h) => [h.text.length, h.partial, h.text.slice(0, 20)]))
+    }`,
+  );
 
   // 5. A .tokens file without its tokenizer, or with another one, is refused.
   const lonely = join(dir, "lonely.tokens");
