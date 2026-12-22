@@ -10,9 +10,12 @@
 import { fmtEta } from "../src/eta.ts";
 import {
   formatCkptLine,
+  formatEvalLine,
   formatMem,
+  formatScore,
   formatStepLine,
   parseCkptLine,
+  parseEvalLine,
   parseStepLine,
 } from "../src/train/progress.ts";
 
@@ -125,6 +128,49 @@ check("parseStepLine refuses a ckpt line", parseStepLine(ckptLine) === null);
 check("parseCkptLine refuses a step line", parseCkptLine(stepLine) === null);
 check("parseStepLine refuses other output", parseStepLine("Training: 100 steps") === null);
 check("parseCkptLine refuses other output", parseCkptLine("Wrote out/base.gguf") === null);
+
+// The [eval @ N] line (issue #146): a resumed run's baseline score, in the
+// shape eval-loss prints, so the two are read the same way.
+{
+  const e = {
+    step: 2500,
+    baseline: true,
+    loss: 3.45678,
+    windows: 64,
+    seqLen: 512,
+    kind: "in-distribution tail 1.0%",
+    seed: 1234,
+    file: "out/base gguf.gguf",
+    data: "data/my data.tokens",
+    holdout: 0.01,
+    regionTokens: 300,
+  };
+  const line = formatEvalLine(e);
+  check(
+    "eval line text",
+    line ===
+      "  [eval @ 2500, baseline] val loss 3.4568  ppl 31.71  (64 x 512 tok, in-distribution " +
+        "tail 1.0%, seed 1234)  out/base gguf.gguf  data data/my data.tokens, holdout 0.01, " +
+        "region 300 tok",
+    line,
+  );
+  check("eval line parses back", same(parseEvalLine(line), { ...e, loss: 3.4568 }));
+  const plain = formatEvalLine({ ...e, baseline: false, kind: "held-out file" });
+  check(
+    "a non-baseline eval line parses back without the tag",
+    same(parseEvalLine(plain), { ...e, baseline: false, kind: "held-out file", loss: 3.4568 }),
+    plain,
+  );
+  // eval-loss's own result line, verbatim from before it shared formatScore.
+  const old = `val loss ${(3.45678).toFixed(4)}  ppl ${Math.exp(3.45678).toFixed(2)}  ` +
+    `(64 x 512 tok, in-distribution tail 1.0%, seed 1234)  base.gguf`;
+  check("formatScore is eval-loss's result line", formatScore({ ...e, file: "base.gguf" }) === old);
+  const nan = formatEvalLine({ ...e, loss: NaN });
+  check("a NaN score still parses", Number.isNaN(parseEvalLine(nan)?.loss), nan);
+  check("parseEvalLine refuses a step line", parseEvalLine(formatStepLine(1, 1, 1, 1, 1)) === null);
+  check("parseStepLine refuses an eval line", parseStepLine(line) === null);
+  check("parseCkptLine refuses an eval line", parseCkptLine(line) === null);
+}
 
 console.log(
   failures === 0 ? "\n=== progress line checks passed ===" : `\n=== ${failures} FAILURES ===`,
