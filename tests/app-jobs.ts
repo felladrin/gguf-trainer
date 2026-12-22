@@ -22,6 +22,7 @@ import {
 import { loginShellPath } from "../app/src/bun/shell-path.ts";
 import { type JobState, newJob } from "../app/src/shared/jobs.ts";
 import { checkpointPrune, resumeArgv } from "../app/src/shared/runs.ts";
+import { parseFailureTable } from "../app/src/shared/failures.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
@@ -524,6 +525,35 @@ try {
       `${reloaded.checkpoints.length} entries`,
     );
     again.runner.shutdown();
+  }
+
+  console.log("a failed run shows the failure table's row for its last error");
+  {
+    const rows = parseFailureTable(
+      fs.readFileSync(new URL("../agents.md", import.meta.url), "utf8"),
+    );
+    const { runner, spawned, job } = fakeRunner("failure-row");
+    const a = await runner.start("pretrain", ["--data", "c.tokens", "--out", "m.gguf"]);
+    spawned[0].print("=== pretrain: gemma3 -> GGUF ===");
+    spawned[0].print("error: mask data/c.mask has 1200 tokens, corpus has 1300");
+    await settle(() => false, 300);
+    check("a running run shows no failure row", runner.failure(a.id, rows) === null);
+    spawned[0].exit(1);
+    await settle(() => job(a.id).status === "failed");
+    const row = runner.failure(a.id, rows);
+    check(
+      "the failed run shows the mask row's meaning and fix, from agents.md",
+      row !== null && row.message.startsWith("`mask <path> has N tokens") &&
+        row.fix === "rebuild both together",
+      JSON.stringify(row),
+    );
+    const b = await runner.start("pretrain", ["--data", "c.tokens", "--out", "m.gguf"]);
+    spawned[1].print("error: something the table does not list");
+    await settle(() => false, 300);
+    spawned[1].exit(2);
+    await settle(() => job(b.id).status === "failed");
+    check("an unmatched failure shows no row", runner.failure(b.id, rows) === null);
+    runner.shutdown();
   }
 
   console.log("checkpoint disk scans and deletion use the CLI's real file layout");

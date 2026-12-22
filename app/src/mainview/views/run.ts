@@ -67,6 +67,8 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const chartBox = el("section", { className: "section" });
   const ckptBox = el("section", { className: "section" });
   const log = el("div", { className: "log mono", role: "log" });
+  const failureBox = el("div");
+  let shownStatus: string | null = null;
   const logState = { total: 0, loading: true };
   let chart: LossChart | null = null;
   // Points that arrive while the whole-log series loads; replayed after it, past its last step.
@@ -81,7 +83,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       actions,
       chartBox,
       ckptBox,
-      el("section", { className: "section" }, el("h2", { textContent: "Log" }), log),
+      el("section", { className: "section" }, el("h2", { textContent: "Log" }), failureBox, log),
     ),
   );
 
@@ -93,6 +95,39 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     return () => {};
   }
   const runOut = flagValue(r0.argv, "out");
+
+  /**
+   * A failed run's matching row of the agents.md failure table, above the log.
+   * No match shows nothing: the log alone, as before.
+   */
+  const renderFailure = async (r: JobState) => {
+    if (r.status !== "failed") return failureBox.replaceChildren();
+    // The table's cells mark flags and file names with backticks.
+    const inline = (text: string) =>
+      text.split("`").map((part, i) => (i % 2 ? el("code", { textContent: part }) : part));
+    try {
+      const row = await rpc.request.getRunFailure({ id });
+      failureBox.replaceChildren(...kids(
+        row && el(
+          "div",
+          { className: "callout error failure-fix" },
+          el(
+            "dl",
+            {},
+            el("dt", { textContent: "What it means" }),
+            el("dd", {}, ...inline(row.meaning)),
+            el("dt", { textContent: "Fix" }),
+            el("dd", {}, ...inline(row.fix)),
+          ),
+          el("p", { className: "note", textContent: 'From agents.md, "When something fails".' }),
+        ),
+      ));
+    } catch (e) {
+      failureBox.replaceChildren(
+        note(`The failure table could not be read: ${(e as Error).message}`, "warn"),
+      );
+    }
+  };
 
   const renderHead = (r: JobState) => {
     const step = r.lastStep;
@@ -336,6 +371,8 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   };
 
   renderHead(r0);
+  void renderFailure(r0);
+  shownStatus = r0.status;
   if (TRAINS.has(r0.command)) {
     chart = new LossChart();
     chartBox.append(el("h2", { textContent: "Loss" }), chart.element);
@@ -356,6 +393,8 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const stop = listen({
     jobUpdate: (job) => {
       if (job?.id !== id) return;
+      if (job.status !== shownStatus) void renderFailure(job);
+      shownStatus = job.status;
       renderHead(job);
       if (TRAINS.has(job.command) && job.checkpoints.length !== checkpoints.length) {
         void rpc.request.getRunSeries({ id }).then((s) => {

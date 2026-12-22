@@ -514,6 +514,12 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
   );
 
   check(
+    "a runtime failure, which cli.ts prints as `error: <command> failed: ...`, matches its row",
+    matchFailure(rows, [
+      "error: pretrain failed: GPU storage buffer of 4096.5 MiB exceeds this device's limit of 2048 MiB",
+    ])?.message.includes("GPU storage buffer") === true,
+  );
+  check(
     "an unmatched failure shows nothing",
     matchFailure(rows, ["error: something nobody wrote down"]) === null,
   );
