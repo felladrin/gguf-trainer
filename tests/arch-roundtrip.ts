@@ -24,6 +24,7 @@ import { loadModelFromGGUF } from "../src/export/load-gguf.ts";
 import { applyLora, clearLora } from "../src/train/lora.ts";
 import { readGGUF } from "../src/gguf/gguf.ts";
 import { resumeFlags } from "../src/commands/inspect.ts";
+import { readRunRecord, RUN_KEYS, type RunRecord } from "../src/train/run-record.ts";
 import { Values } from "../src/cli/args.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 import type { ModelConfig } from "../src/model/arch.ts";
@@ -40,6 +41,19 @@ const corpus = "the quick brown fox jumps over the lazy dog. ".repeat(40) +
   "hello world, this is a tiny corpus for a tiny model. ".repeat(40);
 const tok = new BPETokenizer();
 tok.train(corpus, 300);
+const RUN: RunRecord = {
+  mode: "pretrain",
+  step: 250,
+  steps: 1000,
+  lr: Math.fround(0.01),
+  auxLr: Math.fround(0.003),
+  batch: 8,
+  seqLen: 1024,
+  loraRank: 0,
+  data: "corpus.tokens",
+  dataBytes: 4096,
+  tokenizer: "c".repeat(64),
+};
 
 for (const arch of ARCHITECTURES) {
   console.log(`\n${arch.name}`);
@@ -73,7 +87,18 @@ for (const arch of ARCHITECTURES) {
   const before = Float32Array.from(model.forward(ids).data);
 
   for (const [quant, tol] of [["f32", 0], ["q8_0", 0.05]] as const) {
-    const bytes = arch.exportGGUF(model, tok.export(), cfg, { quant }).build();
+    const bytes = arch.exportGGUF(model, tok.export(), cfg, { quant, run: RUN }).build();
+    const parsed = readGGUF(bytes);
+    const rec = readRunRecord(parsed);
+    check(
+      `${quant}: run record survives export and reload`,
+      rec.kind === "record" && Object.values(RUN_KEYS).every((k) => parsed.metadata.has(k)) &&
+        rec.record.step === RUN.step && rec.record.steps === RUN.steps &&
+        Math.fround(rec.record.lr) === RUN.lr && Math.fround(rec.record.auxLr) === RUN.auxLr &&
+        rec.record.data === RUN.data && rec.record.dataBytes === RUN.dataBytes &&
+        rec.record.tokenizer === RUN.tokenizer,
+      rec.kind === "record" ? `step ${rec.record.step}/${rec.record.steps}` : rec.kind,
+    );
     const loaded = loadModelFromGGUF(bytes);
 
     // 2. the file says which architecture it is, and the registry finds it

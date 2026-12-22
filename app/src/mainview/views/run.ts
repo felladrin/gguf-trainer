@@ -4,7 +4,14 @@
 import { displayCommand } from "../../shared/argv.ts";
 import { type JobState, stepsAtRisk, stopAcknowledged } from "../../shared/jobs.ts";
 import type { LogLine } from "../../shared/rpc.ts";
-import { argvToValues, type Checkpoint, flagValue, resumeArgv } from "../../shared/runs.ts";
+import {
+  argvToValues,
+  type Checkpoint,
+  checkpointPrune,
+  flagValue,
+  optimizerSidecarPath,
+  resumeArgv,
+} from "../../shared/runs.ts";
 import { parseCkptLine, parseStepLine } from "../../../../src/train/progress.ts";
 import { go, listen, rpc, state } from "../app.ts";
 import { LossChart } from "../chart.ts";
@@ -85,6 +92,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     );
     return () => {};
   }
+  const runOut = flagValue(r0.argv, "out");
 
   const renderHead = (r: JobState) => {
     const step = r.lastStep;
@@ -209,30 +217,69 @@ export function renderRun(id: string, main: HTMLElement): () => void {
         ),
       );
     }
-    const out = flagValue(r.argv, "out");
-    if (r.status === "succeeded" && TRAINS.has(r.command) && out) {
-      items.push(button("Open the model", () => go({ kind: "model", path: out })));
+    if (r.status === "succeeded" && TRAINS.has(r.command) && runOut) {
+      items.push(button("Open the model", () => go({ kind: "model", path: runOut })));
     }
     actions.replaceChildren(...items);
   };
 
+  const deleteCheckpoint = async (c: Checkpoint) => {
+    const canonical = runOut !== null && c.path === runOut;
+    const sidecarText = canonical
+      ? `${
+        optimizerSidecarPath(runOut)
+      }\n\nThis moves nothing to Trash; it deletes the GGUF and its .optstate sidecar.`
+      : `any .optstate sidecar beside it\n\nThis moves nothing to Trash; it deletes the GGUF and any .optstate sidecar beside it. A kept checkpoint normally has no sidecar.`;
+    const msg = `Delete this checkpoint?\n\n${c.path}\n${sidecarText}`;
+    if (!confirm(msg)) return;
+    await rpc.request.deleteCheckpoint({ id, path: c.path });
+    await refreshSeries();
+  };
+
+  const pruneAllButLatest = async () => {
+    const { latest, doomed, reason } = checkpointPrune(checkpoints, runOut);
+    if (reason || !latest || doomed.length === 0) return;
+    const kept = runOut && latest.path === runOut
+      ? `The kept checkpoint is ${runOut}; its .optstate sidecar stays.`
+      : `The kept checkpoint is ${latest.path}.`;
+    const msg = `Delete ${doomed.length} checkpoint${
+      doomed.length === 1 ? "" : "s"
+    } and keep only the latest (step ${latest.step})?\n\n${kept} Deleting a step file also deletes any .optstate sidecar beside it.`;
+    if (!confirm(msg)) return;
+    for (const c of doomed) await rpc.request.deleteCheckpoint({ id, path: c.path });
+    await refreshSeries();
+  };
+
+  const refreshSeries = async () => {
+    const s = await rpc.request.getRunSeries({ id });
+    checkpoints = s.checkpoints;
+    chart?.set(s.series, s.checkpoints.map((c) => c.step));
+    renderCheckpoints();
+  };
+
   const renderCheckpoints = () => {
     if (!TRAINS.has(r0.command)) return;
+    const prune = checkpointPrune(checkpoints, runOut);
     const rows = checkpoints.map((c) =>
       el(
         "tr",
         {},
         el("td", { textContent: String(c.step) }),
         el("td", { className: "mono", textContent: basename(c.path), title: c.path }),
-        el("td", { textContent: `${c.sizeMB} MB` }),
-        el("td", { textContent: c.loss.toFixed(3) }),
+        el("td", { textContent: c.exists ? `${c.sizeMB} MB` : "–" }),
+        el("td", { textContent: c.loss === null ? "–" : c.loss.toFixed(3) }),
         el("td", { textContent: when(c.at) || "–" }),
         el(
           "td",
           {},
-          c.current
-            ? button("Open", () => go({ kind: "model", path: c.path }), "button small")
-            : el("span", { className: "note", textContent: "overwritten by a later one" }),
+          ...kids(
+            c.exists
+              ? button("Open", () => go({ kind: "model", path: c.path }), "button small")
+              : null,
+            c.exists
+              ? button("Delete", () => void deleteCheckpoint(c), "button small danger")
+              : el("span", { className: "note", textContent: "overwritten by a later one" }),
+          ),
         ),
       )
     );
@@ -259,9 +306,21 @@ export function renderRun(id: string, main: HTMLElement): () => void {
           className: "note",
           textContent: "No checkpoint yet. A run writes one every --checkpoint-every steps.",
         }),
+      prune.reason ? note(prune.reason) : prune.doomed.length > 0
+        ? el(
+          "div",
+          { className: "actions-row" },
+          button("Delete all but the latest", () => void pruneAllButLatest(), "button danger"),
+        )
+        : null,
       rows.length && !r0.argv.includes("--keep-checkpoints")
         ? note(
-          "Each checkpoint overwrites the same file, so only the latest can be opened. Add --keep-checkpoints to keep every one.",
+          "Each checkpoint overwrites the same file, so only the latest can be opened. Add --keep-checkpoints before the run to keep every one. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
+        )
+        : null,
+      rows.length && r0.argv.includes("--keep-checkpoints")
+        ? note(
+          "Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place. Deleting the canonical output also removes its sidecar; a step file has no sidecar unless one was placed beside it. Files copied aside with the same name pattern also appear here.",
         )
         : null,
     ));

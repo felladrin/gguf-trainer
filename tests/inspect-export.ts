@@ -13,8 +13,10 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { gemma3 } from "../src/arch/gemma3.ts";
 import { CURRICULUM_SPECIALS } from "../src/data/chat.ts";
+import { readGGUF } from "../src/gguf/gguf.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
+import { readRunRecord, RUN_KEYS, type RunRecord } from "../src/train/run-record.ts";
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -31,20 +33,37 @@ function cli(...args: string[]) {
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-inspect-"));
 try {
   const text = "the quick brown fox jumps over the lazy dog. ".repeat(200);
-  const write = (name: string, specials?: string[]) => {
+  const write = (name: string, specials?: string[], run?: RunRecord) => {
     const tok = new BPETokenizer();
     tok.train(text, 300, specials);
     const cfg = gemma3.tinyConfig(tok.vocabSize);
     const p = path.join(dir, name);
     fs.writeFileSync(
       p,
-      gemma3.exportGGUF(gemma3.build(cfg, mulberry32(1)), tok.export(), cfg, { quant: "f32" })
-        .build(),
+      gemma3.exportGGUF(gemma3.build(cfg, mulberry32(1)), tok.export(), cfg, {
+        quant: "f32",
+        run,
+      }).build(),
     );
     return p;
   };
+  const RUN: RunRecord = {
+    mode: "pretrain",
+    step: 2500,
+    steps: 5000,
+    lr: Math.fround(0.01),
+    auxLr: Math.fround(0.003),
+    batch: 8,
+    seqLen: 2048,
+    loraRank: 0,
+    data: "corpus.tokens",
+    dataBytes: 123456789,
+    tokenizer: "d".repeat(64),
+  };
   const plain = write("plain.gguf");
   const chat = write("chat.gguf", CURRICULUM_SPECIALS);
+  const unfinished = write("unfinished.gguf", undefined, RUN);
+  const finished = write("finished.gguf", undefined, { ...RUN, step: 5000 });
 
   console.log("=== inspect --json against the text ===");
   for (const [label, p, wantChatml] of [["plain", plain, false], ["chatml", chat, true]] as const) {
@@ -78,6 +97,77 @@ try {
         json.metadata["tokenizer.ggml.tokens"] === `[${json.vocabSize} entries, omitted]`,
     );
     check(`${label}: chatml is ${wantChatml}`, json.chatml === wantChatml);
+  }
+
+  console.log("\n=== inspect prints the run record and continuation schedule ===");
+  {
+    const t = cli("inspect", "--model", unfinished);
+    const j = cli("inspect", "--model", unfinished, "--json");
+    const json = JSON.parse(j.out);
+    check(
+      "both forms exit 0 and print every run key",
+      t.code === 0 && j.code === 0 &&
+        Object.values(RUN_KEYS).every((k) =>
+          t.out.includes(`${k} =`) && json.metadata[k] !== undefined
+        ),
+      t.err || j.err,
+    );
+    check(
+      "the run values match the record",
+      json.metadata["gguf_trainer.run.mode"] === "pretrain" &&
+        json.metadata["gguf_trainer.run.step"] === 2500 &&
+        json.metadata["gguf_trainer.run.steps"] === 5000 &&
+        json.metadata["gguf_trainer.run.data"] === "corpus.tokens" &&
+        json.metadata["gguf_trainer.run.data_bytes"] === 123456789 &&
+        json.metadata["gguf_trainer.run.tokenizer"] === RUN.tokenizer,
+    );
+    const resumeLine = t.out.match(/Resume with:\n {2}(.+)/)?.[1];
+    check(
+      "an unfinished run's resume carries the recorded schedule flags",
+      !!resumeLine && resumeLine.includes(
+        "--steps 5000 --start-step 2500 --lr 0.01 --aux-lr 0.003 --batch 8 --seq-len 2048 --lora-rank 0",
+      ) && json.resume === resumeLine,
+      resumeLine,
+    );
+    const f = cli("inspect", "--model", finished, "--json");
+    const fj = JSON.parse(f.out);
+    check(
+      "a finished run's resume does not append schedule flags",
+      f.code === 0 && !fj.resume.includes("--steps") && !fj.resume.includes("--start-step"),
+      fj.resume,
+    );
+  }
+
+  console.log("\n=== export carries the run record ===");
+  {
+    const outRec = path.join(dir, "out-rec");
+    fs.mkdirSync(outRec);
+    const r = cli(
+      "export",
+      "--model",
+      unfinished,
+      "--name",
+      "Rec",
+      "--quants",
+      "f32,q8_0",
+      "--out-dir",
+      outRec,
+    );
+    check("export exits 0", r.code === 0, r.err.trim());
+    for (const quant of ["F32", "Q8_0"]) {
+      const p = path.join(outRec, `Rec.${quant}.gguf`);
+      const g = fs.existsSync(p) ? readGGUF(fs.readFileSync(p)) : null;
+      const rec = g ? readRunRecord(g) : null;
+      check(
+        `${quant}: every run key is copied`,
+        g !== null && rec !== null && rec.kind === "record" &&
+          Object.values(RUN_KEYS).every((k) => g.metadata.has(k)) &&
+          rec.record.step === RUN.step && rec.record.steps === RUN.steps &&
+          Math.fround(rec.record.lr) === RUN.lr &&
+          Math.fround(rec.record.auxLr) === RUN.auxLr && rec.record.data === RUN.data &&
+          rec.record.dataBytes === RUN.dataBytes && rec.record.tokenizer === RUN.tokenizer,
+      );
+    }
   }
 
   console.log("\n=== export --copy-optstate ===");
