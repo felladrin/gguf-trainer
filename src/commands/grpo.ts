@@ -411,7 +411,7 @@ async function run(v: Values, stop: StopState): Promise<void> {
           step: atStep,
           file: basename(outPath),
           bytes,
-          optBytes: lora ? null : optBytes,
+          optBytes: lora ? "lora" : optBytes,
           loss,
           rate,
           etaSec: rate > 0 ? (updates - atStep) / rate : Infinity,
