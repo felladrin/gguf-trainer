@@ -155,6 +155,23 @@ function cli(...args: string[]) {
 const pf = (out: string, name: string) =>
   out.split("\n").find((l) => l.startsWith(`preflight ${name}: `)) ?? "";
 
+const lone = cli(
+  "pretrain",
+  "--data",
+  "x.tokens",
+  "--out",
+  "x.gguf",
+  "--steps",
+  "1",
+  "--bench-report",
+  "r.json",
+);
+check(
+  "--bench-report without --dry-run is refused before any GPU work",
+  lone.code === 1 && lone.err.includes("--bench-report does nothing without --dry-run"),
+  lone.err.trim().split("\n").at(-1),
+);
+
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-preflight-"));
 try {
   const text = "the quick brown fox jumps over the lazy dog. ".repeat(200);

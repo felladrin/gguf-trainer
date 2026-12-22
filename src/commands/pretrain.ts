@@ -380,6 +380,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   if (loraRank === 0 && v.given("lora-alpha")) {
     die("--lora-alpha does nothing without --lora-rank");
   }
+  if (v.given("bench-report") && !v.bool("dry-run")) {
+    die("--bench-report does nothing without --dry-run");
+  }
   const lossChunk = v.num("loss-chunk");
   // A fractional width would reach WGSL as `const N: u32 = 8192.5u;` and fail as
   // a shader-compile error rather than a usage error.
@@ -1382,6 +1385,7 @@ ${STOP_DETAILS}`,
   examples: [
     "pretrain --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12",
     "pretrain --data more.tokens --out continued.gguf --steps 5000 --hidden 640 --layers 12 --resume Minueza-3-95M-Base.F32.gguf",
+    "pretrain --dry-run --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12 --bench-report shapes.json",
   ],
   flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS],
   run: (v) => run(v, "pretrain"),
