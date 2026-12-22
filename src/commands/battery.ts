@@ -12,8 +12,8 @@ import type { Command, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 import { tokenizerFingerprint } from "../data/tokens.ts";
 import { greedyComplete } from "../eval/generate.ts";
-import { loadModelFromGGUFFile, tokenizerFromGGUF } from "../export/load-gguf.ts";
-import { readGGUFFileHeader } from "../gguf/gguf.ts";
+import { modelFromGGUF, tokenizerFromGGUF } from "../export/load-gguf.ts";
+import { readGGUFFile, readGGUFFileHeader } from "../gguf/gguf.ts";
 import { readFileText } from "../io.ts";
 import { freezeForScoring } from "../train/loss.ts";
 import { readRunRecord } from "../train/run-record.ts";
@@ -120,9 +120,22 @@ async function run(v: Values) {
 
   const result: BatteryResult = { prompts, maxTokens, sampler, tokenizer, checkpoints: [] };
   for (const [n, path] of paths.entries()) {
-    const { model, tokenizer: tok } = await loadModelFromGGUFFile(path).catch(
-      unreadable(`cannot read ${path}`),
-    );
+    // The weights, the step and the tokenizer from one read of the file. The header pass above
+    // ran before the earlier checkpoints generated (minutes), and pretrain renames a new save
+    // over --out: the file read now can be a later save, or another model.
+    const file = await readGGUFFile(path).catch(unreadable(`cannot read ${path}`));
+    const st = statSync(path);
+    const record = readRunRecord(file);
+    const step = record.kind === "record" ? record.record.step : null;
+    const fingerprint = await tokenizerFingerprint(tokenizerFromGGUF(file));
+    if (step !== steps[n] || fingerprint !== tokenizer) {
+      throw new UsageError(
+        `${path} changed while the battery ran: it was step ${steps[n]}, tokenizer ${
+          tokenizer.slice(0, 12)
+        } when the battery started, and is step ${step}, tokenizer ${fingerprint.slice(0, 12)} now`,
+      );
+    }
+    const { model, tokenizer: tok } = modelFromGGUF(file);
     // As in generate: no backward pass, so no gradient buffers to sync per token.
     freezeForScoring(model);
     const gpu = await requireGPU("battery");
@@ -142,7 +155,6 @@ async function run(v: Values) {
       gpu.uninstall();
       gpu.destroy();
     }
-    const st = statSync(path);
     result.checkpoints.push({
       path,
       step: steps[n],
@@ -162,7 +174,8 @@ export const batteryCommand: Command = {
   details: `Every checkpoint completes every prompt with the same sampler, one checkpoint at a
 time, through the same engine as generate. Two checkpoints make an A/B read; more line up the
 same way. The checkpoints must share one tokenizer, checked from their headers before any
-weights load, or the same prompt would be different input to each.
+weights load, or the same prompt would be different input to each. A checkpoint whose step or
+tokenizer differs when its turn comes (a run saved over it meanwhile) stops the battery.
 
 Decoding is greedy by default, so a battery reproduces exactly; with --temperature above 0 it
 samples with --seed, and the text and --json output both record the sampler and seed. The

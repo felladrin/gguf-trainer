@@ -315,7 +315,8 @@ comparable.
 `battery --models a.gguf,b.gguf` runs a fixed prompt list over checkpoints without llama.cpp and
 prints each prompt with every checkpoint's completion under it (`--json` for one document). It
 refuses checkpoints that do not share a tokenizer, checked from their headers before any weights
-load, and records the sampler: greedy by default, with `--repeat-penalty 1.15`, or seeded with
+load, and stops with exit 1 when a file's step or tokenizer differs at its turn (a training run
+saved over it meanwhile). It records the sampler: greedy by default, with `--repeat-penalty 1.15`, or seeded with
 `--temperature`. The default list, `src/eval/battery-rp.txt`, is the PROMPTS array of
 `scripts/eval-rp-completions.sh`, and `tests/battery.ts` fails when the two differ. In the app,
 tick checkpoints on a training run's page to run it; a finished battery shows as a table.

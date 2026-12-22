@@ -251,6 +251,58 @@ try {
       gen.code === 0 && gen.out === `${r.checkpoints[1].completions[1]}\n`,
       JSON.stringify([gen.out, r.checkpoints[1].completions[1]]),
     );
+
+    console.log("=== a checkpoint replaced while the battery runs ===");
+    // pretrain saves --out by writing a temp file and renaming it over the old one. A battery
+    // over --out reads every header first and loads each checkpoint only when its turn comes,
+    // so the file it loads can be a later save than the one it checked.
+    const step200 = write("step200.gguf", tokA, 4, 200);
+    const step999 = write("step999.gguf", tokA, 5, 999);
+    const otherTok = write("other-tok.gguf", tokB, 6, 200);
+    const swapped = async (replacement: string) => {
+      const live = path.join(dir, "live.gguf");
+      fs.copyFileSync(step200, live);
+      // The default battery (9 prompts x 80 tokens) keeps checkpoint 1 busy for seconds.
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          "--no-install",
+          path.join(root, "cli.ts"),
+          "battery",
+          "--models",
+          `${a},${live}`,
+          "--json",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      let err = "";
+      let replaced = false;
+      for await (const chunk of child.stderr) {
+        err += new TextDecoder().decode(chunk);
+        if (!replaced && err.includes("battery: checkpoint 1/2")) {
+          fs.copyFileSync(replacement, `${live}.tmp`);
+          fs.renameSync(`${live}.tmp`, live);
+          replaced = true;
+        }
+      }
+      const out = await new Response(child.stdout).text();
+      return { code: await child.exited, out, err, replaced, live };
+    };
+    const later = await swapped(step999);
+    check(
+      "a later save swapped in after the header pass: exit 1, naming the file and both steps",
+      later.replaced && later.code === 1 && later.out === "" &&
+        later.err.includes(later.live) && later.err.includes("step 200") &&
+        later.err.includes("step 999"),
+      `replaced ${later.replaced}, code ${later.code}: ${last(later.err)}`,
+    );
+    const foreign = await swapped(otherTok);
+    check(
+      "a file with another tokenizer swapped in: exit 1, naming the file",
+      foreign.replaced && foreign.code === 1 && foreign.out === "" &&
+        foreign.err.includes(foreign.live) && foreign.err.includes("tokenizer"),
+      `replaced ${foreign.replaced}, code ${foreign.code}: ${last(foreign.err)}`,
+    );
   }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
