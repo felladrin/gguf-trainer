@@ -9,7 +9,7 @@
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { parse } from "../src/cli/args.ts";
 import { corpusCommand } from "../src/commands/corpus.ts";
@@ -223,8 +223,9 @@ try {
     bytesPerToken: bpt,
     tokenizer: readJSON(`${tokensPath}.id`).tokenizer,
     sample: firstDoc.slice(0, 500),
+    // Beside the token card, so each is named relative to it.
     inputs: parts.map((p, i) => ({
-      path: p,
+      path: basename(p),
       bytes: statSync(p).size,
       sha256: sha(p),
       card: partCards[i],
@@ -233,6 +234,38 @@ try {
   const { date: tdate, ...trest } = tc;
   ok(same(trest, want), `token card:\n${JSON.stringify(trest)}\nwant\n${JSON.stringify(want)}`);
   ok(!Number.isNaN(Date.parse(tdate)), `the token card needs a date: ${tdate}`);
+
+  // The card is meant to be shared, so it names its inputs the way the run
+  // manifest does: relative through a shareable folder, else by name alone.
+  // Inputs in the home folder and a card in the OS temp folder share only the
+  // filesystem root, so each input is stored by name, and neither folder shows.
+  const home = await mkdtemp(join(homedir(), ".gguf-data-card-"));
+  try {
+    const homePart = join(home, "home-part.txt");
+    writeFileSync(homePart, readFileSync(parts[0]));
+    const sub = join(dir, "sub");
+    mkdirSync(sub);
+    const priv = await cli([
+      "tokenize",
+      "--text",
+      `${homePart},${parts[1]}`,
+      "--out",
+      join(sub, "priv"),
+      "--tokenizer",
+      tokJson,
+    ]);
+    const text = existsSync(cardPath(join(sub, "priv.tokens")))
+      ? readFileSync(cardPath(join(sub, "priv.tokens")), "utf8")
+      : "";
+    const stored = text === "" ? [] : JSON.parse(text).inputs.map((i: { path: string }) => i.path);
+    ok(
+      priv.code === 0 && same(stored, ["home-part.txt", "../blend-p2.txt"]) &&
+        !text.includes(homedir()) && !text.includes(dir),
+      `the token card names no home or temp folder: ${JSON.stringify(stored)} ${priv.err}`,
+    );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 
   // A text file nobody wrote a card for still gets a token card; its input says so.
   const plain = join(dir, "plain.txt");

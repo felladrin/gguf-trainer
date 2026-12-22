@@ -26,8 +26,10 @@
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import { renameSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { access, constants } from "node:fs/promises";
 import { fileSize, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
+import { sharedPath } from "../train/manifest.ts";
 import {
   diskTokenSource,
   openTokenFile,
@@ -120,7 +122,10 @@ async function tokenize(v: Values) {
           `card if this text is meant to replace it`,
       );
     }
-    inputs.push({ path: p, bytes: await fileSize(p), sha256, card });
+    // The card is meant to be shared: no absolute or home path, as in the run
+    // manifest; the hash says which file it was.
+    const stored = sharedPath(dirname(resolve(outPrefix)), resolve(p));
+    inputs.push({ path: stored, bytes: await fileSize(p), sha256, card });
   }
   const carded = inputs.filter((i) => i.card !== null).length;
 
