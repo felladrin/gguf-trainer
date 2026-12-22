@@ -36,13 +36,18 @@ import {
 } from "../data/tokens.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
+import { JSON_FLAG, withJsonOutput, writeJson } from "../cli/json-output.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 
 function die(msg: string): never {
   throw new UsageError(msg);
 }
 
-async function run(v: Values) {
+function run(v: Values): Promise<void> {
+  return withJsonOutput(v.bool("json"), () => evalLoss(v));
+}
+
+async function evalLoss(v: Values) {
   const modelPath = v.str("model");
   const tokensPath = v.str("data");
   const windows = v.num("windows");
@@ -105,13 +110,14 @@ async function run(v: Values) {
   const gpu = await requireGPU("eval-loss");
   gpu.install();
   gpu.uploadParams(model.params());
-  let loss: number;
+  let losses: number[];
   try {
-    loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
+    losses = await scoreWindows(gpu, model, src, starts, seqLen, lossChunk);
   } finally {
     gpu.uninstall();
     src.close();
   }
+  const loss = mean(losses);
   console.log(formatScore({
     loss,
     windows,
@@ -120,6 +126,25 @@ async function run(v: Values) {
     seed,
     file: basename(modelPath),
   }));
+  if (v.bool("json")) {
+    writeJson({
+      model: modelPath,
+      data: tokensPath,
+      windows,
+      seqLen,
+      holdout,
+      seed,
+      lossChunk,
+      region: holdout >= 1 ? "file" : "tail",
+      // The region the windows are drawn from, and the target positions scored
+      // in it: windows may overlap, so the second counts positions, not distinct tokens.
+      regionTokens: scanned,
+      scoredTokens: windows * seqLen,
+      losses,
+      loss,
+      perplexity: Math.exp(loss),
+    });
+  }
 }
 
 export const evalLossCommand: Command = {
@@ -141,6 +166,7 @@ writes. Their --holdout is a percent; this one is a fraction of the file.`,
   examples: [
     "eval-loss --model model.gguf --data data/blend.tokens",
     "eval-loss --model model.gguf --data data/blend.holdout.tokens --holdout 1 --windows 128",
+    "eval-loss --model model.gguf --data data/blend.holdout.tokens --holdout 1 --json",
   ],
   flags: [
     {
@@ -186,6 +212,7 @@ writes. Their --holdout is a percent; this one is a fraction of the file.`,
       describe:
         "stream the readout and the loss in vocab chunks of N instead of materializing [seq-len, vocab] logits: the way to score a large-vocab model at long context (0 = dense)",
     },
+    JSON_FLAG,
   ],
   run: run,
 };

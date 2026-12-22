@@ -226,11 +226,11 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
   check(
     "after a split, the corpus size is the train part's, not the unsplit total",
     tokenCount([
-          "  1000 tokens in 0.1s (running total 1000, 4.00 chars/token)",
-          "Split: train part 990 tokens -> more/data/corpus.tokens",
-          "Split: held-out tail 10 tokens (1.00%) -> more/data/corpus.holdout.tokens",
-        ]) === 990 &&
-      tokenCount(["  1000 tokens in 0.1s (running total 1000, 4.00 chars/token)"]) === 1000,
+      JSON.stringify({
+        tokenCount: 990,
+        holdout: { percent: 1, path: "more/data/corpus.holdout.tokens", tokenCount: 10 },
+      }),
+    ]) === 990,
   );
   s = completeStep(r, s, 3, { values: tok.values, stdout: [] }, 4);
   const users = {
@@ -305,6 +305,37 @@ check(
 );
 
 console.log("\n=== resume, run again, edit and run ===");
+{
+  // A raw-text run that held out a tail records its --holdout, and the
+  // run-record gate refuses a continuation on another split, so a resume must
+  // carry the flag through.
+  const raw = ["--data", "c/corpus.txt", "--out", "/o/r.gguf", "--steps", "1000", "--holdout", "1"];
+  const plan = resumeArgv("pretrain", raw, 400);
+  const gate = (argv: string[]) =>
+    decideRunVerdict({
+      file: "/o/r.gguf",
+      mode: "pretrain",
+      record: { ...RECORD, step: 400, steps: 1000, data: "c/corpus.tokens", holdout: 1 },
+      startStepGiven: true,
+      startStep: Number(flagValue(argv, "start-step")),
+      steps: Number(flagValue(argv, "steps")),
+      lr: RECORD.lr,
+      auxLr: RECORD.auxLr,
+      holdout: Number(flagValue(argv, "holdout") ?? 0),
+    }).kind;
+  const argv = plan.ok ? plan.argv : [];
+  const dropped = argv.filter((t, i) => t !== "--holdout" && argv[i - 1] !== "--holdout");
+  check(
+    "resuming a raw-text run keeps its --holdout, and the run-record gate continues it",
+    flagValue(argv, "holdout") === "1" && gate(argv) === "continue",
+    plan.ok ? `${argv.join(" ")} -> ${gate(argv)}` : plan.reason,
+  );
+  check(
+    "the same resume without --holdout is refused by the gate",
+    gate(dropped) === "refuse",
+    `${dropped.join(" ")} -> ${gate(dropped)}`,
+  );
+}
 const trained = ["--data", "d.tokens", "--out", "/o/m.gguf", "--steps", "1000", "--hidden", "128"];
 {
   const plan = resumeArgv("pretrain", trained, 400);

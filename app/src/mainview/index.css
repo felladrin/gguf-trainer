@@ -296,6 +296,25 @@ details.advanced > summary {
   background: color-mix(in srgb, var(--bad) 12%, transparent);
 }
 
+.failure-fix dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: var(--s1) var(--s3);
+  margin: 0;
+}
+
+.failure-fix dt {
+  font-weight: 600;
+}
+
+.failure-fix dd {
+  margin: 0;
+}
+
+.failure-fix .note {
+  margin: var(--s2) 0 0;
+}
+
 .list {
   list-style: none;
   margin: 0;

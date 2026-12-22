@@ -150,11 +150,32 @@ try {
     const v = await checkTokenFileId(p, base.export(), base.vocabSize, bpt);
     ok(v.status === "ok", `${p} must carry a valid stamp: ${JSON.stringify(v)}`);
   }
-  // The app reads the corpus size for its budget from this line: after a split it
-  // must be the train part's, not the unsplit total.
   ok(
     new RegExp(`train part ${train.length} tokens`).test(res.out),
     `tokenize must print the train part's count:\n${res.out}`,
+  );
+  // The app reads the corpus size for its budget from --json's tokenCount: after
+  // a split it must be the train part's, not the unsplit total.
+  const asJson = await run([
+    "tokenize",
+    "--text",
+    textPath,
+    "--out",
+    join(dir, "split-json"),
+    "--tokenizer",
+    basePath,
+    "--holdout",
+    "10",
+    "--json",
+  ]);
+  ok(asJson.code === 0, `tokenize --holdout --json failed: ${asJson.err}`);
+  const doc = JSON.parse(asJson.out);
+  ok(
+    doc.tokenCount === train.length && doc.holdout?.tokenCount === held.length &&
+      doc.holdout?.percent === 10 &&
+      doc.holdout?.path === `${join(dir, "split-json")}.holdout.tokens` &&
+      doc.holdout?.atBoundary === true,
+    `--json must give the train part's count and the held-out file: ${asJson.out}`,
   );
 
   // A plain re-run writes the whole stream again, so the old held-out file is now

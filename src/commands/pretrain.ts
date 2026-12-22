@@ -42,6 +42,7 @@ import {
   formatEvalLine,
   formatMem,
   formatStepLine,
+  progressObject,
   STOP_FILE_ENV,
   STOP_LINE,
 } from "../train/progress.ts";
@@ -62,6 +63,7 @@ import { CURRICULUM_SPECIALS } from "../data/chat.ts";
 import { llamaRunScript } from "../export/export-gguf.ts";
 import { wsdSchedule } from "../train/schedule.ts";
 import {
+  checkOptStatePair,
   continuationWarnings,
   decideRunVerdict,
   readRunRecord,
@@ -89,10 +91,16 @@ import { parseQuantList } from "../gguf/quantize.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
-import { MuonGpu, readOptStateFile, writeOptStateFile } from "../backend/muon-gpu.ts";
+import {
+  MuonGpu,
+  readOptStateFile,
+  readOptStateStep,
+  writeOptStateFile,
+} from "../backend/muon-gpu.ts";
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
+import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
@@ -481,6 +489,18 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   console.log(`=== ${mode}: ${arch.name} -> GGUF ===\n`);
   for (const line of verdict.lines) console.log(line);
+  // The sidecar the optimizer block below will load must be from the step the
+  // weights are from. Checked here, before any data or GPU work, because the
+  // answer depends only on the two headers.
+  if (resumePath && loraRank === 0 && !coldOpt && await fileExists(`${resumePath}.optstate`)) {
+    const pair = checkOptStatePair(
+      resumePath,
+      recorded?.step,
+      await readOptStateStep(`${resumePath}.optstate`),
+    );
+    if (pair.kind === "refuse") die(pair.message);
+    if (pair.kind === "unchecked") console.log(pair.line);
+  }
 
   // --- Tokens + tokenizer: pretokenized (.tokens) or raw (.txt) input ---
   let tok: BPETokenizer;
@@ -882,7 +902,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // Both directions of the mismatch are closed by simply not writing one.
     const optBytes = lora
       ? 0
-      : await writeOptStateFile(`${optStatePath}.tmp`, await opt.exportState());
+      : await writeOptStateFile(`${optStatePath}.tmp`, { ...(await opt.exportState()), step });
     return { bytes, optBytes };
   };
   /**
@@ -1054,6 +1074,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // Training is over, and the sample below is inference: no backward, so a
   // recompute boundary per layer per token buys nothing and costs a submit.
   setCheckpointing(false);
+  let summary = {
+    firstLoss: null as number | null,
+    lastLoss: null as number | null,
+    seconds: 0,
+    tokensPerSecond: 0,
+  };
   {
     const el = (Date.now() - t0) / 1000;
     const localSteps = steps - startStep;
@@ -1067,6 +1093,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       `\nTraining: ${lossPart} in ${(el / 60).toFixed(1)}min, ` +
         `${tokPerSec.toFixed(0)} tok/s, peak ${mem()}`,
     );
+    summary = {
+      firstLoss: trend?.first ?? null,
+      lastLoss: trend?.last ?? null,
+      seconds: el,
+      tokensPerSecond: tokPerSec,
+    };
   }
 
   console.log(`\nSample:\n${await generateGpu(gpu, model, tok, SAMPLE_PROMPTS, 60)}`);
@@ -1083,6 +1115,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         lora ? "" : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
   );
+  if (v.bool("json")) {
+    writeJsonLine({
+      type: "result",
+      mode,
+      out: outPath,
+      step: steps,
+      bytes,
+      optstateBytes: lora ? null : optBytes,
+      ...summary,
+    });
+  }
 
   // Companion run script + optional deployment-quant copies, so the step after
   // a run is copy-paste and the model can be tried at deploy precision without
@@ -1180,6 +1223,12 @@ function watchStopRequests(stopFile: string | undefined) {
 }
 
 const SHARED_FLAGS: Flag[] = [
+  {
+    name: "json",
+    type: "boolean",
+    describe:
+      "write one JSON object per line to stdout: each step and checkpoint, then the result; the text goes to stderr",
+  },
   {
     name: "arch",
     type: "string",
@@ -1423,7 +1472,7 @@ ${STOP_DETAILS}`,
     "pretrain --data more.tokens --out continued.gguf --steps 5000 --hidden 640 --layers 12 --resume Minueza-3-95M-Base.F32.gguf",
   ],
   flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS, HOLDOUT_FLAG],
-  run: (v) => run(v, "pretrain"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "pretrain")),
 };
 
 export const finetuneCommand: Command = {
@@ -1467,5 +1516,5 @@ ${STOP_DETAILS}`,
         "chat template to embed in the exported GGUF (the .template.txt from `chat-corpus`)",
     },
   ],
-  run: (v) => run(v, "finetune"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "finetune")),
 };

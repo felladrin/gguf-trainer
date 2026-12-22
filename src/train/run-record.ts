@@ -346,3 +346,42 @@ export function continuationWarnings(record: RunRecord, current: ContinuationSta
   }
   return out;
 }
+
+export type PairVerdict =
+  | { kind: "match" }
+  | { kind: "unchecked"; line: string }
+  | { kind: "refuse"; message: string };
+
+/**
+ * A checkpoint is two files, and a hard kill between the two renames (or a
+ * sidecar moved by hand) can pair one step's weights with another step's
+ * momentum. Compare the step each file records. A file from before its stamp
+ * existed cannot be checked; say so and go on, as the .tokens stamp does.
+ */
+export function checkOptStatePair(
+  file: string,
+  ggufStep: number | undefined,
+  sidecarStep: number | undefined,
+): PairVerdict {
+  const sidecar = `${file}.optstate`;
+  if (sidecarStep === undefined) {
+    return {
+      kind: "unchecked",
+      line:
+        `Optimizer state: ${sidecar} predates the step stamp, so it cannot be matched to the checkpoint`,
+    };
+  }
+  if (ggufStep === undefined) {
+    return {
+      kind: "unchecked",
+      line:
+        `Optimizer state: ${file} predates the step stamp, so it cannot be matched to ${sidecar}`,
+    };
+  }
+  if (ggufStep === sidecarStep) return { kind: "match" };
+  return {
+    kind: "refuse",
+    message: `${sidecar} is from step ${sidecarStep} and ${file} is from step ${ggufStep}: ` +
+      `restore the matching pair, or pass --cold-optimizer to continue with fresh momentum`,
+  };
+}

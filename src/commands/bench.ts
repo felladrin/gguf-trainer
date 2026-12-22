@@ -13,7 +13,13 @@
 // 10 query heads over 5 KV heads, head-dim 64, window 1024, vocab 32768), so a
 // run here is comparable to the throughput table in agents.md.
 
+import { freemem, totalmem } from "node:os";
 import type { Command, Values } from "../cli/args.ts";
+import { UsageError } from "../cli/args.ts";
+import { gemma3, gemma3Config } from "../arch/gemma3.ts";
+import { MuonGpu } from "../backend/muon-gpu.ts";
+import { trainLMGpuResident } from "../backend/train-gpu.ts";
+import { type Budget, type BudgetShape, memoryBudget } from "../train/memory-budget.ts";
 import {
   attention,
   crossEntropy,
@@ -25,7 +31,122 @@ import {
 } from "../model/autograd.ts";
 import { type KernelTime, requireGPU, type WebGPUBackend } from "../backend/webgpu.ts";
 
-const SUITES = ["attention", "gemm", "ce", "norm", "all"] as const;
+const SUITES = ["attention", "gemm", "ce", "norm", "all", "shapes"] as const;
+
+/** One cell of `--suite shapes`: a gemma3 training shape at one context and batch. */
+export interface ShapeCell {
+  id: string;
+  label: string;
+  hidden: number;
+  layers: number;
+  headDim: number;
+  vocab: number;
+  seqLen: number;
+  batch: number;
+}
+
+/**
+ * The app's recipe sizes (app/src/shared/recipes.ts, SIZE_PRESETS), the 95M one at long
+ * context, and one larger. Tiny's vocab is the raw-text default in pretrain.ts (VOCAB).
+ */
+export const SHAPE_CELLS: ShapeCell[] = [
+  {
+    id: "tiny",
+    label: "Tiny (the app's quick test)",
+    hidden: 128,
+    layers: 2,
+    headDim: 32,
+    vocab: 16384,
+    seqLen: 128,
+    batch: 2,
+  },
+  {
+    id: "small-95m",
+    label: "95M, the Minueza-3 shape",
+    hidden: 640,
+    layers: 12,
+    headDim: 64,
+    vocab: 32768,
+    seqLen: 2048,
+    batch: 8,
+  },
+  {
+    id: "small-95m-8k",
+    label: "95M at 8192 context",
+    hidden: 640,
+    layers: 12,
+    headDim: 64,
+    vocab: 32768,
+    seqLen: 8192,
+    batch: 1,
+  },
+  {
+    id: "large-411m",
+    label: "411M (hidden 1024, 24 layers)",
+    hidden: 1024,
+    layers: 24,
+    headDim: 64,
+    vocab: 32768,
+    seqLen: 2048,
+    batch: 8,
+  },
+];
+
+/** Flags that describe a custom cell; giving any of them adds one. */
+const CUSTOM_FLAGS = ["hidden", "layers", "head-dim", "vocab", "seq-len", "batch"];
+
+/** The cells `--suite shapes` runs: `--shapes` picks presets, and any shape flag adds "custom". */
+export function shapeCells(v: Values): ShapeCell[] {
+  const ids = v.str("shapes").split(",").map((x) => x.trim()).filter(Boolean);
+  const known = new Set(SHAPE_CELLS.map((c) => c.id));
+  const unknown = ids.filter((id) => id !== "all" && !known.has(id));
+  if (unknown.length) {
+    throw new UsageError(
+      `--shapes: unknown ${unknown.join(", ")}; one of all, ${[...known].join(", ")}`,
+    );
+  }
+  const cells = ids.includes("all")
+    ? [...SHAPE_CELLS]
+    : SHAPE_CELLS.filter((c) => ids.includes(c.id));
+  if (CUSTOM_FLAGS.some((f) => v.given(f))) {
+    cells.push({
+      id: "custom",
+      label: "Custom (the shape flags given)",
+      hidden: v.num("hidden"),
+      layers: v.num("layers"),
+      headDim: v.num("head-dim"),
+      vocab: v.num("vocab"),
+      seqLen: v.num("seq-len"),
+      batch: v.num("batch"),
+    });
+  }
+  return cells;
+}
+
+/**
+ * Measure a cell only when its batch-1 estimate fits the adapter and stays under this
+ * share of free memory. A chosen margin, not a measured one: the estimate scales one
+ * measured shape linearly, and a measurement that runs out of memory can stall the
+ * whole machine instead of failing.
+ */
+export const MEASURE_SHARE = 0.5;
+
+/** Why a cell is not measured, or null to measure it. */
+export function skipReason(estimate: Budget, freeBytes: number): string | null {
+  if (estimate.verdict === "does not fit" && estimate.binding?.limitName !== "memory") {
+    return `${estimate.binding!.name} is over ${estimate.binding!.limitName}`;
+  }
+  if (estimate.totalBytes > MEASURE_SHARE * freeBytes) {
+    return `its batch-1 estimate, ${gib(estimate.totalBytes)} GiB, is over half the ` +
+      `${gib(freeBytes)} GiB free`;
+  }
+  return null;
+}
+
+const gib = (n: number) => (n / 2 ** 30).toFixed(1);
+
+/** Training steps per measured cell; the first one compiles pipelines and is not timed. */
+const SHAPE_STEPS = 3;
 
 function randTensor(shape: number[], rng: () => number, scale = 0.5): Tensor {
   const t = Tensor.zeros(shape, true);
@@ -237,7 +358,153 @@ function buildCases(v: Values): Case[] {
   return cases;
 }
 
+interface ShapeRow extends ShapeCell {
+  params: number;
+  verdict: Budget["verdict"];
+  binding: Budget["binding"];
+  totalBytes: number;
+  /** Measured at batch 1; null when the cell was skipped. */
+  measured: {
+    tokPerSec: number;
+    stepMs: number;
+    stepMedianMs: number;
+    peakBytes: number;
+    stateBytes: number;
+    activationBytesPerToken: number;
+  } | null;
+  skipped: string | null;
+}
+
+async function measureCell(c: ShapeCell): Promise<NonNullable<ShapeRow["measured"]>> {
+  const cfg = gemma3Config(c.vocab, c.hidden, c.layers, Math.max(8192, c.seqLen), c.headDim);
+  // A fresh device per cell: residentBytes only grows, so a shared one would report
+  // the largest earlier cell's peak.
+  const gpu = await requireGPU("bench");
+  try {
+    const model = gemma3.build(cfg, mulberry32(1));
+    const groups = model.paramGroups();
+    const optimizer = new MuonGpu(gpu, groups.muon, groups.aux, {
+      lr: 0.001,
+      momentum: 0.95,
+      aux: { lr: 0.0003, weightDecay: 0.0, clip: 1.0 },
+    });
+    const rng = mulberry32(0x5eed);
+    const tokens = Array.from({ length: 2 * c.seqLen + 2 }, () => Math.floor(rng() * c.vocab));
+    const times: number[] = [];
+    await trainLMGpuResident(model, gpu, {
+      tokens,
+      seqLen: c.seqLen,
+      steps: SHAPE_STEPS,
+      batchPerStep: 1,
+      optimizer,
+      rng: mulberry32(7),
+      logEvery: SHAPE_STEPS,
+      onStepTime: (fwdBwd, opt) => times.push(fwdBwd + opt),
+    });
+    const timed = times.slice(1);
+    const stepMs = Math.min(...timed);
+    const peak = gpu.residentBytes();
+    return {
+      tokPerSec: c.seqLen / (stepMs / 1000),
+      stepMs,
+      stepMedianMs: median(timed),
+      peakBytes: peak.total,
+      stateBytes: peak.state,
+      activationBytesPerToken: peak.pool / c.seqLen,
+    };
+  } finally {
+    gpu.destroy();
+  }
+}
+
+async function runShapes(v: Values) {
+  const cells = shapeCells(v);
+  if (cells.length === 0) throw new UsageError("--shapes selected no cells");
+  const json = v.bool("json");
+  const probe = await requireGPU("bench");
+  const device = probe.adapterName;
+  const limits = {
+    maxStorageBufferBindingSize: probe.caps.maxStorageBufferBindingSize,
+    maxBufferSize: probe.caps.maxBufferSize,
+  };
+  probe.destroy();
+  const memoryBytes = totalmem();
+  if (!json) {
+    console.log(`device: ${device}`);
+    console.log(
+      `limits: maxStorageBufferBindingSize ${gib(limits.maxStorageBufferBindingSize)} GiB, ` +
+        `maxBufferSize ${gib(limits.maxBufferSize)} GiB; memory ${gib(memoryBytes)} GiB total`,
+    );
+    console.log(
+      `each cell trains ${SHAPE_STEPS} steps at batch 1 and times the fastest after the first\n`,
+    );
+  }
+  const rows: ShapeRow[] = [];
+  for (const c of cells) {
+    const cfg = gemma3Config(c.vocab, c.hidden, c.layers, Math.max(8192, c.seqLen), c.headDim);
+    const shape: BudgetShape = {
+      params: gemma3.paramCount(cfg),
+      vocab: c.vocab,
+      hidden: c.hidden,
+      layers: c.layers,
+      heads: cfg.nHeads,
+      seqLen: c.seqLen,
+      batch: c.batch,
+    };
+    const free = freemem();
+    const skipped = skipReason(
+      memoryBudget({ ...shape, batch: 1 }, { ...limits, memoryBytes: free }),
+      free,
+    );
+    const measured = skipped ? null : await measureCell(c);
+    // The verdict is for the cell's own batch, from the measured batch-1 state and
+    // activations when there are any, and against the whole pool.
+    const budget = memoryBudget(
+      shape,
+      { ...limits, memoryBytes },
+      measured
+        ? {
+          stateBytes: measured.stateBytes,
+          activationBytesPerToken: measured.activationBytesPerToken,
+        }
+        : {},
+    );
+    const row: ShapeRow = {
+      ...c,
+      params: shape.params,
+      verdict: budget.verdict,
+      binding: budget.binding,
+      totalBytes: budget.totalBytes,
+      measured,
+      skipped,
+    };
+    rows.push(row);
+    if (!json) console.log(shapeLine(row));
+  }
+  if (json) {
+    console.log(
+      JSON.stringify({ device, limits, memoryBytes, steps: SHAPE_STEPS, rows }, null, 2),
+    );
+  }
+}
+
+/** One text line per cell, in the order the JSON rows hold. */
+export function shapeLine(r: ShapeRow): string {
+  const rate = r.measured
+    ? `${r.measured.tokPerSec.toFixed(0)} tok/s, peak ${gib(r.measured.peakBytes)} GiB at batch 1`
+    : `not measured: ${r.skipped}`;
+  const why = r.binding
+    ? ` (${r.binding.name} ${gib(r.binding.bytes)} GiB against ${r.binding.limitName} ${
+      gib(r.binding.limit)
+    } GiB)`
+    : "";
+  return `${r.id}: ${(r.params / 1e6).toFixed(1)}M params, seq ${r.seqLen} x batch ${r.batch}: ` +
+    `${rate}; ${r.measured ? "" : "estimated "}${gib(r.totalBytes)} GiB at batch ${r.batch}, ` +
+    `${r.verdict}${why}`;
+}
+
 async function run(v: Values) {
+  if (v.str("suite") === "shapes") return runShapes(v);
   const gpu = await requireGPU("bench");
   const cases = buildCases(v);
   if (cases.length === 0) throw new Error(`--suite ${v.str("suite")} selected no cases`);
@@ -314,11 +581,22 @@ printed beside it says how noisy the machine was. Treat a difference smaller tha
 spread as unmeasured, and repeat the whole run a few times before believing a small win.
 
 The numbers are device-specific. Record a baseline on the machine you are changing, on the
-same shapes, before and after; comparing across machines says nothing.`,
+same shapes, before and after; comparing across machines says nothing.
+
+\`--suite shapes\` answers a different question: what this machine can train. For each cell
+(the app's Tiny and 95M recipes, the 95M shape at 8192 context, a 411M shape, and a custom
+cell when a shape flag is given) it trains a few real steps at batch 1 and reports the
+measured rate and peak memory. The verdict for the cell's own batch, fits, tight or does not
+fit with the buffer or total that binds, comes from the shared memory budget
+(src/train/memory-budget.ts) fed those measured numbers and this adapter's limits. A cell
+whose estimate is over an adapter limit, or over half the free memory, is not measured; its
+verdict is then the estimate's.`,
   examples: [
     "bench",
     "bench --suite attention --seq-len 4096",
     "bench --json",
+    "bench --suite shapes",
+    "bench --suite shapes --shapes tiny,small-95m --json",
   ],
   flags: [
     {
@@ -341,6 +619,26 @@ same shapes, before and after; comparing across machines says nothing.`,
     { name: "iters", type: "number", default: 8, describe: "timed iterations per case" },
     { name: "warmup", type: "number", default: 2, describe: "untimed iterations first" },
     { name: "json", type: "boolean", describe: "machine-readable output" },
+    {
+      name: "shapes",
+      type: "string",
+      default: "all",
+      describe: `--suite shapes: which cells to train, comma-separated: all, ${
+        SHAPE_CELLS.map((c) => c.id).join(", ")
+      }`,
+    },
+    {
+      name: "layers",
+      type: "number",
+      default: 12,
+      describe: "--suite shapes: transformer blocks of the custom cell",
+    },
+    {
+      name: "batch",
+      type: "number",
+      default: 1,
+      describe: "--suite shapes: batch of the custom cell's verdict (it is measured at batch 1)",
+    },
   ],
   run: run,
 };
