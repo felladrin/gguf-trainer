@@ -17,6 +17,7 @@ import {
   parseCkptLine,
   parseEvalLine,
   parseStepLine,
+  progressObject,
 } from "../src/train/progress.ts";
 
 let failures = 0;
@@ -129,6 +130,25 @@ check("parseCkptLine refuses a step line", parseCkptLine(stepLine) === null);
 check("parseStepLine refuses other output", parseStepLine("Training: 100 steps") === null);
 check("parseCkptLine refuses other output", parseCkptLine("Wrote out/base.gguf") === null);
 
+// A --json run's stdout objects are the parsers' fields with a type tag, so a
+// caller of --json and the app's parse of the text lines read the same values.
+check(
+  "progressObject: a step line is its parsed fields, typed step",
+  JSON.stringify(progressObject(stepLine)) ===
+    JSON.stringify({ type: "step", ...parseStepLine(stepLine) }),
+  JSON.stringify(progressObject(stepLine)),
+);
+check(
+  "progressObject: a ckpt line is its parsed fields, typed ckpt",
+  JSON.stringify(progressObject(ckptLine)) ===
+    JSON.stringify({ type: "ckpt", ...parseCkptLine(ckptLine) }),
+  JSON.stringify(progressObject(ckptLine)),
+);
+check(
+  "progressObject: other output is not progress",
+  progressObject("Wrote out/base.gguf") === null,
+);
+
 // The [eval @ N] line (issue #146): a resumed run's baseline score, in the
 // shape eval-loss prints, so the two are read the same way.
 {
@@ -170,6 +190,12 @@ check("parseCkptLine refuses other output", parseCkptLine("Wrote out/base.gguf")
   check("parseEvalLine refuses a step line", parseEvalLine(formatStepLine(1, 1, 1, 1, 1)) === null);
   check("parseStepLine refuses an eval line", parseStepLine(line) === null);
   check("parseCkptLine refuses an eval line", parseCkptLine(line) === null);
+  check(
+    "progressObject: an eval line is its parsed fields, typed eval",
+    JSON.stringify(progressObject(line)) ===
+      JSON.stringify({ type: "eval", ...parseEvalLine(line) }),
+    JSON.stringify(progressObject(line)),
+  );
 }
 
 console.log(
