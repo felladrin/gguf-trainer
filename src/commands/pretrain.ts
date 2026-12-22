@@ -53,6 +53,7 @@ import { CURRICULUM_SPECIALS } from "../data/chat.ts";
 import { llamaRunScript } from "../export/export-gguf.ts";
 import { wsdSchedule } from "../train/schedule.ts";
 import {
+  checkOptStatePair,
   continuationWarnings,
   decideRunVerdict,
   readRunRecord,
@@ -77,7 +78,12 @@ import { parseQuantList } from "../gguf/quantize.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
-import { MuonGpu, readOptStateFile, writeOptStateFile } from "../backend/muon-gpu.ts";
+import {
+  MuonGpu,
+  readOptStateFile,
+  readOptStateStep,
+  writeOptStateFile,
+} from "../backend/muon-gpu.ts";
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
@@ -455,6 +461,18 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   console.log(`=== ${mode}: ${arch.name} -> GGUF ===\n`);
   for (const line of verdict.lines) console.log(line);
+  // The sidecar the optimizer block below will load must be from the step the
+  // weights are from. Checked here, before any data or GPU work, because the
+  // answer depends only on the two headers.
+  if (resumePath && loraRank === 0 && !coldOpt && await fileExists(`${resumePath}.optstate`)) {
+    const pair = checkOptStatePair(
+      resumePath,
+      recorded?.step,
+      await readOptStateStep(`${resumePath}.optstate`),
+    );
+    if (pair.kind === "refuse") die(pair.message);
+    if (pair.kind === "unchecked") console.log(pair.line);
+  }
 
   // --- Tokens + tokenizer: pretokenized (.tokens) or raw (.txt) input ---
   let tok: BPETokenizer;
@@ -798,7 +816,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // Both directions of the mismatch are closed by simply not writing one.
     const optBytes = lora
       ? 0
-      : await writeOptStateFile(`${optStatePath}.tmp`, await opt.exportState());
+      : await writeOptStateFile(`${optStatePath}.tmp`, { ...(await opt.exportState()), step });
     return { bytes, optBytes };
   };
   /**
