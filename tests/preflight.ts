@@ -217,7 +217,10 @@ try {
       "buffers, memory and disk each print one line",
       ["buffers", "memory", "disk"].every((n) => pf(ok.out, n).includes(": PASS ")),
     );
-    check("nothing is trained or written", !fs.existsSync(out) && !/\bstep \d/.test(ok.out));
+    check(
+      "nothing is trained or written, the run lock included",
+      !fs.existsSync(out) && !fs.existsSync(`${out}.lock`) && !/\bstep \d/.test(ok.out),
+    );
 
     // --json: the check lines move to stderr, and stdout carries one preflight object.
     const asJson = (r: ReturnType<typeof cli>) => {

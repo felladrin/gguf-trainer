@@ -9,6 +9,7 @@ import {
   ctxOf,
   type JobStep,
   newRecipeState,
+  previewArgv,
   type Recipe,
   recipeModel,
   type RecipeState,
@@ -581,8 +582,51 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
       }
     };
 
+    // A data step can show its corpus first, through `preview` as a quick query:
+    // it needs no GPU and is not recorded as a run.
+    let previewBox: HTMLElement | null = null;
+    const previewCmd = schema.commands.find((c) => c.name === "preview");
+    if (step.preview && previewCmd) {
+      const flag = (name: string) => previewCmd.flags.find((f) => f.name === name)!;
+      let data = step.preview(ctx);
+      let samples = String(flag("samples").default ?? "");
+      const out = el("pre", { className: "log" });
+      out.hidden = true;
+      const status = el("span", { className: "form-error", role: "alert" });
+      const show = button("Show samples", async () => {
+        status.textContent = "";
+        show.disabled = true;
+        try {
+          const r = await rpc.request.runQuick({ args: previewArgv(data.trim(), samples.trim()) });
+          out.textContent = r.code === 0 ? r.stdout : r.stderr || r.stdout;
+          out.hidden = false;
+          if (r.code !== 0) status.textContent = "The preview failed; its message is below.";
+        } catch (e) {
+          status.textContent = (e as Error).message;
+        } finally {
+          show.disabled = false;
+        }
+      });
+      previewBox = el(
+        "details",
+        { className: "more" },
+        el("summary", { textContent: "Look at the data first" }),
+        note(
+          "The first documents of this corpus, as the trainer will read them. Wrong language, repeats and damage show here, before the GPU time goes in.",
+        ),
+        el(
+          "div",
+          { className: "fields" },
+          field(fieldFor(flag("data")), data, (v) => (data = String(v))).box,
+          field(fieldFor(flag("samples")), samples, (v) => (samples = String(v))).box,
+        ),
+        el("div", { className: "actions-row" }, show, status),
+        out,
+      );
+    }
+
     panel.append(
-      jobBody,
+      ...kids(jobBody, previewBox),
       el("h3", { textContent: "Command" }),
       preview,
       el("div", { className: "actions-row" }, ...kids(runButton, skip, error)),

@@ -8,11 +8,11 @@
 
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { Template } from "@huggingface/jinja";
 import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
-import { readFileBytes, readFileText } from "../io.ts";
+import { acquireRunLock, readFileBytes, readFileText } from "../io.ts";
 import { fetchParquetUrls, fetchRepoDataFiles } from "../data/hf.ts";
 import { parseDataFile, type Row } from "../data/parse.ts";
 import {
@@ -39,7 +39,7 @@ import {
 } from "../train/checkpoint.ts";
 import { type StopState, watchStopRequests } from "../train/stop.ts";
 import { formatCkptLine, formatGrpoLine, STOP_FILE_ENV } from "../train/progress.ts";
-import { loadReward, type RewardFunction } from "../train/rewards.ts";
+import { BUILTIN_REWARD_NAMES, loadReward, type RewardFunction } from "../train/rewards.ts";
 import {
   generateRolloutBatch,
   LlamaServerRolloutEngine,
@@ -235,6 +235,13 @@ async function run(v: Values, stop: StopState): Promise<void> {
   // A new run starts cold, like finetune: the base's momentum comes from another
   // objective and pulls back toward it. Only a continuation reads the sidecar.
   const coldOptimizer = v.has("cold-optimizer") ? v.bool("cold-optimizer") : startStep === 0;
+  // Before anything is read, as in pretrain: two runs on one --out would rename
+  // their checkpoints over each other. The exit handler removes it on every exit.
+  const outDir = dirname(resolve(outPath));
+  if (!existsSync(outDir)) die(`the folder of --out does not exist: ${outDir}`);
+  const lock = await acquireRunLock(outPath);
+  if (lock.kind === "held") die(lock.message);
+  if (lock.line) console.log(lock.line);
   const reward = await loadReward(v.str("reward")).catch((e: Error) => die(e.message));
   const serverName = process.env.GGUF_TRAINER_LLAMA_SERVER || "llama-server";
   const serverBinary = Bun.which(serverName) ??
@@ -698,6 +705,7 @@ A new run (--start-step 0) cold-starts the optimizer, like finetune: the base ch
       type: "string",
       default: "last-number",
       describe: "built-in last-number/boxed/exact/substring, or path/to/file.ts:name",
+      loadsCode: BUILTIN_REWARD_NAMES,
     },
     { name: "prompts", type: "number", default: 16, describe: "prompt rows per update" },
     { name: "samples", type: "number", default: 8, describe: "rollout completions per prompt" },
