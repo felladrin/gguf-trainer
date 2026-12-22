@@ -48,6 +48,7 @@ import {
   flagValue,
   heldOutFromLines,
   optimizerSidecarPath,
+  parseRunLine,
   seriesFromLines,
   stepFromCheckpointPath,
 } from "../shared/runs.ts";
@@ -633,6 +634,7 @@ export class JobRunner {
     return {
       series: seriesFromLines(lines),
       heldOut: heldOutFromLines(lines),
+      run: lines.map(parseRunLine).find((r) => r !== null) ?? null,
       checkpoints: checkpointsFromFiles(s.argv, lines, files).map((c) => ({
         ...c,
         at: times.get(c.step) ?? null,

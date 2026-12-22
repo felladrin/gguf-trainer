@@ -1,8 +1,8 @@
 // GPU training loop: the async twin of ../train/trainer.ts.
 //
-// The loop body is identical to trainLM: same window sampling, same rng call
-// order (so a given seed produces the same batch sequence on both backends),
-// same loss averaging. The one difference is structural: WebGPU readback is
+// The loop body is identical to trainLM: the same stepWindows draws (so a given
+// seed produces the same batch sequence on both backends), the same loss
+// averaging. The one difference is structural: WebGPU readback is
 // async-only, so reading the loss values and parameter gradients requires an
 // `await gpu.sync()` between the backward passes and the optimizer step. That
 // is why this lives in backend/ instead of complicating the reference trainer.
@@ -14,7 +14,13 @@ import { backward } from "../model/autograd.ts";
 import { sequenceLoss } from "../train/loss.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { LanguageModel } from "../model/arch.ts";
-import { maskWindow, sampleWindowStart, type TrainOpts, windowMaxStart } from "../train/trainer.ts";
+import {
+  maskWindow,
+  type StepWindowOpts,
+  stepWindows,
+  type TrainOpts,
+  windowMaxStart,
+} from "../train/trainer.ts";
 import { applyQKClip } from "../train/qk-clip.ts";
 import { toTokenSource } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
@@ -27,7 +33,6 @@ export async function trainLMGpu(
   opts: TrainOpts,
 ): Promise<{ step: number; loss: number }[]> {
   const opt = opts.optimizer;
-  const rng = opts.rng ?? Math.random;
   const logEvery = opts.logEvery ?? 20;
   const params = model.params();
   const tokens = toTokenSource(opts.tokens);
@@ -45,8 +50,14 @@ export async function trainLMGpu(
       gpu.uploadParams(params); // host params changed in the previous opt.step()
 
       const losses: Tensor[] = [];
-      for (let b = 0; b < opts.batchPerStep; b++) {
-        const start = sampleWindowStart(tokens.length, opts.seqLen, rng);
+      const draws = stepWindows({
+        seed: opts.seed,
+        step: (opts.startStep ?? 0) + step,
+        batch: opts.batchPerStep,
+        seqLen: opts.seqLen,
+        length: tokens.length,
+      });
+      for (const { start } of draws) {
         const inputIds = tokens.window(start, opts.seqLen);
         const targetIds = tokens.window(start + 1, opts.seqLen);
         if (opts.supervised) maskWindow(targetIds, opts.supervised, start + 1);
@@ -82,7 +93,10 @@ export interface TrainGpuResidentOpts {
   batchPerStep: number;
   optimizer: MuonGpu;
   logEvery?: number;
-  rng?: () => number;
+  /** Window seed: each step's windows come from stepWindows(seed, startStep + step). */
+  seed: number;
+  /** The global step this call's step 0 is: a resumed run passes the step it resumes at. */
+  startStep?: number;
   onLog?: (step: number, loss: number) => void;
   /** WSD (or any) lr-multiplier by step; applied before each optimizer step. */
   schedule?: (step: number) => number;
@@ -140,13 +154,13 @@ export interface TrainGpuResidentOpts {
    * WSD decay-phase data injection (MiniCPM / Xmodel-2 trick): from `injectFromStep`
    * on, each micro-batch draws from `injectSource` instead of the main tokens with
    * probability `injectFrac`. Used to fold a little instruct/ChatML data into the
-   * cooldown so the base emerges more instructable. All unset -> no injection and
-   * the rng stream is byte-identical to before (the decision rng() is only drawn
-   * when injection is actually active), so kernel parity is unaffected.
+   * cooldown so the base emerges more instructable. The decision is drawn only
+   * while injection is active, so with it off the windows are the ones trainLM
+   * draws for the same seed and step, and kernel parity is unaffected.
    */
   injectSource?: TokenSource;
   injectFrac?: number; // 0..1 probability per micro-batch during the window
-  injectFromStep?: number; // first step injection is eligible (e.g. cooldown start)
+  injectFromStep?: number; // first local step injection is eligible (e.g. cooldown start)
   /**
    * Recycle each micro-batch's transient GPU buffers at the micro-batch boundary
    * instead of holding all `batchPerStep` micro-batches' activations until the
@@ -171,12 +185,50 @@ export interface TrainGpuResidentOpts {
 }
 
 /**
+ * The stepWindows arguments for local step `step` of a trainLMGpuResident call:
+ * the global step, and the inject start moved from local to global. Separate so
+ * a CPU test can check the resume arithmetic of the only trainer pretrain runs.
+ */
+export function residentWindowOpts(
+  opts: Pick<
+    TrainGpuResidentOpts,
+    | "seed"
+    | "startStep"
+    | "batchPerStep"
+    | "seqLen"
+    | "injectSource"
+    | "injectFrac"
+    | "injectFromStep"
+  >,
+  length: number,
+  step: number,
+): StepWindowOpts {
+  const startStep = opts.startStep ?? 0;
+  // WSD decay-phase injection (all optional; off -> no change to the windows).
+  const inject = opts.injectSource;
+  return {
+    seed: opts.seed,
+    step: startStep + step,
+    batch: opts.batchPerStep,
+    seqLen: opts.seqLen,
+    length,
+    inject: inject
+      ? {
+        length: inject.length,
+        frac: opts.injectFrac ?? 0,
+        fromStep: startStep + (opts.injectFromStep ?? 0),
+      }
+      : undefined,
+  };
+}
+
+/**
  * The device-resident twin of trainLMGpu for the GPU optimizer (muon-gpu.ts +
  * adamw-gpu.ts): BOTH param groups, Muon on the hidden matmuls, AdamW on the
  * aux group: keep their weights, moments, and grads on the GPU, so after
  * warm-up only the loss scalars are read back (no per-step aux upload or grad
- * readback). rng call order is identical to trainLM/trainLMGpu: a given seed
- * produces the same batch sequence on every path.
+ * readback). Windows come from stepWindows, as in trainLM/trainLMGpu: a given
+ * seed produces the same batch sequence on every path.
  *
  * Two syncs per step, on purpose: the first flushes forward+backward and reads
  * the loss scalars; the optimizer dispatches are recorded after it, while grads
@@ -190,19 +242,12 @@ export async function trainLMGpuResident(
   opts: TrainGpuResidentOpts,
 ): Promise<{ step: number; loss: number }[]> {
   const opt = opts.optimizer;
-  const rng = opts.rng ?? Math.random;
   const logEvery = opts.logEvery ?? 20;
   const tokens = toTokenSource(opts.tokens);
   if (windowMaxStart(tokens.length, opts.seqLen) < 0) {
     throw new Error("Not enough tokens for one training window");
   }
-
-  // WSD decay-phase injection (all optional; off -> no behavior/rng change).
   const inject = opts.injectSource;
-  const injectFrac = opts.injectFrac ?? 0;
-  const injectFrom = opts.injectFromStep ?? 0;
-  const injectMaxStart = inject ? windowMaxStart(inject.length, opts.seqLen) : -1;
-
   const history: { step: number; loss: number }[] = [];
   let lastCheckpointAt = performance.now();
 
@@ -223,13 +268,10 @@ export async function trainLMGpuResident(
       opt.zeroGrad(); // both groups device-resident: no per-step upload
 
       const losses: Tensor[] = [];
-      for (let b = 0; b < opts.batchPerStep; b++) {
-        // Draw the inject decision (extra rng()) ONLY while injection is active,
-        // so with injection off the rng stream is unchanged (parity preserved).
-        const useInject = inject !== undefined && step >= injectFrom && injectFrac > 0 &&
-          injectMaxStart >= 0 && rng() < injectFrac;
+      const draws = stepWindows(residentWindowOpts(opts, tokens.length, step));
+      for (let b = 0; b < draws.length; b++) {
+        const { start, inject: useInject } = draws[b];
         const src = useInject ? inject! : tokens;
-        const start = sampleWindowStart(src.length, opts.seqLen, rng);
         const inputIds = src.window(start, opts.seqLen);
         const targetIds = src.window(start + 1, opts.seqLen);
         if (opts.supervised && !useInject) maskWindow(targetIds, opts.supervised, start + 1);
