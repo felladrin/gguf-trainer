@@ -54,7 +54,7 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   `--json`, `pretrain` and `finetune` write JSON Lines instead: one `{"type":"step",...}` or
   `{"type":"ckpt",...}` object per progress line (the fields `parseStepLine` and `parseCkptLine`
   return), then one `{"type":"result",...}` with `mode`, `out`, `step`, `bytes`, `optstateBytes`
-  (null for LoRA), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
+  (null for LoRA and `--grad-rank`), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
   lines included, goes to stderr. A stop request writes no result.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:

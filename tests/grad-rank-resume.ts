@@ -139,11 +139,18 @@ try {
       full.code === 1 && /step/.test(last(full.err)),
       `exit ${full.code}: ${last(full.err)}`,
     );
-    const g = cli(...ft, "--out", "g.gguf", "--steps", "3", "--grad-rank", "4");
+    const g = cli(...ft, "--out", "g.gguf", "--steps", "3", "--grad-rank", "4", "--json");
     check(
       "a --grad-rank one of the same pair is not: it loads no sidecar",
-      g.code === 0 && g.out.includes("--grad-rank: ignoring any optimizer state"),
+      g.code === 0 && g.err.includes("--grad-rank: ignoring any optimizer state"),
       `exit ${g.code}: ${last(g.err)}`,
+    );
+    const result = g.code === 0 ? JSON.parse(last(g.out)) : null;
+    check(
+      "its --json result has no sidecar size, as for LoRA",
+      result?.type === "result" && result.optstateBytes === null &&
+        !fs.existsSync(path.join(dir, "g.gguf.optstate")),
+      last(g.out),
     );
 
     console.log("=== stop on request, then resume ===");

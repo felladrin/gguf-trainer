@@ -1076,7 +1076,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       out: outPath,
       step: steps,
       bytes,
-      optstateBytes: lora ? null : optBytes,
+      optstateBytes: lora || gradRankHandle ? null : optBytes,
       ...summary,
     });
   }
