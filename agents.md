@@ -138,8 +138,9 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    cold optimizer, which re-warms momentum over the first few hundred steps rather than failing. A
    `--lora-rank` run neither writes one nor keeps one: see 2b. Its `OPT2` header records the run's
    global step, and a resume that loads it refuses one whose step differs from the GGUF's
-   `gguf_trainer.run.step`. An `OPT1` sidecar, or a GGUF with no run record, cannot be checked: the
-   resume prints one line that says so and loads it.
+   `gguf_trainer.run.step` (`gguf_trainer.grpo.step` for a `grpo` checkpoint, which has no run
+   record). An `OPT1` sidecar, or a GGUF that records no step, cannot be checked: the resume prints
+   one line that says so and loads it.
 4. **Compute is f32.** f16 operands overflow to NaN at these sizes (it reproduced at exactly the
    same step under two different learning rates), and they buy no wall-clock: on wgpu, f16 compute
    is 0.98x on attention itself, so it is not a matter of which kernel dominates.

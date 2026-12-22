@@ -27,10 +27,11 @@ import {
 } from "../model/autograd.ts";
 import type { BPETokenizer } from "../tokenizer/bpe.ts";
 import { requireGPU } from "../backend/webgpu.ts";
-import { MuonGpu, readOptStateFile } from "../backend/muon-gpu.ts";
+import { MuonGpu, readOptStateFile, readOptStateStep } from "../backend/muon-gpu.ts";
 import { applyLora, clearLora } from "../train/lora.ts";
 import { lossChunkModelError, lossChunkValueError } from "../train/loss.ts";
-import { type GGUFWriter, writeGGUFFile } from "../gguf/gguf.ts";
+import { type GGUFWriter, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
+import { checkOptStatePair, readRunRecord } from "../train/run-record.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import {
   commitCheckpoint as commitCheckpointShared,
@@ -56,6 +57,21 @@ import { unreadable, UsageError } from "../cli/args.ts";
 
 function die(message: string): never {
   throw new UsageError(message);
+}
+
+/**
+ * The update a grpo checkpoint is at, which its sidecar records too. Outside
+ * gguf_trainer.run.*: a grpo run has no pretrain or finetune schedule, and a
+ * partial run record there would read as an invalid one.
+ */
+export const GRPO_STEP_KEY = "gguf_trainer.grpo.step";
+
+/** The step a checkpoint's GGUF records: a pretrain or finetune run record's, else grpo's. */
+function checkpointStep(head: Parameters<typeof readRunRecord>[0]): number | undefined {
+  const record = readRunRecord(head);
+  if (record.kind === "record") return record.record.step;
+  const step = head.metadata.get(GRPO_STEP_KEY);
+  return typeof step === "number" && Number.isInteger(step) && step >= 0 ? step : undefined;
 }
 
 interface PreparedPrompt {
@@ -227,6 +243,22 @@ async function run(v: Values, stop: StopState): Promise<void> {
         "llama.cpp, or set GGUF_TRAINER_LLAMA_SERVER to the binary's path",
     );
 
+  // The sidecar the optimizer block loads must be from the step the weights are
+  // from: momentum from another step corrupts the run without an error. Checked
+  // before any data or GPU work, because the answer needs only the two headers.
+  if (loraRank === 0 && !coldOptimizer && existsSync(`${resumePath}.optstate`)) {
+    const head = await readGGUFFileHeader(resumePath).catch(
+      unreadable(`cannot read --resume ${resumePath}`),
+    );
+    const pair = checkOptStatePair(
+      resumePath,
+      checkpointStep(head),
+      await readOptStateStep(`${resumePath}.optstate`),
+    );
+    if (pair.kind === "refuse") die(pair.message);
+    if (pair.kind === "unchecked") console.log(pair.line);
+  }
+
   const input = await inputRows(v.opt("data"), v.opt("source"));
   const loaded = await loadModelFromGGUFFile(resumePath).catch(
     unreadable(`cannot read --resume ${resumePath}`),
@@ -319,10 +351,11 @@ async function run(v: Values, stop: StopState): Promise<void> {
 
     tempDir = mkdtempSync(join(tmpdir(), "gguf-grpo-"));
     const rolloutPath = join(tempDir, "rollout.gguf");
-    const exportWriter = (q: QuantName): GGUFWriter => {
+    const exportWriter = (q: QuantName, atStep: number): GGUFWriter => {
       lora?.merge();
       try {
-        return arch.exportGGUF(model, tokenizer.export(), cfg, { quant: q, name, chatTemplate });
+        return arch.exportGGUF(model, tokenizer.export(), cfg, { quant: q, name, chatTemplate })
+          .meta_u32(GRPO_STEP_KEY, atStep);
       } finally {
         lora?.unmerge();
       }
@@ -357,7 +390,7 @@ async function run(v: Values, stop: StopState): Promise<void> {
       const { bytes, optBytes } = await writeCheckpointTmpShared(
         outPath,
         optStatePath,
-        exportWriter,
+        (q) => exportWriter(q, atStep),
         quant,
         lora !== null,
         opt,

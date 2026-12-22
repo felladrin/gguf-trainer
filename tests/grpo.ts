@@ -495,8 +495,57 @@ if (!gpu) {
         stopStderr,
       );
 
-      // Resume the stopped run as its own message says, and train on from it.
+      // Both halves of the pair record the update they are from, so a resume can
+      // tell a sidecar from another update (#133).
       const { readOptStateFile } = await import("../src/backend/muon-gpu.ts");
+      const { readGGUFFileHeader } = await import("../src/gguf/gguf.ts");
+      const { GRPO_STEP_KEY } = await import("../src/commands/grpo.ts");
+      const ggufStep = fs.existsSync(stopOut)
+        ? (await readGGUFFileHeader(stopOut)).metadata.get(GRPO_STEP_KEY)
+        : null;
+      const sidecarStep = fs.existsSync(`${stopOut}.optstate`)
+        ? (await readOptStateFile(`${stopOut}.optstate`)).step
+        : null;
+      check(
+        "a grpo checkpoint and its sidecar record the update they are from",
+        stoppedAt !== null && ggufStep === stoppedAt && sidecarStep === stoppedAt,
+        `stopped at ${stoppedAt}, GGUF ${ggufStep}, sidecar ${sidecarStep}`,
+      );
+
+      // The same weights beside a sidecar from another update: refused before
+      // the GPU is asked for, with the message pretrain prints for its pairs.
+      const mismatched = path.join(dir, "mismatched.gguf");
+      if (fs.existsSync(stopOut) && stoppedAt !== null) {
+        fs.copyFileSync(stopOut, mismatched);
+        const sidecar = fs.readFileSync(`${stopOut}.optstate`);
+        // OPT2 header: magic, adamT, then the step, each a little-endian u32.
+        sidecar.writeUInt32LE(stoppedAt + 5, 8);
+        fs.writeFileSync(`${mismatched}.optstate`, sidecar);
+      }
+      const refused = runCli([
+        "grpo",
+        ...common,
+        "--resume",
+        mismatched,
+        "--out",
+        path.join(dir, "refused.gguf"),
+        "--start-step",
+        String(stoppedAt),
+        "--updates",
+        String(stoppedAt! + 1),
+      ]);
+      check(
+        "a resume whose sidecar is from another update is refused before any GPU work",
+        stoppedAt !== null && refused.code === 1 &&
+          refused.stderr.includes(
+            `${mismatched}.optstate is from step ${stoppedAt + 5} and ${mismatched} is from step ` +
+              `${stoppedAt}: restore the matching pair, or pass --cold-optimizer`,
+          ) && !refused.stdout.includes("ptimizer") &&
+          !fs.existsSync(path.join(dir, "refused.gguf")),
+        `exit ${refused.code}; ${refused.stdout}${refused.stderr}`,
+      );
+
+      // Resume the stopped run as its own message says, and train on from it.
       const stoppedSteps = fs.existsSync(`${stopOut}.optstate`)
         ? (await readOptStateFile(`${stopOut}.optstate`)).adamT
         : null;
@@ -532,6 +581,7 @@ if (!gpu) {
         "a stopped run resumes at its next update with its optimizer state",
         continued.code === 0 &&
           continued.stdout.includes(`Resumed optimizer state from ${stopOut}.optstate`) &&
+          !continued.stdout.includes("cannot be matched") &&
           stoppedAt !== null &&
           continuedUpdates.join(",") === String(stoppedAt + 1) &&
           continued.stdout.includes(`[ckpt @ ${stoppedAt + 1}]`) && fs.existsSync(continuedOut) &&
