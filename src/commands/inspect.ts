@@ -241,8 +241,8 @@ async function evalRows(files: string[], record: RunRecordRead, model: string): 
     const e = await readJson(file);
     const num = (k: string) => typeof e[k] === "number";
     const str = (k: string) => typeof e[k] === "string";
-    const loss = str("model") && str("data") && str("region") && num("scoredTokens") &&
-      num("loss") && num("perplexity");
+    const loss = str("model") && str("data") && str("region") && num("loss") &&
+      num("perplexity");
     const choice = str("model") && str("task") && num("shots") && num("items") && num("acc") &&
       num("accNorm") && num("chance");
     if (!loss && !choice) die(`${file} is not an eval-loss or eval-choice --json result`);
@@ -265,9 +265,14 @@ async function evalRows(files: string[], record: RunRecordRead, model: string): 
       cells: loss
         ? [
           "eval-loss",
-          `${code(basename(e.data as string))}, ${
-            n(e.scoredTokens as number)
-          } tokens (${e.region})`,
+          // scoredTokens means positions scored only beside regionTokens; before
+          // #160 named that field, scoredTokens held the region size, so a file
+          // without it gets no count rather than the region shown as scored.
+          num("regionTokens") && num("scoredTokens")
+            ? `${code(basename(e.data as string))} (${e.region}, ${
+              n(e.regionTokens as number)
+            } tokens), ${n(e.scoredTokens as number)} positions scored`
+            : `${code(basename(e.data as string))} (${e.region})`,
           `loss ${(e.loss as number).toFixed(4)}, perplexity ${
             (e.perplexity as number).toFixed(2)
           }`,
@@ -390,9 +395,9 @@ async function modelCard(
     out.push(`From ${code(basename(file))}:`, "", table(rows), "");
     out.push(
       sources.length === 0 ? "Sources: not recorded." : [
-        "| Dataset | License | Revision |",
+        "| Dataset | License | Hub main commit at download |",
         "| --- | --- | --- |",
-        ...sources.map((x) => `| ${x.id} | ${x.license} | ${code(String(x.revision))} |`),
+        ...sources.map((x) => `| ${x.id} | ${x.license} | ${code(String(x.hubMainSha))} |`),
       ].join("\n"),
       "",
     );

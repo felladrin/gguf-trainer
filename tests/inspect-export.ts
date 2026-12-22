@@ -197,7 +197,7 @@ try {
           field: "text",
           weight: 1,
           license: "apache-2.0",
-          revision: "abc123",
+          hubMainSha: "abc123",
         }],
         sizeMb: 200,
         parts: 1,
@@ -233,7 +233,8 @@ try {
         seed: 1,
         lossChunk: 0,
         region: "tail",
-        scoredTokens: 4096,
+        regionTokens: 9602,
+        scoredTokens: 8 * 512,
         losses: [3.2, 3.22],
         loss: 3.21094,
         perplexity: 24.8003,
@@ -315,7 +316,7 @@ try {
     check(
       "each eval result is a row, from its own file",
       evals.includes(
-        "| eval-loss | `held.tokens`, 4,096 tokens (tail) | loss 3.2109, perplexity 24.80 | `loss.json` |",
+        "| eval-loss | `held.tokens` (tail, 9,602 tokens), 4,096 positions scored | loss 3.2109, perplexity 24.80 | `loss.json` |",
       ) &&
         evals.includes(
           "| eval-choice | piqa, 0-shot, 200 items | acc 55.0%, acc_norm 57.5% (chance 50.0%) | `piqa.json` |",
@@ -337,6 +338,26 @@ try {
       j.code === 0 && JSON.parse(j.out).parameterCount === json.parameterCount &&
         fs.existsSync(path.join(dir, "j.card.md")),
       j.err.trim(),
+    );
+
+    // Before #160 named regionTokens, scoredTokens held the region size: such a
+    // file gets no count at all rather than the region size shown as scored.
+    const oldLoss = path.join(dir, "old-loss.json");
+    const { regionTokens: _, ...lossDoc } = JSON.parse(fs.readFileSync(evalLoss, "utf8"));
+    fs.writeFileSync(oldLoss, JSON.stringify({ ...lossDoc, scoredTokens: 9602 }));
+    const oldCard = path.join(dir, "old.card.md");
+    const o = cli("inspect", "--model", rec, "--card", oldCard, "--evals", oldLoss);
+    const oc = fs.existsSync(oldCard)
+      ? section(fs.readFileSync(oldCard, "utf8"), "Evaluation")
+      : "";
+    check(
+      "an eval-loss result without regionTokens shows no token count",
+      o.code === 0 &&
+        oc.includes(
+          "| eval-loss | `held.tokens` (tail) | loss 3.2109, perplexity 24.80 | `old-loss.json` |",
+        ) &&
+        !oc.includes("9,602"),
+      o.err.trim() || oc,
     );
 
     const plainCard = path.join(dir, "plain.card.md");
