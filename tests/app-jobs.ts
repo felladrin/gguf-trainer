@@ -21,7 +21,12 @@ import {
 } from "../app/src/bun/jobs.ts";
 import { loginShellPath } from "../app/src/bun/shell-path.ts";
 import { type JobState, newJob } from "../app/src/shared/jobs.ts";
-import { checkpointPrune, flagValue, resumeArgv } from "../app/src/shared/runs.ts";
+import {
+  checkpointPrune,
+  checkpointRowsStale,
+  flagValue,
+  resumeArgv,
+} from "../app/src/shared/runs.ts";
 import { decideRunVerdict, type RunRecord } from "../src/train/run-record.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema } from "../src/cli/args.ts";
@@ -827,6 +832,51 @@ try {
       "and refuses a copy whose record is from another step, naming --start-step",
       copied.kind === "refuse" && copied.message.includes("start-step: given 15 vs checkpoint 20"),
       JSON.stringify(copied),
+    );
+    runner.shutdown();
+  }
+
+  console.log("a run that succeeds with its page open refreshes its checkpoint rows");
+  {
+    const { runner, spawned, job } = fakeRunner("ends-open");
+    const workspace = path.join(tmp, "ends-open", "workspace");
+    const out = path.join(workspace, "m.gguf");
+    const step10 = path.join(workspace, "m-step10.gguf");
+    const step20 = path.join(workspace, "m-step20.gguf");
+    const a = await runner.start("pretrain", ["--out", out, "--keep-checkpoints", "--steps", "30"]);
+    spawned[0].print(ckpt(10));
+    spawned[0].print(ckpt(20));
+    await settle(() => job(a.id).checkpoints.length === 2);
+    for (const p of [out, step10, step20]) fs.writeFileSync(p, "GGUF");
+    const before = job(a.id);
+    const shown = runner.series(a.id).checkpoints;
+    // The final export: a Wrote line and no checkpoint line, then a clean exit.
+    spawned[0].print(
+      `Wrote ${out} (2 MB, 10 tensors, gemma3 ✓, ctx 8192). Next stage resumes with --resume.`,
+    );
+    await settle(() => false, 300);
+    spawned[0].exit(0);
+    await settle(() => job(a.id).status === "succeeded");
+    const after = job(a.id);
+    check(
+      "the update that ends the run adds no checkpoint, only a status",
+      after.status === "succeeded" && after.checkpoints.length === before.checkpoints.length,
+      `${before.status} -> ${after.status}`,
+    );
+    check(
+      "and the page refetches its rows on that update",
+      checkpointRowsStale(shown.length, before, after),
+    );
+    const rows = runner.series(a.id).checkpoints;
+    check(
+      "the refetched rows end with the final export, which offers no Resume",
+      JSON.stringify(rows.map((c) => [c.step, c.path, c.final === true])) ===
+        JSON.stringify([[10, step10, false], [20, step20, false], [30, out, true]]),
+      JSON.stringify(rows.map((c) => [c.step, c.path, c.final])),
+    );
+    check(
+      "a status change to running does not refetch",
+      !checkpointRowsStale(shown.length, { ...before, status: "queued" }, before),
     );
     runner.shutdown();
   }

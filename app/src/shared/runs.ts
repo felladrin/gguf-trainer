@@ -306,6 +306,20 @@ export function checkpointsFromFiles(
   return [...rows.values()].sort((a, b) => a.step - b.step);
 }
 
+/**
+ * Whether the run page's checkpoint rows need a refetch after a job update: a
+ * checkpoint line arrived, or the run just ended. A succeeded run's final
+ * export rewrites --out with no checkpoint line, so the count alone misses it.
+ */
+export function checkpointRowsStale(
+  rowsShown: number,
+  before: { status: string },
+  after: { status: string; checkpoints: unknown[] },
+): boolean {
+  const ended = after.status !== "queued" && after.status !== "running";
+  return after.checkpoints.length !== rowsShown || (ended && before.status !== after.status);
+}
+
 /** The run's --steps: the flag, else the CLI's `Run: <steps> x ...` line, which has the default. */
 function runSteps(argv: string[], lines: string[]): number | null {
   const flag = flagValue(argv, "steps");

@@ -8,6 +8,7 @@ import {
   argvToValues,
   type Checkpoint,
   checkpointPrune,
+  checkpointRowsStale,
   flagValue,
   optimizerSidecarPath,
   resumeArgv,
@@ -375,12 +376,12 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const stop = listen({
     jobUpdate: (job) => {
       if (job?.id !== id) return;
-      const statusChanged = job.status !== current.status;
+      const before = current;
       current = job;
       renderHead(job);
       // Row Resume buttons appear only once the run has ended.
-      if (statusChanged && TRAINS.has(job.command)) renderCheckpoints();
-      if (TRAINS.has(job.command) && job.checkpoints.length !== checkpoints.length) {
+      if (job.status !== before.status && TRAINS.has(job.command)) renderCheckpoints();
+      if (TRAINS.has(job.command) && checkpointRowsStale(checkpoints.length, before, job)) {
         void rpc.request.getRunSeries({ id }).then((s) => {
           checkpoints = s.checkpoints;
           renderCheckpoints();
