@@ -16,7 +16,9 @@ import { GGUFWriter, readGGUF, readGGUFFileHeader } from "../src/gguf/gguf.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 import { tokenizerFingerprint } from "../src/data/tokens.ts";
+import { writeOptStateFile } from "../src/backend/muon-gpu.ts";
 import {
+  checkOptStatePair,
   continuationFlags,
   continuationWarnings,
   decideRunVerdict,
@@ -147,6 +149,29 @@ try {
     tokenizerRecordPath,
     gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f32", run: tokenizerRecord }).build(),
   );
+
+  // Issue #133: a GGUF at step 20 beside a sidecar from step 10, and the same
+  // GGUF beside a sidecar written before the step stamp.
+  const pairRecord: RunRecord = { ...RECORD, step: 20, steps: 40 };
+  const pairPath = path.join(dir, "pair.gguf");
+  const opt1PairPath = path.join(dir, "opt1-pair.gguf");
+  for (const p of [pairPath, opt1PairPath]) {
+    fs.writeFileSync(
+      p,
+      gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f32", run: pairRecord }).build(),
+    );
+  }
+  const tinyState = {
+    muonMomentum: [new Float32Array(3)],
+    adamM: [new Float32Array(2)],
+    adamV: [new Float32Array(2)],
+    adamT: 11,
+  };
+  await writeOptStateFile(`${pairPath}.optstate`, { ...tinyState, step: 10 });
+  // OPT1: magic, adamT, then the lengths and data, with no step.
+  const opt1 = new DataView(new ArrayBuffer(4 * (2 + 2 * 3 + 7))); // header + 3+2+2 f32
+  [0x4f505431, 11, 1, 3, 1, 2, 1, 2].forEach((w, i) => opt1.setUint32(i * 4, w, true));
+  fs.writeFileSync(`${opt1PairPath}.optstate`, new Uint8Array(opt1.buffer));
 
   console.log("\n=== case 1: absent record ===");
   {
@@ -405,6 +430,36 @@ try {
   eq(formatF32(Math.fround(0.01)), "0.01", "lr 0.01 prints as 0.01");
   eq(formatF32(Math.fround(0.003)), "0.003", "aux-lr 0.003 prints as 0.003");
 
+  console.log("\n=== the sidecar's step must match the checkpoint's ===");
+  eq(checkOptStatePair("m.gguf", 20, 20), { kind: "match" }, "a matching pair loads");
+  eq(
+    checkOptStatePair("m.gguf", 5000, 4500),
+    {
+      kind: "refuse",
+      message: "m.gguf.optstate is from step 4500 and m.gguf is from step 5000: " +
+        "restore the matching pair, or pass --cold-optimizer to continue with fresh momentum",
+    },
+    "a pair from different steps is refused with the issue's message",
+  );
+  eq(
+    checkOptStatePair("m.gguf", 20, undefined),
+    {
+      kind: "unchecked",
+      line: "Optimizer state: m.gguf.optstate predates the step stamp, " +
+        "so it cannot be matched to the checkpoint",
+    },
+    "an OPT1 sidecar cannot be checked, and says so",
+  );
+  eq(
+    checkOptStatePair("m.gguf", undefined, 20),
+    {
+      kind: "unchecked",
+      line: "Optimizer state: m.gguf predates the step stamp, so it cannot be matched to " +
+        "m.gguf.optstate",
+    },
+    "a GGUF without a run record cannot be checked, and says so",
+  );
+
   console.log("\n=== CLI refuses before asking for a GPU adapter ===");
   function cli(...args: string[]) {
     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -571,7 +626,7 @@ try {
       "--max-seq",
       "16",
       "--seq-len",
-      "64",
+      "4",
       "--batch",
       "2",
       "--steps",
@@ -586,6 +641,51 @@ try {
       tokenizerResult.exitCode === 1 && tokenizerErr.includes("--resume tokenizer mismatch") &&
         !tokenizerOut.includes("Device:") && !tokenizerOut.includes("continuing anyway"),
       `code=${tokenizerResult.exitCode} ${tokenizerErr.trim()}`,
+    );
+
+    const pairArgs = (resume: string, ...extra: string[]) =>
+      cli(
+        "pretrain",
+        "--data",
+        "missing.tokens",
+        "--out",
+        "pair-out.gguf",
+        "--resume",
+        resume,
+        "--steps",
+        "40",
+        "--start-step",
+        "20",
+        ...extra,
+      );
+    const mismatched = pairArgs(pairPath);
+    const mismatchErr = mismatched.stderr.toString();
+    check(
+      "CLI refuses a GGUF at step 20 beside a sidecar from step 10, before the adapter",
+      mismatched.exitCode === 1 &&
+        mismatchErr.includes(
+          `${pairPath}.optstate is from step 10 and ${pairPath} is from step 20: ` +
+            "restore the matching pair, or pass --cold-optimizer",
+        ) && !mismatched.stdout.toString().includes("Device:"),
+      `code=${mismatched.exitCode} ${mismatchErr.trim()}`,
+    );
+    // Both go on to read --data, which is missing: the point is that the pair
+    // check let them through.
+    const cold = pairArgs(pairPath, "--cold-optimizer");
+    check(
+      "--cold-optimizer skips the pair check",
+      !cold.stderr.toString().includes("is from step") &&
+        cold.stderr.toString().includes("missing.tokens"),
+      `code=${cold.exitCode} ${cold.stderr.toString().trim()}`,
+    );
+    const old = pairArgs(opt1PairPath);
+    check(
+      "an OPT1 sidecar prints the predates line and goes on",
+      old.stdout.toString().includes(
+        `Optimizer state: ${opt1PairPath}.optstate predates the step stamp`,
+      ) && !old.stderr.toString().includes("is from step") &&
+        old.stderr.toString().includes("missing.tokens"),
+      `code=${old.exitCode} ${old.stdout.toString().trim()} | ${old.stderr.toString().trim()}`,
     );
   }
 } finally {
