@@ -292,7 +292,9 @@ export function renderRun(id: string, main: HTMLElement): () => void {
             c.exists
               ? button("Open", () => go({ kind: "model", path: c.path }), "button small")
               : null,
-            c.exists && ended ? button("Resume", () => void resumeFrom(c), "button small") : null,
+            c.exists && ended && !c.final
+              ? button("Resume", () => void resumeFrom(c), "button small")
+              : null,
             c.exists
               ? button("Delete", () => void deleteCheckpoint(c), "button small danger")
               : el("span", { className: "note", textContent: "overwritten by a later one" }),

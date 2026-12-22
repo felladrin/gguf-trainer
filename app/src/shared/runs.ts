@@ -137,6 +137,11 @@ export interface Checkpoint {
   path: string;
   /** False when a later checkpoint has since overwritten the same file. */
   current: boolean;
+  /**
+   * The run's final export, written to --out at --steps after training: there
+   * are no steps left to resume from it.
+   */
+  final?: boolean;
   /** The file exists on disk now. */
   exists: boolean;
   sizeMB: number;
@@ -238,6 +243,15 @@ export function checkpointsFromFiles(
   for (const c of logged) byStep.set(c.step, { loss: c.loss, sizeMB: c.sizeMB });
   const lastLogged = logged.at(-1)?.step ?? null;
   const keep = argv.includes("--keep-checkpoints");
+  // After training, the CLI writes its final export to --out at --steps and
+  // says so: --out then holds that step, not the last checkpoint's.
+  const finalStep =
+    lines.some((l) =>
+        l.startsWith(`Wrote ${out} (`) && l.endsWith("Next stage resumes with --resume.")
+      )
+      ? runSteps(argv, lines)
+      : null;
+  const outStep = finalStep ?? lastLogged;
 
   // One row per step: a keep run writes both `<out>` and `<out>-stepN.gguf`
   // for its last save, but that is one checkpoint, not two.
@@ -248,7 +262,7 @@ export function checkpointsFromFiles(
       rows.set(row.step, row);
       return;
     }
-    const canonicalLatest = (c: Checkpoint) => c.path === out && c.step === lastLogged;
+    const canonicalLatest = (c: Checkpoint) => c.path === out && c.step === outStep;
     if (canonicalLatest(row) && !canonicalLatest(prev)) {
       rows.set(row.step, row);
     } else if (!canonicalLatest(prev) && prev.loss === null && row.loss !== null) {
@@ -259,13 +273,14 @@ export function checkpointsFromFiles(
   };
 
   for (const f of files) {
-    const step = f.step ?? (f.path === out ? lastLogged : null);
+    const step = f.step ?? (f.path === out ? outStep : null);
     if (step === null) continue;
     const meta = byStep.get(step);
     add({
       step,
       path: f.path,
-      current: keep ? true : step === lastLogged,
+      current: keep ? true : step === outStep,
+      ...(f.path === out && finalStep !== null ? { final: true } : {}),
       exists: true,
       sizeMB: f.sizeMB,
       loss: meta?.loss ?? null,
@@ -277,7 +292,7 @@ export function checkpointsFromFiles(
   for (const c of logged) {
     const path = keep ? stepCheckpointPath(out, c.step) : out;
     if (rows.has(c.step)) continue;
-    const isLatest = c.step === lastLogged;
+    const isLatest = c.step === outStep;
     add({
       step: c.step,
       path,
@@ -289,6 +304,17 @@ export function checkpointsFromFiles(
   }
 
   return [...rows.values()].sort((a, b) => a.step - b.step);
+}
+
+/** The run's --steps: the flag, else the CLI's `Run: <steps> x ...` line, which has the default. */
+function runSteps(argv: string[], lines: string[]): number | null {
+  const flag = flagValue(argv, "steps");
+  if (flag !== null) return Number(flag);
+  for (const l of lines) {
+    const m = /^Run: (\d+) x /.exec(l);
+    if (m) return Number(m[1]);
+  }
+  return null;
 }
 
 /** The loss curve, as parallel arrays: all points, kept for the hover readout and redraws. */

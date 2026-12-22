@@ -28,6 +28,7 @@ import {
   checkpointsFromFiles,
   checkpointsFromLog,
   decimate,
+  flagValue,
   optimizerSidecarPath,
   resumeArgv,
   type Series,
@@ -40,6 +41,21 @@ import { schema as cliSchema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
 import { stepCheckpointPath as engineStepPath } from "../src/commands/pretrain.ts";
 import { formatCkptLine, formatStepLine } from "../src/train/progress.ts";
+import { decideRunVerdict, type RunRecord } from "../src/train/run-record.ts";
+
+const RECORD: RunRecord = {
+  mode: "pretrain",
+  step: 0,
+  steps: 30,
+  lr: 0.01,
+  auxLr: 0.003,
+  batch: 8,
+  seqLen: 512,
+  loraRank: 0,
+  data: "d.tokens",
+  dataBytes: 4,
+  tokenizer: "a".repeat(64),
+};
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -563,6 +579,82 @@ console.log("\n=== the chart and the checkpoints ===");
       prune.latest.step === 20 &&
       same(prune.doomed.map((c) => c.path), ["/o/m-step10.gguf"]),
     JSON.stringify(prune),
+  );
+
+  // A succeeded run: after the last checkpoint at 20, the CLI writes its final
+  // export to --out at --steps (30) and prints the Wrote line. Each file's run
+  // record holds the step it was written at.
+  const done = [
+    ...lines,
+    "",
+    "Wrote /o/m.gguf (2 MB, 10 tensors, gemma3 ✓, ctx 8192) + m.gguf.optstate (3 MB). Next stage resumes with --resume.",
+    "=== pretrain complete ===",
+  ];
+  const doneArgv = [
+    "--data",
+    "d.tokens",
+    "--out",
+    "/o/m.gguf",
+    "--keep-checkpoints",
+    "--steps",
+    "30",
+  ];
+  const recordStep: Record<string, number> = {
+    "/o/m.gguf": 30,
+    "/o/m-step10.gguf": 10,
+    "/o/m-step20.gguf": 20,
+  };
+  const doneRows = checkpointsFromFiles(doneArgv, done, keepFiles);
+  check(
+    "a succeeded keep run shows the kept step 20 file and the final export at step 30",
+    same(doneRows.map((c) => [c.step, c.path]), [
+      [10, "/o/m-step10.gguf"],
+      [20, "/o/m-step20.gguf"],
+      [30, "/o/m.gguf"],
+    ]),
+    JSON.stringify(doneRows),
+  );
+  const verdicts = doneRows.map((c) => {
+    const plan = c.final ? null : resumeArgv("pretrain", doneArgv, c.step, c.path);
+    if (!plan?.ok) return [c.step, "no resume"];
+    const v = decideRunVerdict({
+      file: c.path,
+      mode: "pretrain",
+      record: { ...RECORD, step: recordStep[c.path], steps: 30 },
+      startStepGiven: true,
+      startStep: Number(flagValue(plan.argv, "start-step")),
+      steps: Number(flagValue(plan.argv, "steps")),
+      lr: RECORD.lr,
+      auxLr: RECORD.auxLr,
+    });
+    return [c.step, v.kind === "refuse" ? v.message : v.kind];
+  });
+  check(
+    "every Resume a succeeded run offers passes the run-record gate, and the final export offers none",
+    same(verdicts, [[10, "continue"], [20, "continue"], [30, "no resume"]]),
+    JSON.stringify(verdicts),
+  );
+  const defaultSteps = checkpointsFromFiles(
+    ["--out", "/o/m.gguf"],
+    ["Run: 30 x 8 x 512 = 0M tokens (1.0 epochs of 0M), eos=2", ...done],
+    [{ path: "/o/m.gguf", sizeMB: 2, step: null }],
+  );
+  check(
+    "without --steps in the argv, the final export's step comes from the Run line",
+    same(defaultSteps.at(-1)?.step, 30) && defaultSteps.at(-1)?.final === true,
+    JSON.stringify(defaultSteps),
+  );
+  const donePlain = checkpointsFromFiles(["--out", "/o/m.gguf", "--steps", "30"], done, [
+    { path: "/o/m.gguf", sizeMB: 2, step: null },
+  ]);
+  check(
+    "a succeeded plain run: both logged checkpoints were overwritten by the final export",
+    same(donePlain.map((c) => [c.step, c.exists, c.final === true]), [
+      [10, false, false],
+      [20, false, false],
+      [30, true, true],
+    ]),
+    JSON.stringify(donePlain),
   );
 }
 
