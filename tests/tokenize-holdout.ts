@@ -250,6 +250,31 @@ try {
     );
   }
 
+  // A cut that fails (too few tokens to hold out 99.999%) under another
+  // tokenizer leaves the tokenizer beside the old tokens as it was: the cut runs
+  // before the tokenizer is written, so old tokens never sit beside a new one.
+  const other = new BPETokenizer();
+  other.train(words.join(" "), 290);
+  const otherPath = join(dir, "other.tokenizer.json");
+  await writeFile(otherPath, JSON.stringify(other.export()));
+  const pairBefore = [`${split}.tokenizer.json`, ...kept].map((p) => readFileSync(p));
+  const tooMuch = await run([
+    "tokenize",
+    "--text",
+    textPath,
+    "--out",
+    split,
+    "--tokenizer",
+    otherPath,
+    "--holdout",
+    "99.999",
+  ]);
+  ok(
+    tooMuch.code !== 0 && tooMuch.err.includes("too few to hold out") &&
+      [`${split}.tokenizer.json`, ...kept].every((p, i) => readFileSync(p).equals(pairBefore[i])),
+    `a failed cut must leave the tokenizer and the split as they were (exit ${tooMuch.code}): ${tooMuch.err}`,
+  );
+
   // A plain re-run writes the whole stream again, so the old held-out file is now
   // the tail of the training file. It must not survive to be scored.
   const again = await run([

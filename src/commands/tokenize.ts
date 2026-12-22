@@ -249,13 +249,14 @@ async function tokenize(v: Values) {
     console.log(
       `Round-trip: disk token file matches encoded ids at ${probes.length} part head(s) ✓`,
     );
-    // Before the rename: new tokens must never sit beside an older tokenizer.json,
-    // even for the moment before the stamp is written.
-    if (tokenizerSource !== tokenizerPath) {
-      await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
-    }
     if (holdout > 0) {
       split = await cutHoldout(partPath, heldPartPath, holdout, tok.vocabSize, tok.eosId);
+    }
+    // Before the rename: new tokens must never sit beside an older tokenizer.json,
+    // even for the moment before the stamp is written. And last before it: a step
+    // that fails after this write would leave the old tokens beside a new one.
+    if (tokenizerSource !== tokenizerPath) {
+      await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
     }
     verified = true;
   } finally {
