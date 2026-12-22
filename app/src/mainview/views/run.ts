@@ -365,7 +365,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     const { lines } = await rpc.request.getRunLog({ id, tail: 1_000_000 });
     try {
       const report = parseBatteryReport(
-        lines.filter((l) => l.stream === "out").map((l) => l.text).join("\n"),
+        lines.filter((l: LogLine) => l.stream === "out").map((l: LogLine) => l.text).join("\n"),
       );
       batteryBox.replaceChildren(
         el("h2", { textContent: "Side by side" }),
