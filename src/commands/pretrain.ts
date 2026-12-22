@@ -22,7 +22,7 @@
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
 import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
@@ -323,7 +323,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   // Before any data is read: two runs on one --out would rename their
   // checkpoints over each other. The exit handler removes it on every exit.
-  const lock = acquireRunLock(v.str("out"));
+  const outDir = dirname(resolve(v.str("out")));
+  if (!existsSync(outDir)) die(`the folder of --out does not exist: ${outDir}`);
+  const lock = await acquireRunLock(v.str("out"));
   if (lock.kind === "held") die(lock.message);
   if (lock.line) console.log(lock.line);
   const stop = watchStopRequests(stopFile);

@@ -57,11 +57,12 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   - A `--lora-rank` run writes no sidecar, so it leaves the GGUF alone.
   - A kill before the first checkpoint leaves nothing.
 - **One run per `--out`.** `pretrain` and `finetune` create `<out>.lock` (pid, host, start time,
-  command) before they read any data, and remove it on every exit that runs exit handlers: a normal
-  end, exit 2 after a stop request, the immediate exit of a second request, and an error. A second
-  run on the same `--out` exits 1 while the first runs. SIGKILL and power loss leave the file
-  behind; the next run takes it over with one line when its pid is not running on this host, when
-  it was taken before this machine booted, or when it cannot be read. A lock from another host (a
+  command) before they read any data, and remove it on every exit that runs exit handlers (a normal
+  end, exit 2 after a stop request, the immediate exit of a second request, and an error) and on
+  SIGTERM. A second run on the same `--out` exits 1 while the first runs, and of runs started at the
+  same moment exactly one trains. SIGKILL and power loss leave the file behind; the next run takes
+  it over with one line when its pid is not running on this host, when it was taken before this
+  machine booted, or when it cannot be read and is older than 10 seconds. A lock from another host (a
   shared or synced folder) is never taken over: stop that run, or remove the file. Readers
   (`eval-loss`, `eval-choice`, `generate`, `inspect`) ignore the lock: they read the renamed file,
   which is always complete.

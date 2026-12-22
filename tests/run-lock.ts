@@ -84,6 +84,16 @@ try {
       v.kind === "stale" ? v.line : v.kind,
     );
   }
+  {
+    // Created and not written yet: its run is between the two calls.
+    const young = judgeRunLock("out.gguf", null, here, () => true, 100);
+    const old = judgeRunLock("out.gguf", null, here, () => true, 60_000);
+    check(
+      "an unreadable lock younger than the write grace is held, an older one stale",
+      young.kind === "held" && young.message.includes("has not written") && old.kind === "stale",
+      young.kind === "held" ? young.message : young.kind,
+    );
+  }
 
   console.log("\n=== the lock file ===");
   const out = path.join(dir, "a.gguf");
@@ -95,7 +105,7 @@ try {
     runLockPath(out),
   );
   {
-    const a = acquireRunLock(out);
+    const a = await acquireRunLock(out);
     check("a free --out is taken", a.kind === "taken" && a.line === undefined);
     const lock = JSON.parse(fs.readFileSync(runLockPath(out), "utf8"));
     check(
@@ -104,7 +114,7 @@ try {
         typeof lock.startedAt === "number" && typeof lock.command === "string",
       JSON.stringify(lock),
     );
-    const b = acquireRunLock(out);
+    const b = await acquireRunLock(out);
     check(
       "a second take by a live process is refused",
       b.kind === "held" && b.message.includes(`pid ${process.pid}`),
@@ -119,7 +129,7 @@ try {
       runLockPath(out),
       JSON.stringify({ pid, host: os.hostname(), startedAt: Date.now(), command: "pretrain" }),
     );
-    const a = acquireRunLock(out);
+    const a = await acquireRunLock(out);
     check(
       "a dead pid's lock is taken over with one line",
       a.kind === "taken" && a.line !== undefined && a.line.includes(`pid ${pid}`),
@@ -131,7 +141,7 @@ try {
   }
   {
     // Someone else's lock: release must not remove it.
-    const a = acquireRunLock(out);
+    const a = await acquireRunLock(out);
     check("a free --out is taken again", a.kind === "taken");
     const theirs = JSON.stringify({ pid: deadPid(), host: "elsewhere", startedAt: 1 });
     fs.writeFileSync(runLockPath(out), theirs);
@@ -141,6 +151,100 @@ try {
       fs.existsSync(runLockPath(out)) && fs.readFileSync(runLockPath(out), "utf8") === theirs,
     );
     fs.rmSync(runLockPath(out), { force: true });
+  }
+
+  console.log("\n=== runs that start at the same moment ===");
+  // Real processes, released together by a shared start time: a lock checked in
+  // one process says nothing about two racing. Each worker takes the lock,
+  // holds it while the others try, and prints whether it got it. Both review
+  // races on 0287e89 showed up within a few rounds: a lock seen before its
+  // owner wrote it (fresh), and a stale lock removed after another run had
+  // already replaced it (stale).
+  {
+    const io = path.join(root, "src", "io.ts");
+    const worker = `
+      const { acquireRunLock } = await import(${JSON.stringify(io)});
+      const [out, at] = [process.argv[1], Number(process.argv[2])];
+      while (Date.now() < at) {}
+      const r = await acquireRunLock(out);
+      console.log(r.kind);
+      if (r.kind === "taken") await new Promise((ok) => setTimeout(ok, 900));
+    `;
+    const WORKERS = 12;
+    const modes = ["fresh", "stale"] as const;
+    const counts: Record<string, number[]> = { fresh: [], stale: [] };
+    for (let round = 0; round < 3; round++) {
+      // Both modes at once, on their own --out, to keep the test short.
+      await Promise.all(modes.map(async (mode) => {
+        const out = path.join(dir, `race-${mode}-${round}.gguf`);
+        if (mode === "stale") {
+          fs.writeFileSync(
+            runLockPath(out),
+            JSON.stringify({ pid: deadPid(), host: os.hostname(), startedAt: Date.now() }),
+          );
+        }
+        const at = String(Date.now() + 700);
+        const procs = Array.from(
+          { length: WORKERS },
+          () => Bun.spawn([process.execPath, "-e", worker, out, at], { stdout: "pipe" }),
+        );
+        const lines = await Promise.all(procs.map((p) => new Response(p.stdout).text()));
+        await Promise.all(procs.map((p) => p.exited));
+        counts[mode].push(lines.filter((l) => l.trim() === "taken").length);
+      }));
+    }
+    for (const mode of modes) {
+      check(
+        `${WORKERS} runs started together on one --out (${mode} lock): exactly one takes it, every round`,
+        counts[mode].every((n) => n === 1),
+        `holders per round: ${counts[mode].join(", ")}`,
+      );
+    }
+  }
+  {
+    // The settle window, without a race to win: another run that judged an
+    // older lock stale removes this run's new lock 100 ms after it was written
+    // and writes its own. The taker must see that and back off.
+    const out = path.join(dir, "late.gguf");
+    const taking = acquireRunLock(out); // creates and writes before it first waits
+    const theirs = { pid: process.pid, host: os.hostname(), startedAt: Date.now() - 1 };
+    await new Promise((ok) => setTimeout(ok, 100));
+    fs.rmSync(runLockPath(out));
+    fs.writeFileSync(runLockPath(out), JSON.stringify(theirs));
+    const r = await taking;
+    check(
+      "a run whose lock was replaced 100 ms after it took it backs off",
+      r.kind === "held" && r.message.includes(`pid ${process.pid}`),
+      r.kind === "held" ? r.message : "took it",
+    );
+    if (r.kind === "taken") r.release();
+    fs.rmSync(runLockPath(out), { force: true });
+  }
+  {
+    // SIGTERM skips the exit handlers; the lock must go anyway, and the process
+    // must still die of the signal (the app reports "stopped by SIGTERM").
+    const out = path.join(dir, "term.gguf");
+    const io = path.join(root, "src", "io.ts");
+    const p = Bun.spawn([
+      process.execPath,
+      "-e",
+      `const { acquireRunLock } = await import(${JSON.stringify(io)});
+       const r = await acquireRunLock(process.argv[1]);
+       console.log(r.kind);
+       setTimeout(() => {}, 10000);`,
+      out,
+    ], { stdout: "pipe" });
+    const reader = p.stdout.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    const held = fs.existsSync(runLockPath(out));
+    p.kill("SIGTERM");
+    await p.exited;
+    check(
+      "SIGTERM removes the lock, and the run still dies of SIGTERM",
+      first.trim() === "taken" && held && !fs.existsSync(runLockPath(out)) &&
+        p.signalCode === "SIGTERM",
+      `printed ${first.trim()}, held ${held}, signal ${p.signalCode}, code ${p.exitCode}`,
+    );
   }
 
   console.log("\n=== the CLI ===");
@@ -165,6 +269,24 @@ try {
     check(
       "and leaves the other run's lock in place",
       fs.existsSync(path.join(dir, "held.gguf.lock")),
+    );
+  }
+  {
+    const r = cli(
+      "pretrain",
+      "--data",
+      "missing.tokens",
+      "--out",
+      "nowhere/x.gguf",
+      "--steps",
+      "1",
+    );
+    const err = r.stderr.toString();
+    check(
+      "an --out in a missing folder is a usage error naming the folder, not the lock",
+      r.exitCode === 1 && err.includes("the folder of --out does not exist") &&
+        err.includes("nowhere") && !err.includes(".lock"),
+      `code=${r.exitCode} ${err.trim()}`,
     );
   }
   {
