@@ -180,6 +180,7 @@ mock.module(path.join(root, "app/src/mainview/app.ts"), () => ({
       }),
       getRunSeries: async () => ({
         series: { steps: [], losses: [] },
+        heldOut: { set: null, steps: [], losses: [] },
         // Step 6000 was overwritten: it cannot be picked.
         checkpoints: [ckpt(4000, true), ckpt(2000, true), ckpt(6000, false)].sort((a, b) =>
           a.step - b.step
