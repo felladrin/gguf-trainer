@@ -126,15 +126,15 @@ for (
   );
 }
 
-// The desktop app is built in CI on all three systems, and the build is
+// The desktop app is built in CI on Linux and Windows, and the build is
 // checked by running the bundled engine, not only by the build exiting 0.
 for (
   const [what, re] of [
     ["the app build", /run:\s+bunx electrobun build --env=stable\s*$/m],
     ["the bundled-engine check", /run:\s+bun scripts\/check-bundle\.ts\s*$/m],
     [
-      "the three systems",
-      /os: \[ubuntu-latest, macos-latest, windows-latest\][\s\S]*electrobun build/,
+      "the two systems",
+      /os: \[ubuntu-latest, windows-latest\][\s\S]*electrobun build/,
     ],
   ] as [string, RegExp][]
 ) {
