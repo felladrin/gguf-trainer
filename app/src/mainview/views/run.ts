@@ -2,6 +2,14 @@
 // actions that start it again.
 
 import { displayCommand } from "../../shared/argv.ts";
+import {
+  BATTERY_COMMAND,
+  batteryArgv,
+  batteryDecoding,
+  batteryHeadings,
+  parseBatteryReport,
+  readsAsBattery,
+} from "../../shared/battery.ts";
 import { type JobState, stepsAtRisk, stopAcknowledged } from "../../shared/jobs.ts";
 import type { LogLine } from "../../shared/rpc.ts";
 import {
@@ -71,6 +79,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const actions = el("div", { className: "actions-row wrap" });
   const chartBox = el("section", { className: "section" });
   const ckptBox = el("section", { className: "section" });
+  const batteryBox = el("section", { className: "section" });
   const log = el("div", { className: "log mono", role: "log" });
   const failureBox = el("div");
   const logState = { total: 0, loading: true };
@@ -80,6 +89,8 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   // Points that arrive while the whole-log series loads; replayed after it, past its last step.
   let early: { step: number; loss: number; ckpt: boolean }[] | null = [];
   let checkpoints: (Checkpoint & { at: number | null })[] = [];
+  /** Checkpoint paths picked for the prompt battery; kept across redraws of the table. */
+  const picked = new Set<string>();
 
   main.append(
     el(
@@ -89,6 +100,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       actions,
       chartBox,
       ckptBox,
+      batteryBox,
       el("section", { className: "section" }, el("h2", { textContent: "Log" }), failureBox, log),
     ),
   );
@@ -322,6 +334,87 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     renderCheckpoints();
   };
 
+  /** Start the battery over the picked checkpoints, in the table's step order. */
+  const batteryRow = () => {
+    for (const p of picked) {
+      if (!checkpoints.some((c) => c.exists && c.path === p)) picked.delete(p);
+    }
+    const paths = checkpoints.filter((c) => c.exists && picked.has(c.path)).map((c) => c.path);
+    const error = el("span", { className: "note" });
+    const start = button(
+      paths.length === 2 ? "Compare these two on the prompt battery" : "Run the prompt battery",
+      async () => {
+        if (start.disabled) return;
+        start.disabled = true;
+        try {
+          const argv = batteryArgv(paths);
+          const { id: next } = await rpc.request.startJob({ command: BATTERY_COMMAND, argv });
+          go({ kind: "run", id: next });
+        } catch (e) {
+          error.textContent = (e as Error).message;
+          start.disabled = false;
+        }
+      },
+    );
+    start.disabled = paths.length === 0;
+    return el(
+      "div",
+      { className: "actions-row" },
+      start,
+      el("span", {
+        className: "note",
+        textContent: paths.length === 0
+          ? "Tick checkpoints to read them side by side on the same prompts: two make an A/B."
+          : `${paths.length} picked. It queues behind any running GPU job.`,
+      }),
+      error,
+    );
+  };
+
+  /** A finished battery: each prompt in a row, each checkpoint's completion in a column. */
+  const renderBattery = async (r: JobState) => {
+    if (!readsAsBattery(r) || r.status !== "succeeded") return;
+    const { lines } = await rpc.request.getRunLog({ id, tail: 1_000_000 });
+    try {
+      const report = parseBatteryReport(
+        lines.filter((l: LogLine) => l.stream === "out").map((l: LogLine) => l.text).join("\n"),
+      );
+      batteryBox.replaceChildren(
+        el("h2", { textContent: "Side by side" }),
+        el("p", { className: "note", textContent: batteryDecoding(report) }),
+        el(
+          "table",
+          { className: "table side-by-side" },
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              ...["prompt", ...batteryHeadings(report)].map((t) => el("th", { textContent: t })),
+            ),
+          ),
+          el(
+            "tbody",
+            {},
+            ...report.prompts.map((p, i) =>
+              el(
+                "tr",
+                {},
+                el("td", { className: "prompt", textContent: p }),
+                ...report.checkpoints.map((c) => el("td", { textContent: c.completions[i] })),
+              )
+            ),
+          ),
+        ),
+      );
+    } catch (e) {
+      batteryBox.replaceChildren(
+        note(`The battery output could not be read: ${(e as Error).message}`, "error"),
+      );
+    }
+  };
+
   const renderCheckpoints = () => {
     if (!TRAINS.has(r0.command)) return;
     const prune = checkpointPrune(checkpoints, runOut);
@@ -330,6 +423,22 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       el(
         "tr",
         {},
+        el(
+          "td",
+          {},
+          c.exists
+            ? el("input", {
+              type: "checkbox",
+              checked: picked.has(c.path),
+              title: "pick for the prompt battery",
+              onchange: (e: Event) => {
+                if ((e.target as HTMLInputElement).checked) picked.add(c.path);
+                else picked.delete(c.path);
+                renderCheckpoints();
+              },
+            })
+            : null,
+        ),
         el("td", { textContent: String(c.step) }),
         el("td", { className: "mono", textContent: basename(c.path), title: c.path }),
         el("td", { textContent: c.exists ? `${c.sizeMB} MB` : "–" }),
@@ -364,7 +473,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
             el(
               "tr",
               {},
-              ...["step", "file", "size", "loss", "time", ""].map((t) =>
+              ...["", "step", "file", "size", "loss", "time", ""].map((t) =>
                 el("th", { textContent: t })
               ),
             ),
@@ -375,6 +484,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
           className: "note",
           textContent: "No checkpoint yet. A run writes one every --checkpoint-every steps.",
         }),
+      rows.length ? batteryRow() : null,
       prune.reason ? note(prune.reason) : prune.doomed.length > 0
         ? el(
           "div",
@@ -405,6 +515,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   };
 
   renderHead(r0);
+  void renderBattery(r0);
   void renderFailure(r0);
   if (TRAINS.has(r0.command)) {
     chart = new LossChart();
@@ -435,6 +546,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       renderHead(job);
       // Row Resume buttons appear only once the run has ended.
       if (job.status !== before.status && TRAINS.has(job.command)) renderCheckpoints();
+      if (job.status !== before.status) void renderBattery(job);
       if (TRAINS.has(job.command) && checkpointRowsStale(checkpoints.length, before, job)) {
         void rpc.request.getRunSeries({ id }).then((s) => {
           checkpoints = s.checkpoints;
