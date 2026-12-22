@@ -932,3 +932,13 @@ details.more > .fields {
 .prompt {
   resize: vertical;
 }
+
+/* The prompt battery: completions keep their own line breaks, and a row reads top-down. */
+.side-by-side td {
+  white-space: pre-wrap;
+  vertical-align: top;
+}
+
+.side-by-side td.prompt {
+  color: var(--muted);
+}

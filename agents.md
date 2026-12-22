@@ -398,6 +398,15 @@ through llama.cpp with a repetition penalty. `generate` is greedy by default, bu
 greedy decoding and read worse than it is; keep the battery and preset fixed so checkpoints stay
 comparable.
 
+`battery --models a.gguf,b.gguf` runs a fixed prompt list over checkpoints without llama.cpp and
+prints each prompt with every checkpoint's completion under it (`--json` for one document). It
+refuses checkpoints that do not share a tokenizer, checked from their headers before any weights
+load, and stops with exit 1 when a file's step or tokenizer differs at its turn (a training run
+saved over it meanwhile). It records the sampler: greedy by default, with `--repeat-penalty 1.15`, or seeded with
+`--temperature`. The default list, `src/eval/battery-rp.txt`, is the PROMPTS array of
+`scripts/eval-rp-completions.sh`, and `tests/battery.ts` fails when the two differ. In the app,
+tick checkpoints on a training run's page to run it; a finished battery shows as a table.
+
 With `--chat`, `--messages` takes a JSON array of `{role, content}` turns or a path to one and must
 end with a user turn; `--prompt` is a single-user-turn shorthand. The conversation renders through
 the checkpoint's `tokenizer.chat_template` metadata, the `.template.txt` from `chat-corpus` passed
@@ -421,6 +430,20 @@ GGUF, the run from its record, the quants beside it with measured sizes, and the
 results (`--evals`) when passed. It refuses a data card whose files, bytes or tokenizer differ from
 the run record, and an eval that scored another file or step. A value no source holds reads "not
 recorded" or "unknown", never a default.
+
+### Share or re-run a run
+
+Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts, or, when the folder of `--out` does not exist yet, when it succeeds (the command's own check for a missing folder must see it missing): the argv, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). A run whose `--resume` names its own `--out` appends an entry; a fresh run, or a `--resume` from another file (a base model, as `grpo` always takes), replaces the file; a `--dry-run` writes none; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
+
+It holds no absolute path, home path, environment, token, hostname or user name. Paths are relative to the run's tree root, the nearest folder holding the manifest and the run's files (`rootUp` folders above the manifest), and never contain `..`. A file that would put that root at the filesystem root or above the home folder, such as data in the home folder with the output under `/tmp`, is stored as its file name alone and listed in `external`.
+
+```
+bun cli.ts rerun --manifest out/base.gguf.run.json --root .              # the same flags again
+bun cli.ts rerun --manifest out/base.gguf.run.json --export docs/measurements/base.run.json
+bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on another machine
+```
+
+`--root` names the folder the run reads and writes under; it may be left out only when every file is under the manifest's folder. A manifest can come from anyone, so `rerun` checks every comma-separated part of every value of a path-kind flag (from the command's own flag definitions) and refuses, with exit 1 and the flag named: a part that is absolute or climbs out with `..`; a part the manifest does not list in `pathFlags`, unless it is a Hugging Face dataset id (`owner/name`) naming nothing on disk; an output not listed in `pathFlags`; a stamp key outside the root; a value of a code-loading flag (marked `loadsCode` in its definition, as `grpo --reward` is) other than its built-in names, since anything else is imported and `rerun` never loads code a manifest names; and a command this CLI lacks. It also refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. It re-runs the configuration; bit-exact results are not claimed. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it or read a file from outside their folder.
 
 ### Run the desktop app
 
