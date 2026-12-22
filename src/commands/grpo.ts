@@ -216,7 +216,9 @@ async function run(v: Values, stop: StopState): Promise<void> {
   if (badChunk) die(badChunk);
   const quant = v.str("checkpoint-precision") as QuantName;
   const zeroOnTruncation = v.bool("zero-on-truncation");
-  const coldOptimizer = v.bool("cold-optimizer");
+  // A new run starts cold, like finetune: the base's momentum comes from another
+  // objective and pulls back toward it. Only a continuation reads the sidecar.
+  const coldOptimizer = v.has("cold-optimizer") ? v.bool("cold-optimizer") : startStep === 0;
   const reward = await loadReward(v.str("reward")).catch((e: Error) => die(e.message));
   const serverName = process.env.GGUF_TRAINER_LLAMA_SERVER || "llama-server";
   const serverBinary = Bun.which(serverName) ??
@@ -300,8 +302,15 @@ async function run(v: Values, stop: StopState): Promise<void> {
     } else if (!coldOptimizer && existsSync(`${resumePath}.optstate`)) {
       opt.importState(await readOptStateFile(`${resumePath}.optstate`));
       console.log(`Resumed optimizer state from ${resumePath}.optstate`);
+    } else if (coldOptimizer) {
+      console.log(
+        "Optimizer cold-starts: " +
+          (v.has("cold-optimizer")
+            ? "--cold-optimizer"
+            : "a new run (--start-step 0); --no-cold-optimizer inherits the sidecar"),
+      );
     } else {
-      console.log("Optimizer cold-starts");
+      console.log(`No optimizer state at ${resumePath}.optstate; optimizer cold-starts`);
     }
     // The optimizer uploads its trainable groups. This also uploads frozen base
     // weights under LoRA, which are not in its param groups.
@@ -597,7 +606,11 @@ at temperature 0. Custom rewards use --reward path/to/file.ts:name.
 
 Ctrl+C or GGUF_TRAINER_STOP_FILE finishes the current update, writes a matching checkpoint pair,
 prints [ckpt @ N] and exits 2. Resume with --resume <out> --start-step N and the same --updates.
-A second request exits at once; a request on the last update finishes with exit 0.`,
+A second request exits at once; a request on the last update finishes with exit 0.
+
+A new run (--start-step 0) cold-starts the optimizer, like finetune: the base checkpoint's
+.optstate holds momentum from another objective. A continuation (--start-step above 0) reads the
+--resume checkpoint's sidecar. --cold-optimizer / --no-cold-optimizer overrides either.`,
   examples: [
     "grpo --resume instruct.gguf --out rl.gguf --data prompts.jsonl --updates 100 --reward last-number",
     "grpo --resume instruct.gguf --out rl.gguf --source owner/math:default:question --template chat.template.txt --updates 100",
@@ -726,7 +739,8 @@ A second request exits at once; a request on the last update finishes with exit 
     {
       name: "cold-optimizer",
       type: "boolean",
-      describe: "ignore the resume checkpoint's optimizer sidecar",
+      describe:
+        "ignore the resume checkpoint's .optstate sidecar (default: on at --start-step 0, off for a continuation)",
     },
     {
       name: "name",
