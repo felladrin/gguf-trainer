@@ -71,6 +71,52 @@ for (const [step, loss, rate, el, eta] of stepCases) {
 }
 
 const mem = { pool: 39_123_456_789, state: 1_204_000_000, total: 40_327_456_789 };
+
+// Since #147 pretrain adds tok/s, the aux group's grad norm and resident GPU
+// bytes. Without them the line is the old one byte for byte (above), so logs
+// written before the change, and demo's lines, still parse.
+check(
+  "a step line with the run fields reads as written",
+  formatStepLine(500, 3.21987, 0.214, 2336.4, 405000, {
+    tokPerSec: 1753.3,
+    gradNorm: 0.812345,
+    mem,
+  }) ===
+    `${
+      oldStep(500, 3.21987, 0.214, 2336.4, 405000)
+    }  (1753 tok/s, aux grad norm 0.8123, 40327MB gpu)`,
+);
+const runCases: [string, number | null, number | null][] = [
+  ["a healthy norm", 0.812345, 0.8123],
+  ["a large norm", 123456.7, 123500],
+  ["a tiny norm", 0.0000123456, 0.00001235],
+  ["no norm (clip off)", null, null],
+  ["a NaN norm", NaN, NaN],
+];
+for (const [label, gradNorm, want] of runCases) {
+  const line = formatStepLine(88000, 2.5, 0.2777, 316800, 0, { tokPerSec: 4549.6, gradNorm, mem });
+  const p = parseStepLine(line);
+  check(
+    `run fields, ${label}: parse back`,
+    p !== null && p.step === 88000 && p.loss === 2.5 && p.tokPerSec === 4550 &&
+      p.memMB === 40327 &&
+      (want === null
+        ? p.auxGradNorm === null
+        : Number.isNaN(want)
+        ? Number.isNaN(p.auxGradNorm)
+        : p.auxGradNorm === want),
+    line,
+  );
+}
+{
+  const p = parseStepLine(oldStep(500, 3.21987, 0.214, 2336.4, 405000));
+  check(
+    "an old step line parses, without the run fields",
+    p !== null && p.step === 500 && !("tokPerSec" in p) && !("auxGradNorm" in p) &&
+      !("memMB" in p),
+    JSON.stringify(p),
+  );
+}
 const ckptCases = [
   { step: 500, file: "base.gguf", bytes: 378_901_234, opt: 1_504_000_000, lora: false },
   { step: 88000, file: "my model v2.gguf", bytes: 1_000, opt: 0, lora: true },

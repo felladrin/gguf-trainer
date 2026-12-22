@@ -1144,6 +1144,9 @@ async function adamwGpuParity(gpu: WebGPUBackend) {
   // GPU.
   const gpuParams = shapes.map((s, i) => new Tensor(bases[i].slice(), s, true));
   const gpuOpt = new AdamWGpu(gpu, gpuParams, opts);
+  // The pre-clip global norm the step line prints (#147): read after the step,
+  // it must be the norm of the grads that step clipped, on both clip branches.
+  const norms: [number | null, number][] = [];
   for (let step = 0; step < gradScale.length; step++) {
     for (let i = 0; i < gpuParams.length; i++) {
       gpuParams[i].grad.set(grads[step][i]);
@@ -1151,8 +1154,18 @@ async function adamwGpuParity(gpu: WebGPUBackend) {
     }
     gpuOpt.recordStep();
     await gpu.sync();
+    let ssq = 0;
+    for (const g of grads[step]) for (const x of g) ssq += x * x;
+    norms.push([await gpuOpt.gradNorm?.() ?? null, Math.sqrt(ssq)]);
   }
   await gpuOpt.syncWeightsToHost();
+
+  const normsOk = norms.every(([got, want]) => got !== null && Math.abs(got - want) <= 1e-5 * want);
+  if (!normsOk) failures++;
+  console.log(
+    `  ${normsOk ? "ok " : "FAIL"} GPU AdamW grad norm after each step is the norm it clipped  ` +
+      norms.map(([g, w]) => `${g}/${w.toPrecision(6)}`).join(" "),
+  );
 
   let ok = true;
   for (let i = 0; i < refParams.length; i++) {
@@ -1192,6 +1205,7 @@ async function muonTrajectoryParity(gpu: WebGPUBackend) {
 
   const gpuModel = new Gemma3Model(cfg, mulberry32(5));
   const gg = gpuModel.paramGroups();
+  const logged: unknown[] = [];
   const gpuHist = await trainLMGpuResident(gpuModel, gpu, {
     tokens,
     seqLen,
@@ -1200,9 +1214,15 @@ async function muonTrajectoryParity(gpu: WebGPUBackend) {
     optimizer: new MuonGpu(gpu, gg.muon, gg.aux, hyper),
     logEvery: 1,
     rng: mulberry32(7),
+    onLog: (_step, _loss, run) => logged.push(run?.auxGradNorm),
   });
 
   let ok = true;
+  // The aux group's grad norm reaches every printed step (clip is on here).
+  if (logged.length !== steps || !logged.every((g) => typeof g === "number" && g > 0)) {
+    console.log(`    aux grad norms passed to onLog: ${JSON.stringify(logged)}`);
+    ok = false;
+  }
   if (gpuHist.length !== refHist.length) {
     console.log(`    history length ${gpuHist.length} != ${refHist.length}`);
     ok = false;

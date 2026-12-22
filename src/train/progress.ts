@@ -21,16 +21,31 @@ export function formatMem(r: ResidentBytes): string {
   })`;
 }
 
+/** What pretrain adds to its step line since #147; demo's line has none of it. */
+export interface StepRunFields {
+  /** rate x batch x seq-len (invariant 5). */
+  tokPerSec: number;
+  /** The aux group's pre-clip grad norm (AdamW's clip input), or null with the clip off. */
+  gradNorm: number | null;
+  mem: ResidentBytes;
+}
+
 export function formatStepLine(
   step: number,
   loss: number,
   rate: number,
   elapsedSec: number,
   etaSec: number,
+  run?: StepRunFields,
 ): string {
-  return `  step ${String(step).padStart(7)}  loss ${loss.toFixed(4)}  (${rate.toFixed(3)} st/s, ${
-    (elapsedSec / 60).toFixed(1)
-  }min, eta ${fmtEta(etaSec)})`;
+  const line = `  step ${String(step).padStart(7)}  loss ${loss.toFixed(4)}  (${
+    rate.toFixed(3)
+  } st/s, ${(elapsedSec / 60).toFixed(1)}min, eta ${fmtEta(etaSec)})`;
+  if (!run) return line;
+  const norm = run.gradNorm === null ? "--" : String(Number(run.gradNorm.toPrecision(4)));
+  return `${line}  (${run.tokPerSec.toFixed(0)} tok/s, aux grad norm ${norm}, ${
+    (run.mem.total / 1e6).toFixed(0)
+  }MB gpu)`;
 }
 
 export function formatCkptLine(c: {
@@ -60,6 +75,12 @@ export interface StepLine {
   minutes: number;
   /** `d:hh:mm:ss`, or `--:--:--:--` before the rate is known. */
   eta: string;
+  /** Absent on a line without the run fields (before #147, or from demo). */
+  tokPerSec?: number;
+  /** Null when the line printed `--`: the clip, which computes it, was off. */
+  auxGradNorm?: number | null;
+  /** Resident GPU bytes in decimal megabytes, as printed. */
+  memMB?: number;
 }
 
 /** A parsed `[ckpt @ N]` line. Sizes are decimal megabytes, as printed. */
@@ -79,7 +100,10 @@ export interface CkptLine {
 
 // Number fields are `\S+` rather than digit classes so a NaN loss still parses:
 // a diverged run is exactly when a caller most needs to read the line.
-const STEP_RE = /^ {2}step +(\d+) {2}loss (\S+) {2}\((\S+) st\/s, (\S+)min, eta (\S+)\)$/;
+const STEP_RE = new RegExp(
+  String.raw`^ {2}step +(\d+) {2}loss (\S+) {2}\((\S+) st/s, (\S+)min, eta (\S+)\)` +
+    String.raw`(?: {2}\((\d+) tok/s, aux grad norm (\S+), (\d+)MB gpu\))?$`,
+);
 const CKPT_RE = new RegExp(
   String.raw`^ {2}\[ckpt @ (\d+)\] (.+) (\d+)MB (?:\(no optstate: lora\)|\+ optstate (\d+)MB), ` +
     String.raw`loss (\S+), (\S+) st/s, eta (\S+), mem (\d+)MB gpu \(pool (\d+) \+ state (\d+)\)$`,
@@ -95,6 +119,11 @@ export function parseStepLine(line: string): StepLine | null {
     rate: Number(m[3]),
     minutes: Number(m[4]),
     eta: m[5],
+    ...(m[6] === undefined ? {} : {
+      tokPerSec: Number(m[6]),
+      auxGradNorm: m[7] === "--" ? null : Number(m[7]),
+      memMB: Number(m[8]),
+    }),
   };
 }
 
