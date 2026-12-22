@@ -7,7 +7,7 @@
 //
 // Run: bun --no-install tests/run-manifest.ts
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -16,6 +16,7 @@ import { runWithManifest } from "../src/cli/run-manifest.ts";
 import { chatCorpusCommand } from "../src/commands/chat-corpus.ts";
 import { pretrainCommand, TRAIN_SEEDS } from "../src/commands/pretrain.ts";
 import {
+  checkContained,
   manifestPath,
   noteAdapter,
   relativizeArgv,
@@ -230,6 +231,51 @@ try {
     self.code === 1 && self.err.includes('"rerun"'),
     `an entry for rerun itself is refused: ${self.err}`,
   );
+  // A value the manifest does not list as a path stays raw and would be read
+  // from the cwd: every comma part of it must be a Hugging Face id naming nothing local.
+  mkdirSync(join(dir, "outside"));
+  writeFileSync(join(dir, "outside", "secret.txt"), "a secret");
+  const unlistedText = (argv0: string) => ({
+    argv: ["--text", argv0, "--out", "o", "--tokenizer", "in/base.tokenizer.json"],
+    pathFlags: ["out", "tokenizer"],
+  });
+  for (
+    const [name, value] of [
+      ["comma-abs", `in/raw.txt,${join(dir, "outside", "secret.txt")}`],
+      ["comma-up", "in/raw.txt,../outside/secret.txt"],
+      ["cwd-rel", "outside/secret.txt"],
+      ["listed-comma-abs", `in/raw.txt,${join(dir, "outside", "secret.txt")}`],
+    ] as const
+  ) {
+    const e = name === "listed-comma-abs"
+      ? { argv: unlistedText(value).argv }
+      : unlistedText(value);
+    rmSync(join(R, "o.tokens"), { force: true });
+    const r = await crafted(name, e);
+    check(
+      r.code === 1 && r.err.includes("--text") && !existsSync(join(R, "o.tokens")),
+      `${name}: --text ${value} is refused before anything is read: ${r.code} ${r.err}`,
+    );
+  }
+  const spec = { flags: [{ name: "data", path: "file-in" }, { name: "out", path: "prefix-out" }] };
+  const entryWith = (data: string) =>
+    ({
+      argv: ["--data", data, "--out", "o"],
+      pathFlags: ["out"],
+      stamps: {},
+    }) as unknown as RunEntry;
+  const refuses = (data: string) => {
+    try {
+      checkContained(spec, entryWith(data), R, dir);
+      return false;
+    } catch (e) {
+      return e instanceof UsageError && e.message.includes("--data");
+    }
+  };
+  check(!refuses("HuggingFaceTB/smol-smoltalk"), "an unlisted Hugging Face id passes");
+  check(refuses("https://example.com/x.jsonl"), "an unlisted URL is refused");
+  check(!refuses("org-a/set-a,org-b/set-b"), "an unlisted list is checked part by part");
+  check(refuses("in/raw.txt"), "an unlisted id-shaped value naming a file under --root is refused");
   const up = await cli(["rerun", "--manifest", join(R, "fine.run.json")], dir);
   check(up.code === 0, `an entry with every file under the manifest needs no --root: ${up.err}`);
   if (failures.length > 0) {

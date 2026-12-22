@@ -88,8 +88,8 @@ async function run(v: Values) {
 
   const entry = manifest.runs[n - 1];
   const cmd = find(entry.command);
-  checkContained(cmd, entry);
   const root = given !== undefined ? resolve(given) : defaultRoot(entry, manifestFile);
+  checkContained(cmd, entry, root, process.cwd());
   const mismatch = stampMismatch(entry, root);
   if (mismatch !== null) fail(mismatch);
   const argv = resolveArgv(cmd, entry, root);
@@ -117,8 +117,10 @@ record of the schedule.
 rerun rebuilds entry --entry (1, the original run, by default) with its paths resolved under
 --root, refuses when a recorded .tokens file's stamp does not match the file found there, and
 runs it. --root may be left out only when every file is under the manifest's folder. A manifest
-can come from anyone, so rerun refuses a path value that is absolute or climbs out of --root
-with .., an output the manifest does not list as a path, and a command this CLI lacks. It
+can come from anyone, so rerun checks every comma-separated part of every path flag's value.
+It refuses a part that is absolute or climbs out of --root with .., a part the manifest does
+not list as a path unless it is a Hugging Face dataset id naming nothing on disk, an output
+the manifest does not list as a path, and a command this CLI lacks. It
 needs a GPU when the recorded command does. The same configuration runs again; bit-exact
 results are not claimed.
 

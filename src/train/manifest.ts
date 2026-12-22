@@ -214,14 +214,20 @@ function unsafeValue(value: string): string | null {
 }
 
 /**
- * Refuse an entry from a manifest someone else may have written before it runs:
- * every value of a flag the CLI declares a path must be a relative path inside
- * the root, an output path must be listed as one, and so must every stamp key.
- * The CLI's own flag definitions decide which flags are paths, so a new path
- * flag is covered without a list here.
+ * Refuse an entry from a manifest someone else may have written before it runs.
+ * Every comma-separated part of every value of a flag the CLI declares a path
+ * is checked. A part the manifest lists as a path must be relative, without
+ * `..`, so it resolves inside `root`. A part it does not list stays raw and
+ * would be read relative to the process's cwd, so it passes only as a Hugging
+ * Face dataset id (`owner/name`, the one non-path value a path flag takes:
+ * chat-corpus --data) that names nothing on disk under `root` or `cwd`.
+ * Anything else, a URL included, is refused. An output must be listed, and
+ * every stamp key must be a contained path. The CLI's own flag definitions
+ * decide which flags are paths, so a new path flag is covered without a list.
  */
-export function checkContained(cmd: FlagSpec, entry: RunEntry): void {
+export function checkContained(cmd: FlagSpec, entry: RunEntry, root: string, cwd: string): void {
   const listed = new Set(entry.pathFlags);
+  const hfId = /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/;
   mapValues(cmd, entry.argv, (f, value) => {
     if (!f.path) return value;
     if (!listed.has(f.name) && isOutput(f.path)) {
@@ -229,11 +235,14 @@ export function checkContained(cmd: FlagSpec, entry: RunEntry): void {
         `--${f.name} ${value} is an output the manifest does not list in pathFlags; refusing to write it`,
       );
     }
-    // An unlisted input value is a Hugging Face id or a URL; it must not be a path either.
-    const parts = listed.has(f.name) ? value.split(",") : [value];
-    for (const p of parts) {
-      if (!listed.has(f.name) && /^[a-z]+:\/\//i.test(p)) continue;
-      const why = unsafeValue(p);
+    for (const p of value.split(",")) {
+      const why = listed.has(f.name)
+        ? unsafeValue(p)
+        : !hfId.test(p) || p.split("/").includes("..")
+        ? "is not listed in pathFlags and is not a Hugging Face dataset id"
+        : existsSync(resolve(root, p)) || existsSync(resolve(cwd, p))
+        ? "is not listed in pathFlags but names a local file"
+        : null;
       if (why) throw new UsageError(`--${f.name} ${p} ${why}; refusing to run this entry`);
     }
     return value;
