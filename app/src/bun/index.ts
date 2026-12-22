@@ -9,6 +9,7 @@ import { type CliSchema, parseSchema } from "../shared/schema.ts";
 import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
+import { runAgainPlan } from "./run-again.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
 const selftest = selftestSetup(Bun.env.GGUF_TRAINER_APP_SELFTEST);
@@ -119,6 +120,11 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       startJob: async ({ command, argv }) => ({
         id: (await (await runner).start(command, argv)).id,
       }),
+      runAgainPlan: async ({ id }) => {
+        const job = (await runner).list().find((j) => j.id === id);
+        if (!job) return { ok: false, reason: `no run ${id}` };
+        return runAgainPlan(job, (await schema).commands.find((c) => c.name === job.command));
+      },
       startChatJob: async ({ model, messages, maxTokens }) => ({
         id: (await (await runner).startChat(model, messages, maxTokens)).id,
       }),

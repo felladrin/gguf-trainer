@@ -66,6 +66,7 @@ import {
   TANH_PARTS,
 } from "./wgsl.ts";
 import type { AttnDims } from "./wgsl.ts";
+import { noteAdapter } from "../train/manifest.ts";
 
 // --- Minimal structural WebGPU types -----------------------------------------
 // Deliberately local: TypeScript's WebGPU declarations vary across runtimes and
@@ -2005,6 +2006,7 @@ export async function initWebGPU(): Promise<WebGPUBackend | null> {
     maxComputeInvocationsPerWorkgroup: num("maxComputeInvocationsPerWorkgroup"),
     f16: !!device.features?.has?.("shader-f16"),
   };
+  noteAdapter(String(name), caps.vendor, caps.architecture);
   return new WebGPUBackend(
     device,
     String(name),

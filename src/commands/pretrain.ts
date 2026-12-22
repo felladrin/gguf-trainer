@@ -81,6 +81,10 @@ import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 
+/** The fixed seeds a training run uses, recorded in its run manifest. Batch order is
+ * seeded with `batches + startStep`, so each resume segment draws different windows. */
+export const TRAIN_SEEDS = { init: 1234, lora: 4321, batches: 7 } as const;
+
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
 const TRAIN_SAMPLE_MB = 12; // BPE converges on a few MB; no need to scan the whole corpus
@@ -588,7 +592,11 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     v,
   );
   if (seqLen > cfg.maxSeq) die(`seqLen ${seqLen} exceeds context_length ${cfg.maxSeq}`);
-  const model = arch.build(cfg, mulberry32(1234), baseWidth === hidden ? undefined : { baseWidth });
+  const model = arch.build(
+    cfg,
+    mulberry32(TRAIN_SEEDS.init),
+    baseWidth === hidden ? undefined : { baseWidth },
+  );
   console.log(
     `Model: ${arch.describe(cfg)}, ~${(arch.paramCount(cfg) / 1e6).toFixed(1)}M params`,
   );
@@ -619,7 +627,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // build, and the freeze has to be in place before any forward materializes the
   // weights on device, or entryFor allocates a full-size gradient buffer for
   // every one of them and the memory win never appears.
-  const lora = loraRank > 0 ? applyLora(model, loraRank, loraAlpha, mulberry32(4321)) : null;
+  const lora = loraRank > 0
+    ? applyLora(model, loraRank, loraAlpha, mulberry32(TRAIN_SEEDS.lora))
+    : null;
   if (lora) {
     const total = arch.paramCount(cfg);
     console.log(
@@ -874,7 +884,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     reclaimTransients: flags.has("reclaim"),
     lossChunk,
     logEvery: Math.max(1, Math.round(steps / 100)),
-    rng: mulberry32(7 + startStep), // vary batches across resume segments
+    rng: mulberry32(TRAIN_SEEDS.batches + startStep), // vary batches across resume segments
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     shouldStop: () => stop.requested,
