@@ -373,6 +373,8 @@ try {
 
     const refused = (label: string, want: string, ...extra: string[]) => {
       const out = path.join(dir, "refused.card.md");
+      // A case that wrongly writes the card must not fail the cases after it.
+      fs.rmSync(out, { force: true });
       const x = cli("inspect", "--model", rec, ...extra);
       check(
         `refused: ${label}`,
@@ -429,6 +431,14 @@ try {
       wrote("step-eval.json", { ...choice, step: 2000 }),
     );
     refused(
+      "an eval of a file with no run step, for a checkpoint that has one",
+      "no recorded step",
+      "--card",
+      out,
+      "--evals",
+      wrote("null-step-eval.json", { ...choice, step: null }),
+    );
+    refused(
       "a JSON file that is neither eval result",
       "is not an eval-loss or eval-choice --json result",
       "--card",
@@ -436,6 +446,7 @@ try {
       "--evals",
       wrote("junk.json", { hello: 1 }),
     );
+    fs.rmSync(out, { force: true });
     const noRecord = cli(
       "inspect",
       "--model",

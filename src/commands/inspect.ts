@@ -250,15 +250,14 @@ async function evalRows(files: string[], record: RunRecordRead, model: string): 
       die(`${file}: it scored ${basename(e.model as string)}, not ${basename(model)}`);
     }
     // --out is overwritten at every checkpoint, so the name alone does not say
-    // which weights were scored; a result that records its step must match.
-    if (typeof e.step === "number") {
+    // which weights were scored; a result that records its step must match, and
+    // null (the scored file had no run record) cannot be this recorded checkpoint.
+    if (e.step !== undefined) {
       const at = record.kind === "record" ? record.record.step : undefined;
-      if (e.step !== at) {
-        die(
-          `${file}: it scored step ${e.step}, but ${basename(model)} is at ${
-            at === undefined ? "no recorded step" : `step ${at}`
-          }`,
-        );
+      if ((e.step ?? undefined) !== at) {
+        const scored = e.step === null ? "a file with no recorded step" : `step ${e.step}`;
+        const here = at === undefined ? "no recorded step" : `step ${at}`;
+        die(`${file}: it scored ${scored}, but ${basename(model)} is at ${here}`);
       }
     }
     rows.push({
