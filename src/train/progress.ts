@@ -37,8 +37,8 @@ export function formatCkptLine(c: {
   step: number;
   file: string;
   bytes: number;
-  /** Null for a --lora-rank run, which writes no optimizer sidecar. */
-  optBytes: number | null;
+  /** Sidecar bytes, or why there is none: --lora-rank and --grad-rank write no sidecar. */
+  optBytes: number | "lora" | "grad-rank";
   loss: number;
   rate: number;
   etaSec: number;
@@ -46,7 +46,9 @@ export function formatCkptLine(c: {
 }): string {
   return `  [ckpt @ ${c.step}] ${c.file} ${(c.bytes / 1e6).toFixed(0)}MB ` +
     `${
-      c.optBytes === null ? "(no optstate: lora)" : `+ optstate ${(c.optBytes / 1e6).toFixed(0)}MB`
+      typeof c.optBytes === "string"
+        ? `(no optstate: ${c.optBytes})`
+        : `+ optstate ${(c.optBytes / 1e6).toFixed(0)}MB`
     }, ` +
     `loss ${c.loss.toFixed(3)}, ${c.rate.toFixed(3)} st/s, eta ${fmtEta(c.etaSec)}, ` +
     `mem ${formatMem(c.mem)}`;
@@ -67,7 +69,7 @@ export interface CkptLine {
   step: number;
   file: string;
   sizeMB: number;
-  /** Null for a --lora-rank run. */
+  /** Null for a --lora-rank or --grad-rank run. */
   optstateMB: number | null;
   loss: number;
   rate: number;
@@ -81,7 +83,8 @@ export interface CkptLine {
 // a diverged run is exactly when a caller most needs to read the line.
 const STEP_RE = /^ {2}step +(\d+) {2}loss (\S+) {2}\((\S+) st\/s, (\S+)min, eta (\S+)\)$/;
 const CKPT_RE = new RegExp(
-  String.raw`^ {2}\[ckpt @ (\d+)\] (.+) (\d+)MB (?:\(no optstate: lora\)|\+ optstate (\d+)MB), ` +
+  String.raw`^ {2}\[ckpt @ (\d+)\] (.+) (\d+)MB ` +
+    String.raw`(?:\(no optstate: (?:lora|grad-rank)\)|\+ optstate (\d+)MB), ` +
     String.raw`loss (\S+), (\S+) st/s, eta (\S+), mem (\d+)MB gpu \(pool (\d+) \+ state (\d+)\)$`,
 );
 

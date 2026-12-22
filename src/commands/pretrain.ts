@@ -872,7 +872,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
           step,
           file: basename(outPath),
           bytes,
-          optBytes: lora || gradRankHandle ? null : optBytes,
+          optBytes: lora ? "lora" : gradRankHandle ? "grad-rank" : optBytes,
           loss: lastLoss,
           rate,
           etaSec: (steps - step) / rate,

@@ -80,7 +80,7 @@ for (const c of ckptCases) {
     step: c.step,
     file: c.file,
     bytes: c.bytes,
-    optBytes: c.lora ? null : c.opt,
+    optBytes: c.lora ? "lora" : c.opt,
     loss: 2.71828,
     rate: 0.25,
     etaSec: 3600,
@@ -103,6 +103,30 @@ for (const c of ckptCases) {
   };
   check(`ckpt ${c.step}: parses back`, same(p, want), JSON.stringify(p));
 }
+// A --grad-rank run also writes no sidecar, and the line names that reason
+// rather than "lora".
+const gradRankLine = formatCkptLine({
+  step: 40,
+  file: "grad.gguf",
+  bytes: 14_000_000,
+  optBytes: "grad-rank",
+  loss: 2.71828,
+  rate: 0.25,
+  etaSec: 3600,
+  mem,
+});
+check(
+  "grad-rank ckpt: names its own reason",
+  gradRankLine.startsWith("  [ckpt @ 40] grad.gguf 14MB (no optstate: grad-rank), "),
+  gradRankLine,
+);
+const gradRankParsed = parseCkptLine(gradRankLine);
+check(
+  "grad-rank ckpt: parses back with no optstate",
+  gradRankParsed !== null && gradRankParsed.optstateMB === null && gradRankParsed.step === 40 &&
+    gradRankParsed.stateMB === 1204,
+  JSON.stringify(gradRankParsed),
+);
 check(
   "formatMem matches the ckpt line's mem field",
   formatMem(mem) === "40327MB gpu (pool 39123 + state 1204)",
