@@ -360,7 +360,7 @@ async function tinyTrainingGate(gpu: WebGPUBackend): Promise<void> {
     batchPerStep: 1,
     optimizer: opt,
     logEvery: 1,
-    rng: mulberry32(7),
+    seed: 7,
   });
   ok(
     hist.length === 2 && hist.every((h) => Number.isFinite(h.loss)),

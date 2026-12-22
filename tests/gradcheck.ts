@@ -1440,7 +1440,7 @@ async function main() {
           aux: { lr: 3e-3, clip: 1.0 },
         }),
         logEvery: 100,
-        rng: mulberry32(3),
+        seed: 3,
       });
       const r = rms(model.forward(ids).data);
       if (!(r > 0.01 && r < 2)) ok = false; // bounded, no explosion/collapse

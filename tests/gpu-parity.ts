@@ -479,7 +479,7 @@ async function reclaimTransientsParity(gpu: WebGPUBackend) {
       batchPerStep,
       optimizer: new MuonGpu(gpu, g.muon, g.aux, hyper),
       logEvery: 1,
-      rng: mulberry32(7),
+      seed: 7,
       reclaimTransients,
       lossChunk,
     });
@@ -1316,7 +1316,7 @@ async function muonTrajectoryParity(gpu: WebGPUBackend) {
     batchPerStep,
     optimizer: new Muon(cg.muon, cg.aux, hyper),
     logEvery: 1,
-    rng: mulberry32(7),
+    seed: 7,
   });
 
   const gpuModel = new Gemma3Model(cfg, mulberry32(5));
@@ -1328,7 +1328,7 @@ async function muonTrajectoryParity(gpu: WebGPUBackend) {
     batchPerStep,
     optimizer: new MuonGpu(gpu, gg.muon, gg.aux, hyper),
     logEvery: 1,
-    rng: mulberry32(7),
+    seed: 7,
   });
 
   let ok = true;
@@ -1384,7 +1384,7 @@ async function wsdScheduleParity(gpu: WebGPUBackend) {
     optimizer: new Muon(cg.muon, cg.aux, hyper),
     schedule,
     logEvery: 1,
-    rng: mulberry32(7),
+    seed: 7,
   });
 
   const gpuModel = new Gemma3Model(cfg, mulberry32(5));
@@ -1397,7 +1397,7 @@ async function wsdScheduleParity(gpu: WebGPUBackend) {
     optimizer: new MuonGpu(gpu, gg.muon, gg.aux, hyper),
     schedule,
     logEvery: 1,
-    rng: mulberry32(7),
+    seed: 7,
   });
 
   let ok = true;
@@ -1446,7 +1446,7 @@ async function qkClipTrajectoryParity(gpu: WebGPUBackend) {
     optimizer: new Muon(cg.muon, cg.aux, hyper),
     qkClipTau: tau,
     logEvery: 1,
-    rng: mulberry32(7),
+    seed: 7,
   });
 
   const gpuModel = new Gemma3Model(cfg, mulberry32(5));
@@ -1459,7 +1459,7 @@ async function qkClipTrajectoryParity(gpu: WebGPUBackend) {
     optimizer: new MuonGpu(gpu, gg.muon, gg.aux, hyper),
     qkClipTau: tau,
     logEvery: 1,
-    rng: mulberry32(7),
+    seed: 7,
   });
 
   let ok = true;
@@ -1579,7 +1579,7 @@ async function recomputeMemoryGate() {
           aux: { lr: 3e-3, weightDecay: 0, clip: 1 },
         }),
         logEvery: 100,
-        rng: mulberry32(7),
+        seed: 7,
         reclaimTransients: reclaim,
       });
       return gpu.residentBytes().pool;
@@ -1890,7 +1890,7 @@ async function residentReadbackGate() {
             aux: { lr: 3e-3, weightDecay: 0, clip: 1 },
           }),
           logEvery: 100,
-          rng: mulberry32(7),
+          seed: 7,
           reclaimTransients: true,
           // The trainer already instruments the sync this is about, the one its
           // own comment calls "loss scalars only". The step's LAST sync is the
@@ -2815,7 +2815,7 @@ async function checkpointCadence(gpu: WebGPUBackend) {
       batchPerStep: 1,
       optimizer: new MuonGpu(gpu, g.muon, g.aux, hyper),
       logEvery: 100,
-      rng: mulberry32(7),
+      seed: 7,
       onCheckpoint: (step) => {
         hit.push(step);
       },
