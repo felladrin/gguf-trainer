@@ -22,6 +22,8 @@
 
 import { basename } from "node:path";
 import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
+import { readGGUFFileHeader } from "../gguf/gguf.ts";
+import { readRunRecord } from "../train/run-record.ts";
 import {
   freezeForScoring,
   lossChunkModelError,
@@ -354,6 +356,8 @@ export function argminPerChar(sums: number[], choices: string[]): number {
 /** What `eval-choice --json` prints. Rates and chance are fractions; the text prints percent. */
 export function evalChoiceResult(r: {
   model: string;
+  /** The checkpoint's recorded step, or null without a run record. */
+  step: number | null;
   task: string;
   shots: number;
   limit: number;
@@ -366,6 +370,7 @@ export function evalChoiceResult(r: {
 }) {
   return {
     model: r.model,
+    step: r.step,
     task: r.task,
     shots: r.shots,
     limit: r.limit,
@@ -398,6 +403,11 @@ async function evalChoice(v: Values) {
   // Scoring never runs backward, and a gradient buffer per parameter would be
   // allocated once and staged back to the host on every scored choice.
   freezeForScoring(model);
+  // Which checkpoint was scored: --out is overwritten at every save, so the
+  // path alone does not say. Text output is unchanged; the JSON carries it.
+  const record = readRunRecord(await readGGUFFileHeader(modelPath));
+  if (record.kind === "invalid") console.log(`${record.message}; the result records no step`);
+  const step = record.kind === "record" ? record.record.step : null;
   const badForModel = lossChunkModelError(lossChunk, cfg.vocabSize, cfg.arch, model);
   if (badForModel) die(badForModel);
 
@@ -498,6 +508,7 @@ async function evalChoice(v: Values) {
     if (v.bool("json")) {
       writeJson(evalChoiceResult({
         model: modelPath,
+        step,
         task: taskName,
         shots,
         limit,

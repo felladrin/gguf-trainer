@@ -852,6 +852,10 @@ details.more > .fields {
   border-color: var(--chart-heldout);
 }
 
+.link.best {
+  font-weight: 600;
+}
+
 .key.trend {
   border-top: 2px dashed var(--text);
 }

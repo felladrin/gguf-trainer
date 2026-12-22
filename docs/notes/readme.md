@@ -10,6 +10,7 @@ For how to use the trainer, read [agents.md](../../agents.md). For what is true 
 
 | Note                                               | What it holds                                                                                      |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| [grad-rank.md](grad-rank.md)                       | grad-rank, LoRA, and full comparison at equal steps and equal wall clock, with controls            |
 | [continue-pretraining.md](continue-pretraining.md) | how continual pre-training was done, the hard constraints, and the compute reality                 |
 | [style-sft.md](style-sft.md)                       | the style-SFT pipeline, and the decisions that came out of measurement rather than taste           |
 | [model-positioning.md](model-positioning.md)       | a first-hand survey of what sub-100M models on Hugging Face are actually used for                  |

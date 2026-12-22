@@ -321,6 +321,7 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     "NaN loss partway into a run",
     "a loss far worse than the checkpoint deserves",
     "OOM at long context",
+    "OOM because a full fine-tune does not fit",
     "an export that never finishes",
   ];
   // One real message per printed form, in the shape its raise site prints it.

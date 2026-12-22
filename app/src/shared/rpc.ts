@@ -5,6 +5,7 @@ import type { FailureRow } from "./failures.ts";
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
 import type { RecipeState } from "./recipes.ts";
+import type { ScoreRead } from "./compare.ts";
 import type { Checkpoint, HeldOutSeries, RunAgainPlan, RunShape, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
 
@@ -63,6 +64,8 @@ export type AppRPC = {
           checkpoints: (Checkpoint & { at: number | null })[];
         };
       };
+      /** Every eval run's recorded result, for the comparison. */
+      listScores: { params: {}; response: ScoreRead[] };
       /** For a failed run: the agents.md failure-table row its last error matches, or null. */
       getRunFailure: { params: { id: string }; response: FailureRow | null };
       /** Delete a checkpoint GGUF and its .optstate sidecar. */
