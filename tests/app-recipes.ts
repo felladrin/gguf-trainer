@@ -16,6 +16,7 @@ import {
   corpusParts,
   type JobStep,
   newRecipeState,
+  previewArgv,
   type Recipe,
   recipes,
   resumeFlagsArgv,
@@ -309,6 +310,34 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
     ev.prefill(ctx).holdout === "1" && ev.main(ctx).includes("holdout") &&
       (ev.note ?? "").includes(".holdout.tokens"),
     JSON.stringify(ev.prefill(ctx)),
+  );
+}
+{
+  // The data steps offer a preview of the corpus they read, through `preview`.
+  const ctx = {
+    project: "p",
+    outputs: { ...ALL_OUTPUTS, chatTokens: "p/data/chat.tokens" },
+    schema,
+  };
+  const want: [string, string, string][] = [
+    ["scratch", "pretrain", ALL_OUTPUTS.text],
+    ["continue", "tokenize", ALL_OUTPUTS.text],
+    ["chat", "finetune", "p/data/chat.tokens"],
+  ];
+  for (const [rid, sid, path] of want) {
+    const step = job(byId(rid), sid);
+    check(
+      `${rid}/${sid} previews the corpus it reads`,
+      step.preview?.(ctx) === path,
+      String(step.preview?.(ctx)),
+    );
+  }
+  const argv = previewArgv("p/corpus/corpus.txt", "12");
+  check(
+    "the preview runs the CLI's preview command with real flags",
+    same(argv, ["preview", "--data", "p/corpus/corpus.txt", "--samples", "12"]) &&
+      argv.filter((t) => t.startsWith("--")).every((f) => flagsOf("preview").has(f.slice(2))),
+    argv.join(" "),
   );
 }
 check(

@@ -18,6 +18,10 @@
 // resume. The SIGINT channel is skipped on Windows; the stop file runs on every
 // OS. A stop file that already exists when a run starts is refused.
 //
+// The run's `<out>.lock` (issue #134) rides along: a second run on the same
+// --out is refused while the first trains, the lock is gone after exit 2, the
+// immediate exit and exit 0, and a lock left by a dead pid is taken over.
+//
 // Without an adapter it prints SKIP; GGUF_TRAINER_REQUIRE_GPU=1 makes that a FAIL.
 //
 // Run:  bun tests/pretrain-sigint.ts
@@ -171,9 +175,33 @@ async function stopCases(ch: Channel) {
   console.log(`${ch.name}, once: finish the step, write the checkpoint, exit 2`);
   const a = cli(["pretrain", "--data", "data.tokens", "--out", `${ch.tag}a.gguf`, ...RUN]);
   await firstStep(a);
+  const lockA = path.join(dir, `${ch.tag}a.gguf.lock`);
+  check(fs.existsSync(lockA), "the run holds <out>.lock");
+  // A second run on the same --out while the first trains: refused, and the
+  // first goes on training.
+  const twin = cli(["pretrain", "--data", "data.tokens", "--out", `${ch.tag}a.gguf`, ...RUN]);
+  const rt = await twin.done;
+  check(
+    rt.code === 1 &&
+      /another run \(pid \d+, started [\d-]+ [\d:]+\) is writing/.test(twin.stderr) &&
+      !twin.lines.some(isStep),
+    "a second run on the same --out exits 1 without training",
+    `code ${rt.code}; ${twin.stderr.trim()}`,
+  );
+  const stepsBefore = a.lines.filter(isStep).length;
+  await a.waitFor(
+    (l) => isStep(l) && a.lines.filter(isStep).length > stepsBefore,
+    "a step after the refused run",
+  );
+  check(
+    a.lines.filter(isStep).length > stepsBefore,
+    "the first run keeps training",
+    `${a.lines.filter(isStep).length} step lines`,
+  );
   ch.first(a);
   const ra = await a.done;
   check(ra.code === 2, "exits 2 after one request", `code ${ra.code}, signal ${ra.signal}`);
+  check(!fs.existsSync(lockA), "the lock is gone after exit 2");
   check(/stopped on request/.test(a.stderr), "stderr says it stopped on request", a.stderr.trim());
   const ckpts = a.lines.map(parseCkptLine).filter((c) => c !== null);
   const last = ckpts.at(-1);
@@ -273,6 +301,7 @@ async function stopCases(ch: Channel) {
     "stderr says it exits at once",
     d.stderr.trim().split("\n").at(-1),
   );
+  check(!fs.existsSync(path.join(dir, `${ch.tag}d.gguf.lock`)), "the lock is gone after it");
 
   console.log(`${ch.name} on the last step: the run finishes, sample, final export, exit 0`);
   // Deterministic: the test-only start hold waits for the request before the
@@ -312,6 +341,7 @@ async function stopCases(ch: Channel) {
     e.lines.find((l) => l.startsWith("Wrote ")),
   );
   check(fs.existsSync(path.join(dir, `${ch.tag}e.gguf`)), "the GGUF is on disk");
+  check(!fs.existsSync(path.join(dir, `${ch.tag}e.gguf.lock`)), "the lock is gone after exit 0");
   const endRec = readRunRecord(await readGGUFFileHeader(path.join(dir, `${ch.tag}e.gguf`)));
   check(
     endRec.kind === "record" && endRec.record.step === 1 && endRec.record.steps === 1,
@@ -438,6 +468,41 @@ try {
     STOP_FILE.first(again);
     const rag = await again.done;
     check(rag.code === 2, "the resumed finetune stops the same way", `code ${rag.code}`);
+  }
+
+  console.log("a lock left by a dead pid is taken over, and the run trains");
+  {
+    const gone = Bun.spawnSync([process.execPath, "-e", ""]).pid;
+    const lock = path.join(dir, "stale.gguf.lock");
+    fs.writeFileSync(
+      lock,
+      JSON.stringify({ pid: gone, host: os.hostname(), startedAt: Date.now(), command: "x" }),
+    );
+    const r = cli([
+      "pretrain",
+      "--data",
+      "data.tokens",
+      "--out",
+      "stale.gguf",
+      ...SHAPE,
+      "--batch",
+      "2",
+      "--steps",
+      "2",
+    ]);
+    const rr = await r.done;
+    check(
+      r.lines.filter((l) => l.startsWith("Run lock: took over")).length === 1 &&
+        r.lines.some((l) => l.includes(`pid ${gone}, which is not running`)),
+      "one line says the stale lock was taken over",
+      r.lines.find((l) => l.startsWith("Run lock")) ?? r.stderr.trim(),
+    );
+    check(
+      rr.code === 0 && r.lines.some(isStep),
+      "and the run trains to the end",
+      `code ${rr.code}`,
+    );
+    check(!fs.existsSync(lock), "and its own lock is gone after");
   }
 
   console.log("a pair from different steps is refused; --cold-optimizer trains on it");

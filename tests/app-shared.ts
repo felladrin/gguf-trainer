@@ -344,6 +344,13 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
         "b".repeat(64)
       }); reuse the tokenizer`,
     ],
+    "another run (pid 4242, started 2026-12-13 14:02) is writing <out>": [
+      "another run (pid 4242, started 2026-12-13 14:02) is writing out/base.gguf; stop it first, " +
+      "or pick another --out",
+      "another run on box2 (pid 4242, started 2026-12-13 14:02) is writing out/base.gguf; its pid " +
+      "cannot be checked from this machine, so stop it there, or remove out/base.gguf.lock if " +
+      "that run is gone",
+    ],
     "<file>.optstate is from step 4500 and <file> is from step 5000": [
       "out/base.gguf.optstate is from step 4500 and out/base.gguf is from step 5000: " +
       "restore the matching pair, or pass --cold-optimizer to continue with fresh momentum",
