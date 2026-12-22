@@ -204,6 +204,7 @@ async function stopCases(ch: Channel) {
     "the sidecar is the optimizer state of step N",
     `t ${opt.adamT}, N ${n}`,
   );
+  check(opt.step === n, "and records step N, as the GGUF does", `step ${opt.step}, N ${n}`);
   check(!fs.existsSync(path.join(dir, `${ch.tag}a.gguf.tmp`)), "no temp file is left behind");
 
   console.log("--resume from that pair reads the sidecar and stops the same way");
@@ -437,6 +438,51 @@ try {
     STOP_FILE.first(again);
     const rag = await again.done;
     check(rag.code === 2, "the resumed finetune stops the same way", `code ${rag.code}`);
+  }
+
+  console.log("a pair from different steps is refused; --cold-optimizer trains on it");
+  {
+    const src = `${STOP_FILE.tag}a.gguf`;
+    const rec = readRunRecord(await readGGUFFileHeader(path.join(dir, src)));
+    check(rec.kind === "record", "the stopped run's checkpoint has a record");
+    const step = rec.kind === "record" ? rec.record.step : -1;
+    const pair = "mismatched.gguf";
+    fs.copyFileSync(path.join(dir, src), path.join(dir, pair));
+    // OPT2 keeps the step after magic and adamT. Another step there is what a
+    // hard kill between the two renames, or a hand-moved sidecar, leaves.
+    const sidecar = fs.readFileSync(path.join(dir, `${src}.optstate`));
+    sidecar.writeUInt32LE(step + 10, 8);
+    fs.writeFileSync(path.join(dir, `${pair}.optstate`), sidecar);
+    const args = [
+      "pretrain",
+      "--data",
+      "data.tokens",
+      "--out",
+      "mismatched-out.gguf",
+      ...RUN,
+      "--resume",
+      pair,
+      "--start-step",
+      String(step),
+    ];
+    const warm = cli(args);
+    const rw = await warm.done;
+    check(
+      rw.code === 1 &&
+        warm.stderr.includes(`is from step ${step + 10} and ${pair} is from step ${step}`) &&
+        !warm.lines.some((l) => l.startsWith("Device:")),
+      "a warm resume from that pair exits 1 before the adapter",
+      `code ${rw.code}; ${warm.stderr.trim()}`,
+    );
+    const cold = cli([...args, "--cold-optimizer"]);
+    await firstStep(cold);
+    check(
+      cold.lines.some((l) => l.startsWith("--cold-optimizer: ignoring any optimizer state")),
+      "--cold-optimizer trains from it, with the line it always printed",
+    );
+    STOP_FILE.first(cold);
+    const rcold = await cold.done;
+    check(rcold.code === 2, "and stops the same way", `code ${rcold.code}`);
   }
 
   // A stop file already there at start: a leftover when it is older than the
