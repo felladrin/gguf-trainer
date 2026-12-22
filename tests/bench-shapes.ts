@@ -8,6 +8,7 @@
 import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { parseReport, rowCells } from "../app/src/shared/machine-report.ts";
 import { parse } from "../src/cli/args.ts";
 import {
   benchCommand,
@@ -158,6 +159,14 @@ if (/no GPU adapter found/.test(r.err)) {
       JSON.stringify(again.binding) === JSON.stringify(row.binding),
     `${row.verdict} ${row.totalBytes}`,
   );
+  // The app's home page reads this exact output.
+  let appRate = "";
+  try {
+    appRate = rowCells(parseReport(r.out).rows[0]).rate;
+  } catch (e) {
+    appRate = (e as Error).message;
+  }
+  check("the app reads the report", /^\d+ tok\/s$/.test(appRate), appRate);
 }
 
 if (failures > 0) throw new Error(`${failures} bench shapes checks failed`);
