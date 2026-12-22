@@ -39,6 +39,7 @@ import {
   formatCkptLine,
   formatMem,
   formatStepLine,
+  progressObject,
   STOP_FILE_ENV,
   STOP_LINE,
 } from "../train/progress.ts";
@@ -93,6 +94,7 @@ import {
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
+import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
@@ -1040,6 +1042,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // Training is over, and the sample below is inference: no backward, so a
   // recompute boundary per layer per token buys nothing and costs a submit.
   setCheckpointing(false);
+  let summary = {
+    firstLoss: null as number | null,
+    lastLoss: null as number | null,
+    seconds: 0,
+    tokensPerSecond: 0,
+  };
   {
     const el = (Date.now() - t0) / 1000;
     const localSteps = steps - startStep;
@@ -1053,6 +1061,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       `\nTraining: ${lossPart} in ${(el / 60).toFixed(1)}min, ` +
         `${tokPerSec.toFixed(0)} tok/s, peak ${mem()}`,
     );
+    summary = {
+      firstLoss: trend?.first ?? null,
+      lastLoss: trend?.last ?? null,
+      seconds: el,
+      tokensPerSecond: tokPerSec,
+    };
   }
 
   console.log(`\nSample:\n${await generateGpu(gpu, model, tok, SAMPLE_PROMPTS, 60)}`);
@@ -1069,6 +1083,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         lora ? "" : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
   );
+  if (v.bool("json")) {
+    writeJsonLine({
+      type: "result",
+      mode,
+      out: outPath,
+      step: steps,
+      bytes,
+      optstateBytes: lora ? null : optBytes,
+      ...summary,
+    });
+  }
 
   // Companion run script + optional deployment-quant copies, so the step after
   // a run is copy-paste and the model can be tried at deploy precision without
@@ -1170,7 +1195,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "dry-run",
     type: "boolean",
     describe:
-      "check the run without training: data, resume, buffers, memory, disk and the plan, one line each; exit 1 if any check fails",
+      "check the run without training: data, resume, buffers, memory, disk and the plan, one line each; exit 1 if any check fails.",
   },
   {
     name: "bench-report",
@@ -1178,6 +1203,12 @@ const SHARED_FLAGS: Flag[] = [
     placeholder: "FILE",
     describe:
       "with --dry-run: `bench --suite shapes --json` output, for the measured rate (an ETA) and memory of this shape",
+  },
+  {
+    name: "json",
+    type: "boolean",
+    describe:
+      "write one JSON object per line to stdout: each step and checkpoint, then the result; the text goes to stderr",
   },
   {
     name: "arch",
@@ -1406,7 +1437,7 @@ ${STOP_DETAILS}`,
     "pretrain --dry-run --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12 --bench-report shapes.json",
   ],
   flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS],
-  run: (v) => run(v, "pretrain"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "pretrain")),
 };
 
 export const finetuneCommand: Command = {
@@ -1450,5 +1481,5 @@ ${STOP_DETAILS}`,
         "chat template to embed in the exported GGUF (the .template.txt from `chat-corpus`)",
     },
   ],
-  run: (v) => run(v, "finetune"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "finetune")),
 };
