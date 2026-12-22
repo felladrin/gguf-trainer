@@ -143,7 +143,7 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    new run uses `--start-step 0` (or a finished run without `--start-step`). Keep the flags constant
    across resumes and move `--start-step` only. Differences in `--batch`, `--seq-len`, `--lora-rank`,
    data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1.
-7. **`--seq-len` must fit `--max-seq`,** and the WebGPU buffer limit caps context through the
+7. **`--seq-len` must fit `--max-seq`,** checked before the GPU is requested, and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.
    What `maxStorageBufferBindingSize` still caps is every single buffer that grows with context:
