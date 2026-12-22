@@ -119,10 +119,14 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       startJob: async ({ command, argv }) => ({
         id: (await (await runner).start(command, argv)).id,
       }),
+      startChatJob: async ({ model, messages, maxTokens }) => ({
+        id: (await (await runner).startChat(model, messages, maxTokens)).id,
+      }),
       cancelJob: async ({ id }) => ({ ok: (await runner).cancel(id) }),
       listRuns: async () => (await runner).list(),
       getRunLog: async ({ id, tail }) => (await runner).log(id, tail),
       getRunSeries: async ({ id }) => (await runner).series(id),
+      deleteCheckpoint: async ({ id, path }) => (await runner).deleteCheckpoint(id, path),
       runQuick: async ({ args }) => {
         const s = await schema;
         const cmd = s.commands.find((c) => c.name === args[0]);

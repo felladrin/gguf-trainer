@@ -286,6 +286,7 @@ rate it overwrites it.
 bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.tokens   # trend across checkpoints
 bun cli.ts eval-choice --model out/base.gguf --task hellaswag --limit 500
 bun cli.ts generate --model out/base.gguf --prompt "Once upon a time"
+bun cli.ts generate --model out/instruct.gguf --chat --prompt "Who are you?"
 ```
 
 `eval-loss` is the one to watch during a run: fixed seed, fixed windows, directly comparable across
@@ -323,6 +324,12 @@ through llama.cpp with a repetition penalty. `generate` is greedy by default, bu
 greedy decoding and read worse than it is; keep the battery and preset fixed so checkpoints stay
 comparable.
 
+With `--chat`, `--messages` takes a JSON array of `{role, content}` turns or a path to one and must
+end with a user turn; `--prompt` is a single-user-turn shorthand. The conversation renders through
+the checkpoint's `tokenizer.chat_template` metadata, the `.template.txt` from `chat-corpus` passed
+with `--template`, or the default ChatML template in `src/data/chat.ts` when the checkpoint carries
+none. The template in use is echoed on stderr, and the desktop Chat page names it too.
+
 ### Publish
 
 ```
@@ -354,6 +361,12 @@ quits and prints each step's result. It needs a GPU and a display.
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
+
+Its Chat page keeps the conversation per model session and sends the full turn list to one
+`generate --chat` job per turn, so each turn still loads the model once. The app writes the complete
+conversation to a run input file and passes its path, so a long session does not exceed argv limits.
+It runs `inspect --json --full` to show which template is in use: the checkpoint's own
+`tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
 
 ## Architectures
 
