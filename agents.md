@@ -321,7 +321,8 @@ periodic checkpoint's step, and for the last score `--steps`, as `--out` records
 last step line. It equals `eval-loss --seq-len <same>` on that f32 file (`tests/eval-every.ts`). It
 scores the live weights without freezing them, since the freeze is one-way, and leaves the run
 unchanged: the same losses and a byte-identical model. Each score is 64 forwards (126 ms at
-hidden 128, 2 layers, seq-len 128), so keep N large next to that cost.
+hidden 128, 2 layers, seq-len 128), so keep N large next to that cost. With `--json` each score is
+a `{"type":"eval",...}` object with the fields `parseEvalLine` returns.
 
 `eval-loss`, `eval-choice` and `generate` freeze every parameter before the first forward
 (`freezeForScoring`). Nothing there runs backward, and on the GPU an unfrozen parameter costs a

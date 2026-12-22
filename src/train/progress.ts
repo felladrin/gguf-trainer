@@ -92,11 +92,17 @@ const CKPT_RE = new RegExp(
  */
 export function progressObject(
   line: string,
-): ({ type: "step" } & StepLine) | ({ type: "ckpt" } & CkptLine) | null {
+):
+  | ({ type: "step" } & StepLine)
+  | ({ type: "ckpt" } & CkptLine)
+  | ({ type: "eval" } & EvalLine)
+  | null {
   const s = parseStepLine(line);
   if (s) return { type: "step", ...s };
   const c = parseCkptLine(line);
-  return c ? { type: "ckpt", ...c } : null;
+  if (c) return { type: "ckpt", ...c };
+  const e = parseEvalLine(line);
+  return e ? { type: "eval", ...e } : null;
 }
 
 /** The step line's fields, or null when `line` is not one. */

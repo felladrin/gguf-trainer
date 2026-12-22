@@ -190,6 +190,27 @@ check(
   "progressObject: other output is not progress",
   progressObject("Wrote out/base.gguf") === null,
 );
+{
+  const evalLine = formatEvalLine({
+    step: 4,
+    baseline: false,
+    loss: 3.45678,
+    windows: 64,
+    seqLen: 512,
+    kind: "held-out file",
+    seed: 1234,
+    file: "out/m.gguf",
+    data: "data/c.holdout.tokens",
+    holdout: 1,
+    regionTokens: 300,
+  });
+  check(
+    "progressObject: an eval line is its parsed fields, typed eval",
+    JSON.stringify(progressObject(evalLine)) ===
+      JSON.stringify({ type: "eval", ...parseEvalLine(evalLine) }),
+    JSON.stringify(progressObject(evalLine)),
+  );
+}
 
 console.log(
   failures === 0 ? "\n=== progress line checks passed ===" : `\n=== ${failures} FAILURES ===`,
