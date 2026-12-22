@@ -808,6 +808,7 @@ try {
       data: "a.tokens",
       dataBytes: 4,
       tokenizer: "a".repeat(64),
+      holdout: 0,
     };
     const verdict = (file: string, recordStep: number) => {
       const plan = plans.find(({ c }) => c.path === file)!.plan;

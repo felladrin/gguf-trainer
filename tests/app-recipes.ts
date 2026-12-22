@@ -56,6 +56,7 @@ const RECORD: RunRecord = {
   data: "d.tokens",
   dataBytes: 4,
   tokenizer: "a".repeat(64),
+  holdout: 0,
 };
 
 let failures = 0;
