@@ -6,13 +6,17 @@
 // Every number here is an estimate unless the caller passes a measured one. The
 // constants below say where each comes from.
 
-/** Resident training state per parameter: weight, grad and optimizer moments, f32 (docs/design.md:203). */
+/**
+ * Resident training state per parameter: weight, grad and optimizer moments, f32
+ * (docs/design.md, "WebGPU memory budget", "Training-state footprint").
+ */
 export const STATE_BYTES_PER_PARAM = 20;
 
 /**
  * The activation pool per token in flight at the 95M shape (hidden 640, 12 layers):
- * agents.md:414. It agrees with the measured peak in agents.md:440, 39.3 GB at
- * batch 8 x seq 2048, which is 2.4 MB per token once the 1.9 GB of state is counted.
+ * agents.md, "When something fails", the "OOM at long context" row. It agrees with the
+ * 39.3 GB peak in agents.md, "Hardware reality", at batch 8 x seq 2048: (39.3e9 - 20 x
+ * 94,732,416 bytes of state) / 16,384 tokens = 2.28 MB per token.
  */
 export const ACTIVATION_BYTES_PER_TOKEN_95M = 2.3e6;
 const REF_HIDDEN = 640;
@@ -20,7 +24,7 @@ const REF_LAYERS = 12;
 
 /**
  * Attention allocates its [heads, T, T] score buffer only below this T; at and
- * above it the flash path keeps a per-row logsumexp instead (agents.md:147-148).
+ * above it the flash path keeps a per-row logsumexp instead (agents.md, "Invariants", item 7).
  */
 export const FLASH_ATTENTION_MIN_T = 2048;
 
@@ -76,12 +80,12 @@ export interface Budget {
   binding: { name: string; bytes: number; limit: number; limitName: string } | null;
 }
 
-/** The activation pool per token in flight, scaled from the 95M figure by width x depth (docs/design.md:206). */
+/** The activation pool per token in flight, scaled from the 95M figure by width x depth (docs/design.md, "Training-state footprint"). */
 export function activationBytesPerToken(hidden: number, layers: number): number {
   return ACTIVATION_BYTES_PER_TOKEN_95M * (hidden * layers) / (REF_HIDDEN * REF_LAYERS);
 }
 
-/** The single buffers invariant 7 names, for one micro-batch (agents.md:146-158). */
+/** The single buffers invariant 7 names, for one micro-batch (agents.md, "Invariants", item 7). */
 export function largestBuffers(s: BudgetShape): BufferNeed[] {
   const f32 = 4;
   const chunk = s.lossChunk && s.lossChunk > 0 ? Math.min(s.lossChunk, s.vocab) : 0;
