@@ -68,6 +68,8 @@ export type AppRPC = {
       listScores: { params: {}; response: ScoreRead[] };
       /** For a failed run: the agents.md failure-table row its last error matches, or null. */
       getRunFailure: { params: { id: string }; response: FailureRow | null };
+      /** Whether a path exists on disk, for naming a branch output that is still free. */
+      pathExists: { params: { path: string }; response: boolean };
       /** Delete a checkpoint GGUF and its .optstate sidecar. */
       deleteCheckpoint: {
         params: { id: string; path: string };

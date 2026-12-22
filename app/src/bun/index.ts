@@ -140,6 +140,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
           id,
           parseFailureTable(readFileSync(join(engine.dir, "agents.md"), "utf8")),
         ),
+      pathExists: ({ path }) => existsSync(path),
       deleteCheckpoint: async ({ id, path }) => (await runner).deleteCheckpoint(id, path),
       runQuick: async ({ args }) => {
         const s = await schema;
