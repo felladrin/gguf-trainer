@@ -178,6 +178,27 @@ try {
     `--json must give the train part's count and the held-out file: ${asJson.out}`,
   );
 
+  // A run that fails after encoding began leaves the previous outputs as they
+  // were (#199): the held-out pair too, since its train file is still there.
+  const emptyPath = join(dir, "empty.txt");
+  await writeFile(emptyPath, "");
+  const heldBefore = await readFile(heldPath), heldStampBefore = await readFile(`${heldPath}.id`);
+  const failed = await run([
+    "tokenize",
+    "--text",
+    `${textPath},${emptyPath}`,
+    "--out",
+    split,
+    "--tokenizer",
+    basePath,
+  ]);
+  ok(failed.code === 1, `an empty part should exit 1, got ${failed.code}: ${failed.err}`);
+  ok(
+    existsSync(heldPath) && (await readFile(heldPath)).equals(heldBefore) &&
+      existsSync(`${heldPath}.id`) && (await readFile(`${heldPath}.id`)).equals(heldStampBefore),
+    "a failed run must leave the previous held-out file and its stamp as they were",
+  );
+
   // A plain re-run writes the whole stream again, so the old held-out file is now
   // the tail of the training file. It must not survive to be scored.
   const again = await run([

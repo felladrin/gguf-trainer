@@ -124,6 +124,9 @@ const STEP_SHAPE = {
   rate: "number",
   minutes: "number",
   eta: "string",
+  tokPerSec: "number",
+  auxGradNorm: "number", // pretrain always clips the AdamW group, so the norm is never null here
+  memMB: "number",
 };
 const CKPT_SHAPE = {
   type: "string",

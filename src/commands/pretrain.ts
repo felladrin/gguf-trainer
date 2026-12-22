@@ -21,7 +21,7 @@
 // projection, so pretraining spends every step pushing them down as never-correct
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
-import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { existsSync, renameSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import {
   type GGUFHeader,
@@ -50,8 +50,13 @@ import {
   formatStepLine,
   progressObject,
   STOP_FILE_ENV,
-  STOP_LINE,
 } from "../train/progress.ts";
+import {
+  commitCheckpoint as commitCheckpointShared,
+  stepCheckpointPath,
+  writeCheckpointTmp as writeCheckpointTmpShared,
+} from "../train/checkpoint.ts";
+import { watchStopRequests } from "../train/stop.ts";
 import { crossEntropy, mulberry32, setCheckpointing } from "../model/autograd.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { Architecture, LanguageModel } from "../model/arch.ts";
@@ -98,16 +103,13 @@ import { preflight, type PreflightData } from "../train/preflight.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
-import {
-  MuonGpu,
-  readOptStateFile,
-  readOptStateStep,
-  writeOptStateFile,
-} from "../backend/muon-gpu.ts";
+import { MuonGpu, readOptStateFile, readOptStateStep } from "../backend/muon-gpu.ts";
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
+
+export { stepCheckpointPath } from "../train/checkpoint.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
@@ -316,13 +318,6 @@ export function encodeCorpus(tok: BPETokenizer, corpus: string): IdArray {
   return ids.subarray(0, n);
 }
 
-/** `out/m.gguf` at step 200 becomes `out/m-step200.gguf`. The `.gguf` suffix is
- * optional in the pattern, so a path written without one still gains it and the
- * result is loadable by name. */
-export function stepCheckpointPath(outPath: string, step: number): string {
-  return outPath.replace(/(\.gguf)?$/, `-step${step}.gguf`);
-}
-
 async function run(v: Values, mode: "pretrain" | "finetune") {
   const inputPath = v.str("data");
   const inputPaths = inputPath.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
@@ -346,19 +341,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   // From the start, so a request while the run still loads its data or its
   // model ends it at once (nothing to save yet) rather than going unseen.
-  const stopFile = process.env[STOP_FILE_ENV] || undefined;
-  if (stopFile && existsSync(stopFile)) {
-    // Written after this process started: a stop that came before the run got
-    // this far (the app's Cancel, pressed right after the job started). Written
-    // before: a leftover from some earlier run, which would end this one at once
-    // for no reason this run can see. Both times come from the same clock.
-    if (statSync(stopFile).mtimeMs >= performance.timeOrigin) earlyStop();
-    die(
-      `the stop file ${stopFile} (${STOP_FILE_ENV}) is older than this run, so it is left over ` +
-        `from another one. Remove it, or point ${STOP_FILE_ENV} at a path that does not exist yet.`,
-    );
-  }
-  const stop = watchStopRequests(stopFile);
+  const stop = watchStopRequests(process.env[STOP_FILE_ENV] || undefined);
   const resumeFlag = v.opt("resume");
   let resumeRecordRead: ReturnType<typeof readRunRecord> | undefined;
   let resumeHead: GGUFHeader | undefined;
@@ -955,49 +938,19 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     }
   };
   const fs = await import("node:fs");
-  /**
-   * Serialize the checkpoint to temp files beside its final names: the slow
-   * part, and safe to interrupt, since nothing a resume reads has changed yet.
-   * Returns the GGUF and sidecar sizes in bytes (the sidecar is 0 on LoRA).
-   */
-  const writeCheckpointTmp = async (
-    step: number,
-  ): Promise<{ bytes: number; optBytes: number }> => {
-    const bytes = await writeGGUFFile(`${outPath}.tmp`, exportWriter(quant, step));
-    // A LoRA run must not leave a sidecar: it would hold adapter moments beside
-    // a merged dense GGUF, and the next full fine-tune resuming from that
-    // checkpoint would find a sidecar for a parameter set that is not its own.
-    // Both directions of the mismatch are closed by simply not writing one.
-    const optBytes = lora
-      ? 0
-      : await writeOptStateFile(`${optStatePath}.tmp`, { ...(await opt.exportState()), step });
-    return { bytes, optBytes };
-  };
-  /**
-   * Move the pair into place. Synchronous on purpose, with nothing between the
-   * two renames: a signal handler only runs on the event loop, so a stop request
-   * (or a second Ctrl+C that exits at once) can never land between them and
-   * leave step-N weights beside an older step's optimizer state. `after` runs
-   * inside the same synchronous block, so the `[ckpt @ N]` line that tells a
-   * resume which step this is cannot be lost to an exit either.
-   */
-  const commitCheckpoint = (after: () => void = () => {}): void => {
-    fs.renameSync(`${outPath}.tmp`, outPath);
-    if (!lora) fs.renameSync(`${optStatePath}.tmp`, optStatePath);
-    else if (fs.existsSync(optStatePath)) {
-      // Coupled to the rename, which is the event that invalidates the file: a
-      // sidecar beside a GGUF this run just rewrote is stale by construction.
-      // Deleting it at startup instead would destroy a valid, matching sidecar
-      // if the run died before its first checkpoint, and these files are
-      // sometimes hand-placed (agents.md, the publish recipe). Not written by a
-      // LoRA run either, so this only ever removes one an earlier run left.
-      // Gated on existence rather than on a once-flag so the log cannot claim a
-      // removal that did not happen; `force` is for the usual case of no file.
-      fs.rmSync(optStatePath, { force: true });
-      console.log(`Removed ${basename(optStatePath)} (stale: the weights were rewritten)`);
-    }
-    after();
-  };
+  // The step reaches the export so each checkpoint records the run's schedule.
+  const writeCheckpointTmp = (step: number) =>
+    writeCheckpointTmpShared(
+      outPath,
+      optStatePath,
+      (q) => exportWriter(q, step),
+      quant,
+      lora !== null,
+      opt,
+      step,
+    );
+  const commitCheckpoint = (after: () => void = () => {}): void =>
+    commitCheckpointShared(outPath, optStatePath, lora !== null, after);
   // Opt-in wall-clock cadence, so what an interruption costs is bounded in
   // minutes rather than in steps. Both can be on; either one fires a write.
   const ckptEveryMs = v.has("checkpoint-every-minutes")
@@ -1107,13 +1060,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         if (stopping) stop.savedAt = step;
       });
     },
-    onLog: (localStep, loss) => {
+    onLog: (localStep, loss, run) => {
       const step = startStep + localStep;
       losses.push(loss);
       lastLoss = loss;
       const el = (Date.now() - t0) / 1000;
       const rate = localStep / Math.max(1, el);
-      console.log(formatStepLine(step, loss, rate, el, (steps - step) / rate));
+      console.log(formatStepLine(step, loss, rate, el, (steps - step) / rate, {
+        tokPerSec: rate * batch * seqLen, // invariant 5: tokens = steps x batch x seq-len
+        gradNorm: run.auxGradNorm,
+        mem: gpu.residentBytes(),
+      }));
     },
   });
   src.close();
@@ -1214,80 +1171,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   stop.dispose();
   console.log(`=== ${mode} complete ===`);
-}
-
-// STOP_FILE_ENV (progress.ts) names the stop file: a stop request that is not a
-// signal. Windows has no signals between processes (a kill with SIGINT there
-// terminates the process), and the desktop app stops training runs this way on
-// every OS.
-/** How often the stop file is checked: well inside one step, at the cost of one stat. */
-const STOP_POLL_MS = 250;
-
-/** A stop request before the training loop runs: nothing is saved yet, so exit at once. */
-function earlyStop(): never {
-  console.error("error: stop requested before training started: exiting, nothing to save");
-  process.exit(2);
-}
-
-/**
- * Turn SIGINT, or the stop file, into a stop request. The first asks the
- * training loop to finish its step and save a checkpoint; the second (another
- * Ctrl+C, or `now` in the file) exits at once, for someone who means it.
- * Before training starts there is nothing to save, so a request then exits at
- * once too. Exiting at once cannot tear a checkpoint: the renames that publish
- * one are synchronous, and both the signal handler and the file check run only
- * between event-loop turns. Exit code 2 either way: the work started and did
- * not finish.
- */
-function watchStopRequests(stopFile: string | undefined) {
-  const state = {
-    requested: false,
-    /** The training loop is about to run, or runs: a request now saves a checkpoint. */
-    training: false,
-    /** The step whose checkpoint was written after the request, if any. */
-    savedAt: null as number | null,
-    trainingDone: false,
-    dispose: () => {},
-  };
-  const exitNow = (why: string) => {
-    console.error(
-      `error: ${why}: exiting now. The last [ckpt @ N] line names the checkpoint on disk`,
-    );
-    process.exit(2);
-  };
-  const request = (again: string) => {
-    if (!state.training) earlyStop();
-    state.requested = true;
-    console.log(
-      state.trainingDone
-        ? `${STOP_LINE}: training is done, finishing the final export. ${again}`
-        : `${STOP_LINE}: finishing this step and saving a checkpoint. ${again}`,
-    );
-  };
-  const onSigint = () =>
-    state.requested ? exitNow("interrupted again") : request("Press Ctrl+C again to exit at once.");
-  process.on("SIGINT", onSigint);
-  let timer: ReturnType<typeof setInterval> | undefined;
-  if (stopFile) {
-    timer = setInterval(() => {
-      if (!existsSync(stopFile)) return;
-      let text = "";
-      try {
-        text = readFileSync(stopFile, "utf8");
-      } catch {
-        // It exists, so it is a request either way; only `now` needs the text.
-      }
-      if (text.trim() === "now") exitNow(`${stopFile} says now`);
-      else if (!state.requested) request(`Write "now" to ${stopFile} to exit at once.`);
-    }, STOP_POLL_MS);
-    // A check that never keeps the process alive once the work is done.
-    timer.unref();
-  }
-  state.dispose = () => {
-    process.off("SIGINT", onSigint);
-    clearInterval(timer);
-  };
-  return state;
 }
 
 const SHARED_FLAGS: Flag[] = [

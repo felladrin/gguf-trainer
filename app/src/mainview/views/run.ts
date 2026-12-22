@@ -14,6 +14,7 @@ import {
   parseRunLine,
   resumeArgv,
   type RunShape,
+  stepStats,
   timeAnchors,
 } from "../../shared/runs.ts";
 import {
@@ -197,10 +198,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
         ? el(
           "div",
           { className: "stats" },
-          stat("step", p ? `${step.step} of ${p.total}` : String(step.step)),
-          stat("loss", step.loss.toFixed(4)),
-          stat("rate", `${step.rate.toFixed(3)} steps/s`),
-          stat("time left", step.eta),
+          ...stepStats(step, p?.total ?? null).map(([label, value]) => stat(label, value)),
         )
         : null,
       active ? progressBar(r) : null,
