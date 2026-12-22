@@ -289,39 +289,28 @@ export interface OptState {
   adamM: Float32Array[];
   adamV: Float32Array[];
   adamT: number;
+  /**
+   * The run's global step, which pairs the sidecar with the GGUF recording the
+   * same step (adamT restarts at every cold start, so it cannot). Absent only
+   * when read from an OPT1 file; writing requires it.
+   */
+  step?: number;
 }
 
-const OPT_MAGIC = 0x4f505431; // "OPT1"
+const OPT_MAGIC = 0x4f505432; // "OPT2": OPT1 with the global step after adamT
+const OPT1_MAGIC = 0x4f505431; // "OPT1": still read, with no step
 
-/** Pack OptState into bytes: header (magic, adamT, per-array lengths) + f32 data
- * in order muonMomentum, adamM, adamV. The in-memory form, kept as the reference
+/** Pack OptState into bytes: header (magic, adamT, step, per-array lengths) + f32
+ * data in order muonMomentum, adamM, adamV. The in-memory form, kept as the reference
  * the streaming writer is tested against: a 293M qwen3's state is 4495 MB, past
  * the 2^32-byte typed-array ceiling under Bun, so checkpoints use
  * writeOptStateFile. */
 export function serializeOptState(s: OptState): Uint8Array {
-  const lens = [
-    s.muonMomentum.map((a) => a.length),
-    s.adamM.map((a) => a.length),
-    s.adamV.map((a) => a.length),
-  ];
-  const headerU32 = 2 + lens.reduce((n, g) => n + 1 + g.length, 0); // magic,t + (count+lengths)×3
-  const totalF32 = lens.flat().reduce((a, b) => a + b, 0);
-  const bytes = new Uint8Array(headerU32 * 4 + totalF32 * 4);
-  const dv = new DataView(bytes.buffer);
-  let o = 0;
-  dv.setUint32(o, OPT_MAGIC, true);
-  o += 4;
-  dv.setUint32(o, s.adamT, true);
-  o += 4;
-  for (const g of lens) {
-    dv.setUint32(o, g.length, true);
-    o += 4;
-    for (const L of g) {
-      dv.setUint32(o, L, true);
-      o += 4;
-    }
-  }
-  const f32 = new Float32Array(bytes.buffer, o);
+  const header = optStateHeader(s);
+  const totalF32 = [...s.muonMomentum, ...s.adamM, ...s.adamV].reduce((n, a) => n + a.length, 0);
+  const bytes = new Uint8Array(header.length + totalF32 * 4);
+  bytes.set(header);
+  const f32 = new Float32Array(bytes.buffer, header.length);
   let fo = 0;
   for (const arr of [...s.muonMomentum, ...s.adamM, ...s.adamV]) {
     f32.set(arr, fo);
@@ -333,11 +322,11 @@ export function serializeOptState(s: OptState): Uint8Array {
 /** Inverse of serializeOptState. In-memory, like it; files use readOptStateFile. */
 export function deserializeOptState(bytes: Uint8Array): OptState {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let o = 0;
-  if (dv.getUint32(o, true) !== OPT_MAGIC) throw new Error("bad optstate magic");
-  o += 4;
-  const adamT = dv.getUint32(o, true);
-  o += 4;
+  const magic = dv.getUint32(0, true);
+  if (magic !== OPT_MAGIC && magic !== OPT1_MAGIC) throw new Error("bad optstate magic");
+  const adamT = dv.getUint32(4, true);
+  const step = magic === OPT_MAGIC ? dv.getUint32(8, true) : undefined;
+  let o = magic === OPT_MAGIC ? 12 : 8;
   const readLens = (): number[] => {
     const count = dv.getUint32(o, true);
     o += 4;
@@ -357,13 +346,14 @@ export function deserializeOptState(bytes: Uint8Array): OptState {
       fo += L;
       return a;
     });
-  return { muonMomentum: take(mmLens), adamM: take(amLens), adamV: take(avLens), adamT };
+  return { muonMomentum: take(mmLens), adamM: take(amLens), adamV: take(avLens), adamT, step };
 }
 
 /** The bytes serializeOptState puts before the f32 data. */
 function optStateHeader(s: OptState): Uint8Array {
+  if (s.step === undefined) throw new Error("optstate needs the run's global step to be written");
   const groups = [s.muonMomentum, s.adamM, s.adamV];
-  const words = [OPT_MAGIC, s.adamT];
+  const words = [OPT_MAGIC, s.adamT, s.step];
   for (const g of groups) words.push(g.length, ...g.map((a) => a.length));
   const bytes = new Uint8Array(words.length * 4);
   const dv = new DataView(bytes.buffer);
@@ -397,7 +387,8 @@ export async function readOptStateFile(path: string): Promise<OptState> {
       return Array.from({ length: n }, (_, i) => dv.getUint32(i * 4, true));
     };
     const [magic, adamT] = u32s(2);
-    if (magic !== OPT_MAGIC) throw new Error(`${path}: bad optstate magic`);
+    if (magic !== OPT_MAGIC && magic !== OPT1_MAGIC) throw new Error(`${path}: bad optstate magic`);
+    const step = magic === OPT_MAGIC ? u32s(1)[0] : undefined;
     const lens = () => u32s(u32s(1)[0]);
     const mmLens = lens(), amLens = lens(), avLens = lens();
     const take = (ls: number[]): Float32Array[] =>
@@ -406,11 +397,34 @@ export async function readOptStateFile(path: string): Promise<OptState> {
         o += L * 4;
         return a;
       });
-    const state = { muonMomentum: take(mmLens), adamM: take(amLens), adamV: take(avLens), adamT };
+    const state = {
+      muonMomentum: take(mmLens),
+      adamM: take(amLens),
+      adamV: take(avLens),
+      adamT,
+      step,
+    };
     // A short file already failed in readAt; a long one would otherwise be
     // accepted with its tail ignored, which is a sidecar for some other model.
     if (o !== r.size) throw new Error(`${path}: ${r.size} bytes, but its header describes ${o}`);
     return state;
+  } finally {
+    r.close();
+  }
+}
+
+/**
+ * The step a sidecar records, from its header alone: a resume checks the pair
+ * before it asks for a GPU, and reading a multi-GB sidecar for that would be a
+ * second full read. undefined for an OPT1 file.
+ */
+export async function readOptStateStep(path: string): Promise<number | undefined> {
+  const r = await openReader(path);
+  try {
+    const magic = new DataView(r.readAt(0, 4).buffer).getUint32(0, true);
+    if (magic === OPT1_MAGIC) return undefined;
+    if (magic !== OPT_MAGIC) throw new Error(`${path}: bad optstate magic`);
+    return new DataView(r.readAt(8, 4).buffer).getUint32(0, true);
   } finally {
     r.close();
   }
