@@ -35,6 +35,7 @@ import {
   formatCkptLine,
   formatMem,
   formatStepLine,
+  progressObject,
   STOP_FILE_ENV,
   STOP_LINE,
 } from "../train/progress.ts";
@@ -88,6 +89,7 @@ import {
 import { trainLMGpuResident } from "../backend/train-gpu.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
+import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
 const VOCAB = 16384; // .txt-mode shared vocab (caps below this on a small sample)
@@ -1024,6 +1026,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // Training is over, and the sample below is inference: no backward, so a
   // recompute boundary per layer per token buys nothing and costs a submit.
   setCheckpointing(false);
+  let summary = {
+    firstLoss: null as number | null,
+    lastLoss: null as number | null,
+    seconds: 0,
+    tokensPerSecond: 0,
+  };
   {
     const el = (Date.now() - t0) / 1000;
     const localSteps = steps - startStep;
@@ -1037,6 +1045,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       `\nTraining: ${lossPart} in ${(el / 60).toFixed(1)}min, ` +
         `${tokPerSec.toFixed(0)} tok/s, peak ${mem()}`,
     );
+    summary = {
+      firstLoss: trend?.first ?? null,
+      lastLoss: trend?.last ?? null,
+      seconds: el,
+      tokensPerSecond: tokPerSec,
+    };
   }
 
   console.log(`\nSample:\n${await generateGpu(gpu, model, tok, SAMPLE_PROMPTS, 60)}`);
@@ -1055,6 +1069,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
           : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
   );
+  if (v.bool("json")) {
+    writeJsonLine({
+      type: "result",
+      mode,
+      out: outPath,
+      step: steps,
+      bytes,
+      optstateBytes: lora ? null : optBytes,
+      ...summary,
+    });
+  }
 
   // Companion run script + optional deployment-quant copies, so the step after
   // a run is copy-paste and the model can be tried at deploy precision without
@@ -1152,6 +1177,12 @@ function watchStopRequests(stopFile: string | undefined) {
 }
 
 const SHARED_FLAGS: Flag[] = [
+  {
+    name: "json",
+    type: "boolean",
+    describe:
+      "write one JSON object per line to stdout: each step and checkpoint, then the result; the text goes to stderr",
+  },
   {
     name: "arch",
     type: "string",
@@ -1394,7 +1425,7 @@ ${STOP_DETAILS}`,
     "pretrain --data more.tokens --out continued.gguf --steps 5000 --hidden 640 --layers 12 --resume Minueza-3-95M-Base.F32.gguf",
   ],
   flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS],
-  run: (v) => run(v, "pretrain"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "pretrain")),
 };
 
 export const finetuneCommand: Command = {
@@ -1438,5 +1469,5 @@ ${STOP_DETAILS}`,
         "chat template to embed in the exported GGUF (the .template.txt from `chat-corpus`)",
     },
   ],
-  run: (v) => run(v, "finetune"),
+  run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "finetune")),
 };
