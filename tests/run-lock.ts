@@ -97,12 +97,16 @@ try {
 
   console.log("\n=== the lock file ===");
   const out = path.join(dir, "a.gguf");
+  // Names under the working directory, not under `dir`: on Windows CI the temp
+  // folder (C:) and the checkout (D:) are on different drives, and a relative
+  // path between drives is the absolute one, which "./" then breaks.
   check(
     "the lock name is resolved, so out/a.gguf and ./out/a.gguf share one",
-    runLockPath(path.relative(process.cwd(), out)) ===
-        runLockPath(`./${path.relative(process.cwd(), out)}`) &&
+    runLockPath(path.join("out", "a.gguf")) === runLockPath(`.${path.sep}out${path.sep}a.gguf`) &&
+      runLockPath(path.join("out", "a.gguf")) ===
+        runLockPath(path.join(process.cwd(), "out", "a.gguf")) &&
       runLockPath(out) === `${path.resolve(out)}.lock`,
-    runLockPath(out),
+    runLockPath(path.join("out", "a.gguf")),
   );
   {
     const a = await acquireRunLock(out);
@@ -225,7 +229,13 @@ try {
     if (r.kind === "taken") r.release();
     fs.rmSync(runLockPath(out), { force: true });
   }
-  {
+  if (process.platform === "win32") {
+    console.log(
+      "  SKIP SIGTERM removes the lock: Windows has no signals between processes, and a kill " +
+        "with SIGTERM terminates the child, so no handler runs. The lock stays, and the next " +
+        "run takes it over because its pid is gone.",
+    );
+  } else {
     // SIGTERM skips the exit handlers; the lock must go anyway, and the process
     // must still die of the signal (the app reports "stopped by SIGTERM").
     const out = path.join(dir, "term.gguf");
