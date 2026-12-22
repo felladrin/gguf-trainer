@@ -53,7 +53,8 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
     step it stopped on.
   - SIGKILL or a power loss: the last completed pair, intact. A hard kill exactly between the
-    two renames can still pair the new weights with the older momentum.
+    two renames can still pair the new weights with the older momentum. The sidecar records its
+    step, and a resume that would load it refuses a pair from different steps before any compute.
   - A `--lora-rank` run writes no sidecar, so it leaves the GGUF alone.
   - A kill before the first checkpoint leaves nothing.
 - **A stop request ends a training run cleanly.** On the first request, `pretrain` and
@@ -127,7 +128,10 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    whose parameter count would still match well enough to be accepted.
 3. **The optimizer sidecar is `<model>.gguf.optstate`.** Same directory, exact name. Missing means a
    cold optimizer, which re-warms momentum over the first few hundred steps rather than failing. A
-   `--lora-rank` run neither writes one nor keeps one: see 2b.
+   `--lora-rank` run neither writes one nor keeps one: see 2b. Its `OPT2` header records the run's
+   global step, and a resume that loads it refuses one whose step differs from the GGUF's
+   `gguf_trainer.run.step`. An `OPT1` sidecar, or a GGUF with no run record, cannot be checked: the
+   resume prints one line that says so and loads it.
 4. **Compute is f32.** f16 operands overflow to NaN at these sizes (it reproduced at exactly the
    same step under two different learning rates), and they buy no wall-clock: on wgpu, f16 compute
    is 0.98x on attention itself, so it is not a matter of which kernel dominates.
@@ -326,11 +330,19 @@ none. The template in use is echoed on stderr, and the desktop Chat page names i
 
 ```
 bun cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4_0 --copy-optstate
+bun cli.ts inspect --model out/My-Model-95M.F32.gguf --card out/README.md --evals piqa.json
 ```
 
 `--copy-optstate` puts the optimizer state beside the F32 file as `My-Model-95M.F32.gguf.optstate`,
 and every export carries the source's `gguf_trainer.run.*` record, so others can continue training
 from the release.
+
+`inspect --card` writes the model card from what the files record: shape and tokenizer from the
+GGUF, the run from its record, the quants beside it with measured sizes, and the data card
+(`--data-card`, the `.card.json` beside the data) and `eval-loss --json` / `eval-choice --json`
+results (`--evals`) when passed. It refuses a data card whose files, bytes or tokenizer differ from
+the run record, and an eval that scored another file or step. A value no source holds reads "not
+recorded" or "unknown", never a default.
 
 ### Run the desktop app
 
@@ -353,6 +365,11 @@ quits and prints each step's result. It needs a GPU and a display.
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
+
+Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
+Hardware reality). The
+app starts that job once, at first launch (never in the self-test), and it queues behind a running
+GPU job like every other one; "Measure this machine" runs it again.
 
 Its Chat page keeps the conversation per model session and sends the full turn list to one
 `generate --chat` job per turn, so each turn still loads the model once. The app writes the complete
@@ -405,6 +422,7 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 | `--resume <file> is an unfinished run at step N of M. Continue it with: --steps ... --start-step ...`                     | you resumed an unfinished recorded run without `--start-step`; both a continuation and a new schedule are legitimate                                                | paste the printed flags back, or pass `--start-step 0` to start a new schedule from these weights                                                                                                                                                                                                                                                                                                          |
 | `--resume mode mismatch (checkpoint pretrain vs current finetune)` (or the reverse)                                       | a continuation or unfinished resume would change the recorded run mode and could import the wrong optimizer sidecar                                                 | use the recorded mode, or pass `--start-step 0` for an explicit cold new run in the current mode; `--no-cold-optimizer` is refused                                                                                                                                                                                                                                                                         |
 | `--resume tokenizer mismatch (checkpoint ... vs current ...)`                                                             | the current tokenizer fingerprint differs from the checkpoint's record, even at the same vocab size                                                                 | reuse the checkpoint's tokenizer byte for byte; rebuild the data with that tokenizer (invariant 1)                                                                                                                                                                                                                                                                                                         |
+| `<file>.optstate is from step 4500 and <file> is from step 5000`                                                          | the sidecar beside the checkpoint was written at another step (a hard kill between the two renames, or a sidecar moved by hand)                                     | restore the sidecar that was written with this GGUF, or pass `--cold-optimizer` to continue with fresh momentum                                                                                                                                                                                                                                                                                            |
 | `no sibling tokenizer <prefix>.tokenizer.json`                                                                            | `pretrain` got a `.tokens` file with no tokenizer next to it                                                                                                        | keep the pair together, or re-run `tokenize`                                                                                                                                                                                                                                                                                                                                                               |
 | `does not encode [...] atomically`                                                                                        | fine-tuning a base whose vocab has no ChatML tokens                                                                                                                 | the base tokenizer must already carry ChatML in its specials list; raw-text `pretrain` reserves CURRICULUM_SPECIALS inline                                                                                                                                                                                                                                                                                 |
 | `mask <path> has N tokens, corpus has M`                                                                                  | `.mask` and `.tokens` are from different `chat-corpus` runs                                                                                                         | rebuild both together                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -450,6 +468,15 @@ Strix (1.76x) and 2.40x on an M1 Max. 1588 is the SUSTAINED rate inside a real r
 measured 2651 tok/s over 150 steps on an idle GPU, and that 1.7x gap is not yet attributed (see
 `docs/performance.md`, "Where the step goes"). Run `bench` on the machine in front of you before planning around
 any of these.
+
+`bench --suite shapes` does that for whole training shapes: the app's Tiny and 95M recipes, the 95M
+shape at 8192 context and a 411M shape, plus a custom cell from `--hidden`, `--layers` and the other
+shape flags. Each cell trains a few steps at batch 1 and reports the measured rate and peak memory,
+then a verdict for its own batch (fits, tight or does not fit, with the buffer or total that binds)
+from `src/train/memory-budget.ts`, the one memory budget for a shape, fed those numbers and the
+adapter's limits. A cell whose estimate is over an adapter limit, or over half the free memory, is
+not measured. On the Strix Halo with no other GPU process at start or end (2026-12-22): 95M at seq 2048 trained at 2440 tok/s at batch 1
+with 6.5 GiB peak, and 411M at 501 tok/s; the 411M verdict at batch 8 was does not fit (127.9 GiB).
 
 The published model was trained on the pre-rewrite kernels, so its 1.95B tokens cost about 25 days
 of wall clock; at 1588 tok/s the same run is about 14.
