@@ -3,7 +3,7 @@
 
 import type { FormValues } from "./argv.ts";
 import type { CliCommand } from "./schema.ts";
-import { parseCkptLine, parseStepLine } from "../../../src/train/progress.ts";
+import { parseCkptLine, parseStepLine, type StepLine } from "../../../src/train/progress.ts";
 
 /** The value after `--name` in an argv, or null when the flag is absent. */
 export function flagValue(argv: string[], name: string): string | null {
@@ -282,6 +282,33 @@ export function checkpointsFromFiles(
   }
 
   return [...rows.values()].sort((a, b) => a.step - b.step);
+}
+
+/**
+ * The run page's stats for a step line, as [label, value] pairs. The tokens/s,
+ * grad norm and GPU memory fields exist only on lines pretrain wrote since
+ * #147, so a run from before shows the first four alone.
+ */
+export function stepStats(step: StepLine, total: number | null): [string, string][] {
+  const stats: [string, string][] = [
+    ["step", total ? `${step.step} of ${total}` : String(step.step)],
+    ["loss", step.loss.toFixed(4)],
+    ["rate", `${step.rate.toFixed(3)} steps/s`],
+    ["time left", step.eta],
+  ];
+  if (step.tokPerSec !== undefined) {
+    stats.push(["tokens/s", step.tokPerSec.toLocaleString("en-US")]);
+  }
+  if (step.auxGradNorm !== undefined) {
+    stats.push([
+      "aux grad norm",
+      step.auxGradNorm === null ? "not computed (clip off)" : String(step.auxGradNorm),
+    ]);
+  }
+  if (step.memMB !== undefined) {
+    stats.push(["GPU memory", `${step.memMB.toLocaleString("en-US")} MB`]);
+  }
+  return stats;
 }
 
 /** The loss curve, as parallel arrays: all points, kept for the hover readout and redraws. */
