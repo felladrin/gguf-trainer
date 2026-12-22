@@ -195,6 +195,7 @@ mock.module(path.join(root, "app/src/mainview/chart.ts"), () => ({
     set() {}
     add() {}
     addCheckpoint() {}
+    setRun() {}
     dispose() {}
   },
 }));
