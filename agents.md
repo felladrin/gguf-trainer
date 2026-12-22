@@ -243,6 +243,9 @@ bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
 # 3. Build a corpus (or bring your own .txt)
 bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
+# A weighted list mixes datasets through the same shuffle and data card:
+# bun cli.ts corpus --source a/x:default:text:0.7,b/y:python:content:0.3 \
+#   --size-mb 400 --out corpus/more.txt
 bun cli.ts preview --data corpus/more.txt   # read the first 20 documents before spending GPU on them
 
 # 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER, holding out the last 1% for evaluation

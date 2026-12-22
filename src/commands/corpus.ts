@@ -50,12 +50,55 @@ const DOC_SEP = "<|endoftext|>"; // boundary marker `tokenize` splits documents 
 const MIN_DOC_CHARS = 100; // drop fragments; keeps the blend substantive
 const V8_STRING_CAP_MB = 480; // stay under V8's ~512 MB single-string ceiling
 
-interface Source {
+export interface Source {
   id: string; // HF "owner/name"
   config: string; // HF config (subset)
   split: string; // usually "train"
   field: string; // text-bearing column
   weight: number; // fraction of the target size
+}
+
+/** Parse a `--source` list: `id:config:field[:weight]`, comma-separated.
+ * Weights are relative (each source gets `weight / sum` of the part size),
+ * and an entry without one is weight 1, as a single `--source` was. A
+ * malformed entry, a non-positive or non-numeric weight, or a repeated
+ * dataset and config is refused before any download. */
+export function parseSources(arg: string): Source[] {
+  if (!arg) die(`--source must be "id:config:field[:weight]", got ${JSON.stringify(arg)}`);
+  const seen = new Set<string>();
+  return arg.split(",").map((entry) => {
+    const parts = entry.split(":");
+    const [id, config, field, weightArg] = parts;
+    if (parts.length < 3 || parts.length > 4 || !id || !config || !field) {
+      die(
+        `--source entry ${JSON.stringify(entry)} in ${
+          JSON.stringify(arg)
+        } must be "id:config:field[:weight]"`,
+      );
+    }
+    let weight = 1;
+    if (weightArg !== undefined) {
+      weight = Number(weightArg);
+      if (!Number.isFinite(weight) || weight <= 0) {
+        die(
+          `--source entry ${JSON.stringify(entry)} has weight ${JSON.stringify(weightArg)}; ` +
+            `a weight must be a number greater than 0`,
+        );
+      }
+    }
+    const key = `${id}:${config}`;
+    if (seen.has(key)) {
+      die(`--source lists dataset ${id} [${config}] twice`);
+    }
+    seen.add(key);
+    return { id, config, split: "train", field, weight };
+  });
+}
+
+/** Char budget per source for a part of `targetMB` MB: `weight / sum` of it. */
+export function sourceBudgets(sources: Source[], targetMB: number): number[] {
+  const wsum = sources.reduce((s, x) => s + x.weight, 0);
+  return sources.map((s) => targetMB * 1e6 * (s.weight / wsum));
 }
 
 // The default blend (weights sum to 1). Each is parquet-served with small enough
@@ -269,17 +312,11 @@ async function writePart(path: string, docs: string[]): Promise<number> {
 
 async function run(v: Values) {
   const smoke = v.bool("smoke");
-  // --source replaces the whole blend with ONE dataset, for a continual-pretrain
-  // slice where the point is to isolate that corpus's effect.
+  // --source replaces the whole blend with a list of datasets, weighted, for
+  // a continual-pretrain slice or a custom mix. One weightless entry is the
+  // old single-dataset shape.
   const sourceArg = v.opt("source");
-  const single = sourceArg
-    ? (() => {
-      const [id, config, field] = sourceArg.split(":");
-      if (!id || !config || !field) die(`--source must be "id:config:field", got ${sourceArg}`);
-      return [{ id, config, split: "train", field, weight: 1 }] as Source[];
-    })()
-    : null;
-  const sources = smoke ? SMOKE : (single ?? BLEND);
+  const sources = smoke ? SMOKE : (sourceArg ? parseSources(sourceArg) : BLEND);
   const targetMB = smoke ? 1 : v.num("size-mb");
   const outPath = v.opt("out") ??
     (smoke ? "corpus/pretrain-smoke.txt" : "corpus/pretrain-blend.txt");
@@ -332,9 +369,9 @@ async function run(v: Values) {
   for (let p = 0; p < parts; p++) {
     console.log(`\n--- part ${p + 1}/${parts} ---`);
     const perSource: string[][] = [];
+    const budgets = sourceBudgets(sources, targetMB);
     for (let i = 0; i < sources.length; i++) {
-      const budgetChars = (targetMB * 1e6) * (sources[i].weight / wsum);
-      perSource.push(await collectPart(sources[i], gens[i], budgetChars));
+      perSource.push(await collectPart(sources[i], gens[i], budgets[i]));
     }
     const docs = perSource.flat();
     if (docs.length === 0) die(`part ${p + 1} collected no documents (all sources exhausted?)`);
@@ -381,9 +418,11 @@ part's byte size, SHA-256 and document count. \`tokenize\` carries it into the t
 card, and refuses a part whose SHA-256 no longer matches its card.
 
 The default blend mirrors what open-weight models pretrain on: filtered web as the bulk,
-plus code, math and synthetic textbooks. Use --source to pull from a single dataset
-instead, which is the right shape for continual pretraining, where you want one corpus's
-effect isolated.
+plus code, math and synthetic textbooks. Use --source to pull from your own list instead:
+a comma-separated list of \`id:config:field[:weight]\` entries, weighted by \`weight / sum\`
+and shuffled together, so a custom mix goes through the same one shuffle and one data
+card as the built-in blend. A single entry without a weight pulls one dataset, which is
+the right shape for continual pretraining, where you want one corpus's effect isolated.
 
 --smoke runs a tiny end-to-end self-test (about 1 MB, two parts) to check network, parsing
 and disk before starting a real multi-GB download.`,
@@ -391,6 +430,7 @@ and disk before starting a real multi-GB download.`,
     "corpus --smoke",
     "corpus --size-mb 400 --out corpus/blend.txt",
     "corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text --size-mb 450 --parts 5 --out corpus/fineweb.txt",
+    "corpus --source a/x:default:text:0.7,b/y:python:content:0.3 --size-mb 400 --out corpus/mix.txt",
   ],
   flags: [
     {
@@ -418,7 +458,7 @@ and disk before starting a real multi-GB download.`,
       type: "string",
       placeholder: "ID:CONFIG:FIELD",
       describe:
-        "use one dataset instead of the default blend, e.g. HuggingFaceFW/fineweb-edu:sample-10BT:text",
+        "use a comma-separated list of datasets instead of the default blend, `id:config:field[:weight]`, e.g. HuggingFaceFW/fineweb-edu:sample-10BT:text:0.7,b/y:python:content:0.3",
     },
     {
       name: "seed",
