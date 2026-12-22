@@ -150,6 +150,43 @@ try {
     const v = await checkTokenFileId(p, base.export(), base.vocabSize, bpt);
     ok(v.status === "ok", `${p} must carry a valid stamp: ${JSON.stringify(v)}`);
   }
+  // Each half gets its own data card, counting what that file holds. The corpus
+  // ends every document with EOS and the cut is at a boundary here, so each
+  // file's documents are its EOS count.
+  const card = (p: string) =>
+    existsSync(`${p}.card.json`) ? JSON.parse(readFileSync(`${p}.card.json`, "utf8")) : null;
+  const eosIn = (xs: number[]) => xs.filter((x) => x === eos).length;
+  for (const [p, xs, part] of [[trainPath, train, "train"], [heldPath, held, "holdout"]] as const) {
+    const c = card(p);
+    ok(
+      c !== null && c.tokens === xs.length && c.bytes === xs.length * bpt &&
+        c.docs === eosIn(xs) && c.split?.part === part && c.split?.percent === 10 &&
+        c.split?.atBoundary === true && c.inputs?.length === 1,
+      `the ${part} card must describe ${p} alone: ${JSON.stringify(c && { ...c, inputs: 0 })}`,
+    );
+  }
+  // One long document: the cut splits it, so it counts once in each half.
+  const longText = join(dir, "long.txt");
+  writeFileSync(longText, "the cat sat on the mat and the dog ran ".repeat(40));
+  const longOut = join(dir, "long");
+  const longRun = await run([
+    "tokenize",
+    "--text",
+    longText,
+    "--out",
+    longOut,
+    "--tokenizer",
+    basePath,
+    "--holdout",
+    "10",
+  ]);
+  const longCards = [card(`${longOut}.tokens`), card(`${longOut}.holdout.tokens`)];
+  ok(
+    longRun.code === 0 && longCards.every((c) => c?.docs === 1 && c.split?.atBoundary === false),
+    `a document the cut splits counts in both halves: ${
+      JSON.stringify(longCards.map((c) => c && [c.docs, c.split]))
+    } ${longRun.err}`,
+  );
   ok(
     new RegExp(`train part ${train.length} tokens`).test(res.out),
     `tokenize must print the train part's count:\n${res.out}`,
@@ -189,9 +226,8 @@ try {
 
   // A later part that is missing, or that fails only after the first part was
   // encoded, leaves the earlier split exactly as it was, and no .part file.
-  const before = [trainPath, heldPath, `${trainPath}.id`, `${heldPath}.id`].map((p) =>
-    readFileSync(p)
-  );
+  const kept = [trainPath, heldPath].flatMap((p) => [p, `${p}.id`, `${p}.card.json`]);
+  const before = kept.map((p) => readFileSync(p));
   const emptyPart = join(dir, "empty.txt");
   writeFileSync(emptyPart, "");
   for (const [what, later] of [["missing", join(dir, "missing.txt")], ["empty", emptyPart]]) {
@@ -206,9 +242,7 @@ try {
       "--holdout",
       "10",
     ]);
-    const after = [trainPath, heldPath, `${trainPath}.id`, `${heldPath}.id`].map((p) =>
-      existsSync(p) ? readFileSync(p) : null
-    );
+    const after = kept.map((p) => existsSync(p) ? readFileSync(p) : null);
     ok(
       bad.code === 1 && after.every((b, i) => b !== null && b.equals(before[i])) &&
         !existsSync(`${trainPath}.part`) && !existsSync(`${heldPath}.part`),
@@ -229,8 +263,14 @@ try {
   ]);
   ok(again.code === 0, `plain tokenize after a split failed: ${again.err || again.out}`);
   ok(
-    !existsSync(heldPath) && !existsSync(`${heldPath}.id`),
-    "a plain tokenize must remove the held-out file it no longer matches",
+    !existsSync(heldPath) && !existsSync(`${heldPath}.id`) && !existsSync(`${heldPath}.card.json`),
+    "a plain tokenize must remove the held-out file it no longer matches, with its stamp and card",
+  );
+  ok(
+    card(trainPath)?.split === undefined && card(trainPath)?.docs === eosIn(all),
+    `an unsplit token card carries no split and counts every document: ${
+      JSON.stringify(card(trainPath)?.split)
+    }`,
   );
   ok(
     (await ids(trainPath, bpt)).length === all.length,

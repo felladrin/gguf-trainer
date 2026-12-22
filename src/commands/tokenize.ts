@@ -29,8 +29,10 @@
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import { renameSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { access, constants } from "node:fs/promises";
-import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
+import { fileSize, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
+import { sharedPath } from "../train/manifest.ts";
 import {
   cutHoldout,
   diskTokenSource,
@@ -42,6 +44,14 @@ import {
   tokenBytes,
   tokenIdPath,
 } from "../data/tokens.ts";
+import {
+  CARD_SAMPLE_CHARS,
+  cardPath,
+  fileSha256,
+  readCard,
+  type TextCard,
+  writeCard,
+} from "../data/card.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 import { JSON_FLAG, withJsonOutput, writeJson } from "../cli/json-output.ts";
@@ -54,6 +64,21 @@ function fail(msg: string): never {
 
 /** Encode docs into a growable Uint32Array (a number[] hits V8's max-array-length
  * near 10^8 tokens), one document at a time with EOS between documents. */
+/** How many times `id` occurs in a token file, read in chunks. */
+async function countToken(path: string, bpt: 2 | 4, id: number): Promise<number> {
+  const src = await diskTokenSource(path, bpt);
+  let n = 0;
+  try {
+    for (let off = 0; off < src.length; off += 1 << 20) {
+      const w = src.window(off, Math.min(1 << 20, src.length - off));
+      for (let i = 0; i < w.length; i++) if (w[i] === id) n++;
+    }
+  } finally {
+    src.close();
+  }
+  return n;
+}
+
 function encodeDocs(tok: BPETokenizer, docs: string[]): Uint32Array {
   let cap = 1 << 20, n = 0;
   let ids = new Uint32Array(cap);
@@ -107,6 +132,28 @@ async function tokenize(v: Values) {
   for (const p of inPaths) {
     await access(p, constants.R_OK).catch(unreadable(`cannot read --text ${p}`));
   }
+  // Read the parts' cards and hash the parts first, so a broken card, or one
+  // describing a part that has since changed, stops the run before any encoding.
+  const inputs: { path: string; bytes: number; sha256: string; card: TextCard | null }[] = [];
+  for (const p of inPaths) {
+    const card = await readCard(p);
+    if (card !== null && card.kind !== "text") {
+      fail(`${cardPath(p)} describes a ${card.kind} file, not the text part ${p}`);
+    }
+    const sha256 = await fileSha256(p);
+    if (card !== null && card.sha256 !== sha256) {
+      fail(
+        `${p} has changed since ${cardPath(p)} was written: its SHA-256 is ${sha256}, ` +
+          `the card's is ${card.sha256}. Re-run corpus to rebuild the part, or remove the ` +
+          `card if this text is meant to replace it`,
+      );
+    }
+    // The card is meant to be shared: no absolute or home path, as in the run
+    // manifest; the hash says which file it was.
+    const stored = sharedPath(dirname(resolve(outPrefix)), resolve(p));
+    inputs.push({ path: stored, bytes: await fileSize(p), sha256, card });
+  }
+  const carded = inputs.filter((i) => i.card !== null).length;
 
   console.log("=== Felladrin's GGUF Trainer +∞ :: tokenize ===\n");
 
@@ -217,10 +264,12 @@ async function tokenize(v: Values) {
       await removeIfPresent(heldPartPath);
     }
   }
-  // The old stamp goes before the new file arrives: a stamp never describes a
-  // file it did not see. An earlier held-out file goes too: unsplit, the new
-  // stream would overlap it, and a split brings its own.
+  // The old stamp and card go before the new file arrives: neither may describe
+  // a file it did not see. An earlier held-out file goes too, with its stamp and
+  // card: unsplit, the new stream would overlap it, and a split brings its own.
+  // The new cards are written below, from the new files.
   await removeIfPresent(tokenIdPath(tokensPath));
+  await removeIfPresent(cardPath(tokensPath));
   await dropHoldout(tokensPath);
   if (split) renameSync(heldPartPath, holdoutPath(tokensPath));
   renameSync(partPath, tokensPath);
@@ -240,6 +289,50 @@ async function tokenize(v: Values) {
         (split.atBoundary ? "" : "\n  no document boundary near the cut, so it splits a document"),
     );
   }
+
+  // 5. The data cards, from the files just written and the parts' own cards.
+  //    With --holdout each half gets its own, counting what that file holds:
+  //    every document ends with EOS, so a file's documents are its EOS count,
+  //    plus the one the cut splits when it is not at a boundary.
+  const tokenCard = async (path: string, docs: number, part?: "train" | "holdout") => {
+    const head = await diskTokenSource(path, bpt);
+    let firstDoc: number[];
+    try {
+      firstDoc = Array.from(head.window(0, Math.min(head.length, 4 * CARD_SAMPLE_CHARS)));
+    } finally {
+      head.close();
+    }
+    const eos = firstDoc.indexOf(tok.eosId);
+    if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
+    const bytes = await fileSize(path);
+    await writeCard(path, {
+      format: 1,
+      kind: "tokens",
+      file: path.split(/[\\/]/).pop()!,
+      bytes,
+      tokens: bytes / bpt,
+      docs,
+      vocabSize: tok.vocabSize,
+      bytesPerToken: bpt,
+      tokenizer: (JSON.parse(await readFileText(tokenIdPath(path))) as { tokenizer: string })
+        .tokenizer,
+      date: new Date().toISOString(),
+      sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
+      ...(part && split ? { split: { part, percent: holdout, atBoundary: split.atBoundary } } : {}),
+      inputs,
+    });
+  };
+  if (split) {
+    const heldEos = await countToken(holdoutPath(tokensPath), bpt, tok.eosId);
+    await tokenCard(tokensPath, totalDocs - heldEos + (split.atBoundary ? 0 : 1), "train");
+    await tokenCard(holdoutPath(tokensPath), heldEos, "holdout");
+  } else {
+    await tokenCard(tokensPath, totalDocs);
+  }
+  console.log(
+    `Card: ${cardPath(tokensPath)}${split ? ` and ${cardPath(holdoutPath(tokensPath))}` : ""} ` +
+      `(${carded} of ${inPaths.length} parts carry a corpus card)`,
+  );
   const seconds = (Date.now() - t0) / 1000;
   console.log(`\n=== tokenize OK (${seconds.toFixed(1)}s total) ===`);
   if (v.bool("json")) {
@@ -271,11 +364,13 @@ export const tokenizeCommand: Command = {
   group: "prepare data",
   gpu: false,
   summary: "Turn a text corpus into the binary token stream the trainer reads.",
-  details: `Encodes a text corpus with an existing tokenizer and writes three files:
+  details: `Encodes a text corpus with an existing tokenizer and writes four files:
 
   <out>.tokens           the token stream the trainer memory-maps
   <out>.tokenizer.json   the vocab and merges, which every later stage MUST reuse verbatim
   <out>.tokens.id        which tokenizer produced the stream; later stages refuse a mismatch
+  <out>.tokens.card.json the data card: token and byte counts, vocab size, the tokenizer hash,
+                         a decoded sample, and each part's hash with the card corpus wrote
 
 Pass --tokenizer to name the base model's tokenizer.json. If a tokenizer.json already sits
 beside the output prefix, it is reused. When neither exists, the command aborts before
