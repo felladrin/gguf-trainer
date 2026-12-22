@@ -338,6 +338,12 @@ async function combinedClipParity(gpu: WebGPUBackend): Promise<void> {
     gpu.writeStateBuffer(extraBuf, extraGrad);
     gpuOpt.recordStep();
     await gpu.sync();
+    // The step line's grad norm is the clip's input: the projected grads included.
+    const reported = await gpuOpt.gradNorm();
+    ok(
+      reported !== null && Math.abs(reported - norm) <= 1e-4 * norm,
+      `combined clip grad norm ${reported} vs ${norm}`,
+    );
   }
   await gpuOpt.syncWeightsToHost();
   compare("grad-rank combined clip aux weights", gpuParam.data, refParam.data);

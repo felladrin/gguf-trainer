@@ -140,6 +140,8 @@ export class AdamWGpu {
   private mBufs: GpuBuffer[] = []; // first moment per param (for checkpointing)
   private vBufs: GpuBuffer[] = []; // second moment per param
   private scale: GpuBuffer; // shared grad-norm clip factor
+  private ssq: GpuBuffer | null = null; // per-param grad sum of squares, when clip is on
+  private ssqCount = 0; // its entries: this group's params, then any extraClip buffers
 
   /**
    * `extraClip` folds extra gradient buffers (the projected gradients of
@@ -219,6 +221,21 @@ export class AdamWGpu {
     });
 
     this.ops = [...reductions, ...adam];
+    this.ssq = ssq;
+    this.ssqCount = totalParams;
+  }
+
+  /**
+   * The global pre-clip grad norm of the last recorded step, or null with the
+   * clip off (nothing computes it then). It covers every buffer the clip does,
+   * `extraClip` included. One readback of a float per param:
+   * the trainer calls it only on the steps that print a line.
+   */
+  async gradNorm(): Promise<number | null> {
+    if (!this.ssq) return null;
+    let sum = 0;
+    for (const x of await this.gpu.readStateBuffer(this.ssq, this.ssqCount)) sum += x;
+    return Math.sqrt(sum);
   }
 
   /** Set the effective lr to `scale` × the constructed base lr (WSD schedule). */

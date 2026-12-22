@@ -548,6 +548,14 @@ export class GradRankGpu {
     }
   }
 
+  /**
+   * The AdamW clip's input at the last step. The projected gradients share that
+   * clip, so the norm covers them as well as the aux group.
+   */
+  auxGradNorm(): Promise<number | null> {
+    return this.aux.gradNorm();
+  }
+
   async syncWeightsToHost(): Promise<void> {
     await this.gpu.sync([
       ...this.states.map((s) => s.p.weight),
