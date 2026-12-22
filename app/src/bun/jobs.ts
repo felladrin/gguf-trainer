@@ -31,6 +31,8 @@ import {
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { resolveArgvPaths } from "../shared/argv.ts";
 import {
+  type ChatMessage,
+  type JobArgv,
   type JobEvent,
   type JobState,
   jobsToStart,
@@ -362,7 +364,29 @@ export class JobRunner {
     }
   }
 
-  async start(command: string, formArgv: string[]): Promise<JobState> {
+  /** Start a chat turn with its complete conversation beside the run's other files. */
+  async startChat(
+    model: string,
+    messages: ChatMessage[],
+    maxTokens?: string,
+  ): Promise<JobState> {
+    return this.start("generate", ({ cwd }) => {
+      const conversationPath = join(cwd, "conversation.json");
+      writeJson(conversationPath, messages);
+      const argv = [
+        "--model",
+        model,
+        "--chat",
+        "--messages",
+        conversationPath,
+        "--completion-only",
+      ];
+      if (maxTokens !== undefined) argv.push("--max-tokens", maxTokens);
+      return argv;
+    });
+  }
+
+  async start(command: string, formArgv: JobArgv): Promise<JobState> {
     if (this.closing) throw new Error("the app is quitting: no new jobs");
     const cmd = (await this.opts.schema()).commands.find((c) => c.name === command);
     if (!cmd) throw new Error(`unknown command "${command}"`);
@@ -371,7 +395,10 @@ export class JobRunner {
     mkdirSync(cwd, { recursive: true });
     const workspace = this.opts.workspace();
     mkdirSync(workspace, { recursive: true });
-    const { argv, paths } = resolveArgvPaths(cmd, formArgv, { workspace, cwd }, {
+    const inputArgv = typeof formArgv === "function"
+      ? await formArgv({ id, cwd, workspace })
+      : formArgv;
+    const { argv, paths } = resolveArgvPaths(cmd, inputArgv, { workspace, cwd }, {
       isAbsolute,
       join,
       exists: existsSync,

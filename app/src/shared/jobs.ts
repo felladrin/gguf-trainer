@@ -17,6 +17,21 @@ export interface LogLine {
   text: string;
 }
 
+/** One turn sent by the desktop chat view; the CLI validates the full list. */
+export interface ChatMessage {
+  role: string;
+  content: string;
+}
+
+/** Argv can be materialized after the run folder exists, for generated input files. */
+export type JobArgv =
+  | string[]
+  | ((context: {
+    id: string;
+    cwd: string;
+    workspace: string;
+  }) => string[] | Promise<string[]>);
+
 /**
  * `ended`: a run adopted from an earlier session (see `adopted`) whose process
  * is gone. The app was not its parent, so its exit code is unknown.
