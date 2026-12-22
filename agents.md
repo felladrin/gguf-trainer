@@ -50,7 +50,11 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   `eval-loss` and `eval-choice` take it, and the last three move their progress text to stderr.
   Parse the document; do not scrape the text.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
-  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. With
+  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. Since #147
+  the step line ends with `(<N> tok/s, aux grad norm <G>, <M>MB gpu)`: the grad norm is the
+  pre-clip norm of the AdamW group only (embeddings, output head, norms; Muon computes none; with
+  `--lora-rank` the group is every adapter, so it covers all that trains), `--` when the clip is
+  off. `parseStepLine` (`src/train/progress.ts`) reads both forms. With
   `--json`, `pretrain` and `finetune` write JSON Lines instead: one `{"type":"step",...}` or
   `{"type":"ckpt",...}` object per progress line (the fields `parseStepLine` and `parseCkptLine`
   return), then one `{"type":"result",...}` with `mode`, `out`, `step`, `bytes`, `optstateBytes`
