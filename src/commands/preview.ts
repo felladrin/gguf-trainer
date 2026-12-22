@@ -10,6 +10,7 @@
 // the lines they would change, because a repaired preview would hide the damage
 // it exists to show; scripts/detokenize-corpus.ts is the repair.
 
+import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
@@ -28,23 +29,32 @@ const READ_CHUNK = 1 << 20;
  * whole to show its first few hundred characters would cost seconds for nothing.
  */
 const READ_BUDGET = 64 << 20;
+/**
+ * The most one sample keeps: 1M characters of text, or 256K tokens. The scan
+ * goes on to find where the document ends, so a single huge document costs
+ * read time but not memory for text --chars would never print.
+ */
+const SAMPLE_CHARS = 1 << 20;
+const SAMPLE_TOKENS = 1 << 18;
 
 function fail(msg: string): never {
   throw new UsageError(msg);
 }
 
-/** A document, and whether the read stopped inside it. */
+/** A document, and whether it was cut: the read stopped inside it, or it ran past the per-sample cap. */
 export interface Sample {
   text: string;
   partial: boolean;
 }
 
 /** The first `n` documents of raw text parts, split on <|endoftext|> and trimmed
- * as `tokenize` splits them, reading at most `budget` bytes in all. */
+ * as `tokenize` splits them, reading at most `budget` bytes in all and keeping
+ * at most `cap` characters of each. */
 export async function textSamples(
   paths: string[],
   n: number,
   budget = READ_BUDGET,
+  cap = SAMPLE_CHARS,
 ): Promise<Sample[]> {
   const out: Sample[] = [];
   const push = (text: string, partial: boolean) => {
@@ -62,13 +72,32 @@ export async function textSamples(
     }
     try {
       const dec = new TextDecoder();
-      let buf = "", off = 0;
+      // `kept` is the current document's start, at most `cap` characters; `buf`
+      // holds only text not yet scanned for a separator.
+      let buf = "", off = 0, kept = "", over = false;
+      const keep = (text: string) => {
+        if (over) return;
+        kept += text;
+        if (kept.length > cap) {
+          kept = kept.slice(0, cap);
+          over = true;
+        }
+      };
       while (out.length < n) {
         const i = buf.indexOf(DOC_SEP);
         if (i >= 0) {
-          push(buf.slice(0, i), false);
+          keep(buf.slice(0, i));
+          push(kept, over);
+          kept = "";
+          over = false;
           buf = buf.slice(i + DOC_SEP.length);
           continue;
+        }
+        // Everything but a possible split separator at the end is document text.
+        const tail = DOC_SEP.length - 1;
+        if (buf.length > tail) {
+          keep(buf.slice(0, buf.length - tail));
+          buf = buf.slice(buf.length - tail);
         }
         if (off >= r.size || read >= budget) break;
         const len = Math.min(READ_CHUNK, r.size - off, budget - read);
@@ -76,7 +105,8 @@ export async function textSamples(
         off += len;
         read += len;
       }
-      push(buf, off < r.size);
+      keep(buf);
+      push(kept, over || off < r.size);
     } finally {
       r.close();
     }
@@ -88,11 +118,11 @@ export async function textSamples(
  * `ids` as text with its control tokens written out. decode() drops them, which
  * is right for generation, but a preview exists to show a missing <|im_end|>.
  */
-function decodeVisible(tok: BPETokenizer, ids: number[]): string {
+function decodeVisible(tok: BPETokenizer, specials: Set<string>, ids: number[]): string {
   let out = "", run: number[] = [];
   for (const id of ids) {
     const t = tok.tokens[id];
-    if (t === undefined || !t.startsWith("<|")) {
+    if (t === undefined || !specials.has(t)) {
       run.push(id);
       continue;
     }
@@ -102,44 +132,57 @@ function decodeVisible(tok: BPETokenizer, ids: number[]): string {
   return out + tok.decode(run);
 }
 
-/** Where a .tokens file's documents end: <|endoftext|> when the vocab has it,
- * since chat-corpus moves EOS to <|im_end|> and keeps <|endoftext|> between
- * conversations; otherwise EOS. */
-export function sampleSeparator(tok: BPETokenizer): { id: number; name: string } {
+/**
+ * Where a .tokens file's documents end, the way its writer ended them.
+ * `tokenize` and raw `pretrain` put EOS after each document, whatever token
+ * that is. `chat-corpus` moves EOS to <|im_end|>, puts <|endoftext|> between
+ * conversations, and writes `<prefix>.mask`, which is how its files are told apart.
+ */
+export function sampleSeparator(
+  tok: BPETokenizer,
+  chatCorpus: boolean,
+): { id: number; name: string } {
+  if (!chatCorpus) return { id: tok.eosId, name: tok.tokens[tok.eosId] ?? `EOS ${tok.eosId}` };
   const eot = tok.idOf("<|endoftext|>");
-  return eot !== undefined ? { id: eot, name: "<|endoftext|>" } : { id: tok.eosId, name: "EOS" };
+  if (eot === undefined) {
+    fail("a chat corpus separates conversations with <|endoftext|>, but its tokenizer has none");
+  }
+  return { id: eot, name: "<|endoftext|>" };
 }
 
-/** The first `n` documents of a .tokens file, split at sampleSeparator and
- * decoded with `tok`, reading at most `budget` tokens. */
+/** The first `n` documents of a .tokens file, split at `sep` and decoded with
+ * `tok`, reading at most `budget` tokens and keeping at most `cap` of each. */
 export async function tokenSamples(
   path: string,
   tok: BPETokenizer,
+  sep: number,
   n: number,
   budget = READ_BUDGET / 4,
+  cap = SAMPLE_TOKENS,
 ): Promise<Sample[]> {
   const out: Sample[] = [];
+  const specials = new Set(tok.specials);
   const push = (ids: number[], partial: boolean) => {
-    const t = decodeVisible(tok, ids).trim();
+    const t = decodeVisible(tok, specials, ids).trim();
     if (t.length > 0 && out.length < n) out.push({ text: t, partial });
   };
-  const sep = sampleSeparator(tok).id;
   const src = await diskTokenSource(path, tokenBytes(tok.vocabSize));
   try {
     const limit = Math.min(src.length, budget);
-    let cur: number[] = [], pos = 0;
+    let cur: number[] = [], over = false, pos = 0;
     while (out.length < n && pos < limit) {
       const len = Math.min(1 << 16, limit - pos);
       for (const id of src.window(pos, len)) {
-        if (id !== sep) cur.push(id);
-        else {
-          push(cur, false);
+        if (id === sep) {
+          push(cur, over);
           cur = [];
-        }
+          over = false;
+        } else if (cur.length < cap) cur.push(id);
+        else over = true;
       }
       pos += len;
     }
-    push(cur, pos < src.length);
+    push(cur, over || pos < src.length);
   } finally {
     src.close();
   }
@@ -194,16 +237,20 @@ async function run(v: Values) {
       tokenBytes(tok.vocabSize),
     );
     if (verdict.status === "mismatch") fail(verdict.message);
+    const maskPath = path.replace(/\.tokens$/, ".mask");
+    const chatCorpus = existsSync(maskPath);
+    const sep = sampleSeparator(tok, chatCorpus);
     console.log(
       `Preview: ${path}, decoded with ${basename(jsonPath)} ` +
-        `(${tok.vocabSize} tokens), samples split on ${sampleSeparator(tok).name}`,
+        `(${tok.vocabSize} tokens), samples split on ${sep.name}` +
+        (chatCorpus ? ` (a chat corpus: ${basename(maskPath)} is beside it)` : " (its EOS)"),
     );
     if (verdict.status === "unstamped") {
       console.log(
         `Tokenizer match: ${path} predates the .id stamp, so the pair cannot be checked.`,
       );
     }
-    samples = await tokenSamples(path, tok, n);
+    samples = await tokenSamples(path, tok, sep.id, n);
   } else {
     console.log(`Preview: ${paths.join(", ")}, raw text, documents split on ${DOC_SEP}`);
     samples = await textSamples(paths, n);
@@ -248,8 +295,9 @@ repeats and damage show before a GPU day goes into it.
 Raw text is shown as it is, split on <|endoftext|> the way tokenize splits it; --data
 takes the same comma-separated parts. A .tokens file is decoded through the
 <prefix>.tokenizer.json beside it, and refused when that file is missing or its .id stamp
-names another tokenizer. Its samples end at <|endoftext|> (EOS when the vocab has none), so a
-chat corpus shows whole conversations, with control tokens such as <|im_end|> written out.
+names another tokenizer. Samples end where the writer ended documents: at the tokenizer's EOS,
+or for a chat corpus (a <prefix>.mask beside it) at <|endoftext|>, so it shows whole
+conversations. Control tokens such as <|im_end|> are written out.
 
 Nothing is repaired. The last line counts the lines the PTB rules of
 scripts/detokenize-corpus.ts would change (\`\` quotes, "could n't", stray spaces), which is
