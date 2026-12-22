@@ -84,8 +84,34 @@ export async function textSamples(
   return out;
 }
 
-/** The first `n` documents of a .tokens file, split on EOS and decoded with
- * `tok`, reading at most `budget` tokens. */
+/**
+ * `ids` as text with its control tokens written out. decode() drops them, which
+ * is right for generation, but a preview exists to show a missing <|im_end|>.
+ */
+function decodeVisible(tok: BPETokenizer, ids: number[]): string {
+  let out = "", run: number[] = [];
+  for (const id of ids) {
+    const t = tok.tokens[id];
+    if (t === undefined || !t.startsWith("<|")) {
+      run.push(id);
+      continue;
+    }
+    out += tok.decode(run) + t;
+    run = [];
+  }
+  return out + tok.decode(run);
+}
+
+/** Where a .tokens file's documents end: <|endoftext|> when the vocab has it,
+ * since chat-corpus moves EOS to <|im_end|> and keeps <|endoftext|> between
+ * conversations; otherwise EOS. */
+export function sampleSeparator(tok: BPETokenizer): { id: number; name: string } {
+  const eot = tok.idOf("<|endoftext|>");
+  return eot !== undefined ? { id: eot, name: "<|endoftext|>" } : { id: tok.eosId, name: "EOS" };
+}
+
+/** The first `n` documents of a .tokens file, split at sampleSeparator and
+ * decoded with `tok`, reading at most `budget` tokens. */
 export async function tokenSamples(
   path: string,
   tok: BPETokenizer,
@@ -94,9 +120,10 @@ export async function tokenSamples(
 ): Promise<Sample[]> {
   const out: Sample[] = [];
   const push = (ids: number[], partial: boolean) => {
-    const t = tok.decode(ids).trim();
+    const t = decodeVisible(tok, ids).trim();
     if (t.length > 0 && out.length < n) out.push({ text: t, partial });
   };
+  const sep = sampleSeparator(tok).id;
   const src = await diskTokenSource(path, tokenBytes(tok.vocabSize));
   try {
     const limit = Math.min(src.length, budget);
@@ -104,7 +131,7 @@ export async function tokenSamples(
     while (out.length < n && pos < limit) {
       const len = Math.min(1 << 16, limit - pos);
       for (const id of src.window(pos, len)) {
-        if (id !== tok.eosId) cur.push(id);
+        if (id !== sep) cur.push(id);
         else {
           push(cur, false);
           cur = [];
@@ -169,7 +196,7 @@ async function run(v: Values) {
     if (verdict.status === "mismatch") fail(verdict.message);
     console.log(
       `Preview: ${path}, decoded with ${basename(jsonPath)} ` +
-        `(${tok.vocabSize} tokens), samples split on EOS`,
+        `(${tok.vocabSize} tokens), samples split on ${sampleSeparator(tok).name}`,
     );
     if (verdict.status === "unstamped") {
       console.log(
@@ -221,7 +248,8 @@ repeats and damage show before a GPU day goes into it.
 Raw text is shown as it is, split on <|endoftext|> the way tokenize splits it; --data
 takes the same comma-separated parts. A .tokens file is decoded through the
 <prefix>.tokenizer.json beside it, and refused when that file is missing or its .id stamp
-names another tokenizer.
+names another tokenizer. Its samples end at <|endoftext|> (EOS when the vocab has none), so a
+chat corpus shows whole conversations, with control tokens such as <|im_end|> written out.
 
 Nothing is repaired. The last line counts the lines the PTB rules of
 scripts/detokenize-corpus.ts would change (\`\` quotes, "could n't", stray spaces), which is

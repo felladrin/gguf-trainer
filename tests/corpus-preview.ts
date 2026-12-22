@@ -104,6 +104,43 @@ try {
   }
   ok(decoded.out.includes("data.tokenizer.json"), "the preview must name the tokenizer it used");
 
+  // A chat corpus moves EOS to <|im_end|>, so a sample ends at <|endoftext|>
+  // (one conversation, not one turn), and the control tokens that decode()
+  // drops are shown, since a missing <|im_end|> is what a preview should catch.
+  const chat = new BPETokenizer();
+  chat.train("system user assistant hello there", 300, [
+    "<|endoftext|>",
+    "<|im_start|>",
+    "<|im_end|>",
+  ]);
+  const sp = (t: string) => chat.idOf(t)!;
+  chat.eosId = sp("<|im_end|>");
+  const convo = [
+    sp("<|im_start|>"),
+    ...chat.encode("user\nhello"),
+    sp("<|im_end|>"),
+    ...chat.encode("\n"),
+    sp("<|im_start|>"),
+    ...chat.encode("assistant\nthere"),
+    sp("<|im_end|>"),
+    sp("<|endoftext|>"),
+  ];
+  const chatIds = [...convo, ...convo];
+  const chatPath = join(dir, "chat.tokens");
+  const cbpt = tokenBytes(chat.vocabSize);
+  await writeTokenFile(chatPath, chatIds, cbpt);
+  await stampTokenFile(chatPath, chat.export(), chat.vocabSize, cbpt);
+  await writeFile(join(dir, "chat.tokenizer.json"), JSON.stringify(chat.export()));
+  const c = await run(["preview", "--data", chatPath, "--samples", "1"]);
+  ok(c.code === 0, `preview of a chat .tokens file failed: ${c.err || c.out}`);
+  ok(
+    c.out.includes(
+      "\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\nthere<|im_end|>\n",
+    ),
+    `a chat sample must be the whole conversation with its control tokens:\n${c.out}`,
+  );
+  ok(c.out.includes("split on <|endoftext|>"), "the preview must say where samples split");
+
   // 5. A .tokens file without its tokenizer, or with another one, is refused.
   const lonely = join(dir, "lonely.tokens");
   await writeTokenFile(lonely, ids, bpt);
