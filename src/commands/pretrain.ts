@@ -53,6 +53,13 @@ import { CURRICULUM_SPECIALS } from "../data/chat.ts";
 import { llamaRunScript } from "../export/export-gguf.ts";
 import { wsdSchedule } from "../train/schedule.ts";
 import {
+  continuationWarnings,
+  decideRunVerdict,
+  readRunRecord,
+  useColdOptimizer,
+} from "../train/run-record.ts";
+import type { RunVerdict } from "../train/run-record.ts";
+import {
   assertCorpusFitsVocab,
   checkTokenFileId,
   diskTokenSource,
@@ -65,6 +72,7 @@ import {
   tokenBytes,
   tokenFileSplit,
   tokenIdPath,
+  tokenizerFingerprint,
 } from "../data/tokens.ts";
 import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
@@ -328,6 +336,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   const stop = watchStopRequests(stopFile);
   const resumeFlag = v.opt("resume");
+  let resumeRecordRead: ReturnType<typeof readRunRecord> | undefined;
   // A checkpoint knows its own architecture, so --resume decides and --arch only
   // has to agree. Without a checkpoint, --arch decides.
   // oxlint-disable-next-line typescript/no-explicit-any
@@ -338,6 +347,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     const head = await readGGUFFileHeader(resumeFlag).catch(
       unreadable(`cannot read --resume ${resumeFlag}`),
     );
+    resumeRecordRead = readRunRecord(head);
     arch = archFromGGUF(head);
     if (v.given("arch") && v.str("arch") !== arch.name) {
       die(`--arch ${v.str("arch")} but ${resumeFlag} is a ${arch.name} checkpoint`);
@@ -383,16 +393,46 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // them, so asking Values for them there is asking for an undeclared name.
   const maskPath = mode === "finetune" ? v.opt("mask") : undefined;
   const templatePath = mode === "finetune" ? v.opt("template") : undefined;
-  // A fine-tune inherits weights and starts a fresh optimizer: momentum from the
-  // previous objective is not a warm start, it is a pull back toward it.
-  const coldOpt = v.has("cold-optimizer") ? v.bool("cold-optimizer") : mode === "finetune";
   if (mode === "finetune" && !resumePath) {
     die("finetune needs --resume <base.gguf>: it fine-tunes an existing checkpoint");
   }
   if (mode === "finetune" && !maskPath) {
     die("finetune needs --mask <corpus.mask> from `chat-corpus` (assistant-only loss)");
   }
+  const startStepGiven = v.given("start-step");
+  if (resumeRecordRead?.kind === "invalid") die(resumeRecordRead.message);
+  const recorded = resumeRecordRead?.kind === "record" ? resumeRecordRead.record : null;
+  const verdict: RunVerdict = resumePath
+    ? decideRunVerdict({
+      file: resumePath,
+      mode,
+      record: recorded,
+      startStepGiven,
+      startStep,
+      steps,
+      lr: muonLr,
+      auxLr,
+    })
+    : { kind: "new", record: null, lines: [] };
+  if (verdict.kind === "refuse") die(verdict.message);
   if (startStep < 0 || startStep >= steps) die(`--start-step must be in [0, ${steps})`);
+  if (
+    recorded && recorded.mode !== mode && verdict.kind === "new" &&
+    v.given("cold-optimizer") && !v.bool("cold-optimizer")
+  ) {
+    die(
+      `--no-cold-optimizer cannot import optimizer state from a ${recorded.mode} checkpoint ` +
+        `into a ${mode} run`,
+    );
+  }
+  // A fine-tune inherits weights and starts a fresh optimizer: momentum from the
+  // previous objective is not a warm start, it is a pull back toward it. A
+  // continuation of the same fine-tune is the exception (run record, case 6).
+  const coldOpt = useColdOptimizer(
+    mode,
+    verdict,
+    v.has("cold-optimizer") ? v.bool("cold-optimizer") : null,
+  );
   const flags = {
     get: (k: string): string | undefined =>
       ({
@@ -423,9 +463,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     : [];
 
   console.log(`=== ${mode}: ${arch.name} -> GGUF ===\n`);
-  const gpu = await requireGPU("training");
-  console.log("Device:");
-  for (const line of gpu.describeDevice()) console.log(line);
+  for (const line of verdict.lines) console.log(line);
 
   // --- Tokens + tokenizer: pretokenized (.tokens) or raw (.txt) input ---
   let tok: BPETokenizer;
@@ -528,6 +566,42 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     }
     console.log(`Mask: ${maskPath} (assistant-only loss over ${src.length} tokens)`);
   }
+
+  const tokenizerHash = await tokenizerFingerprint(tok.export());
+  const dataName = inputPaths.map((p) => basename(p)).join(",");
+  const dataBytes = inputPaths.reduce((sum, p) => sum + statSync(p).size, 0);
+  if (recorded && tokenizerHash !== recorded.tokenizer) {
+    die(
+      `--resume tokenizer mismatch (checkpoint ${recorded.tokenizer} vs current ${tokenizerHash}); ` +
+        `reuse the checkpoint's tokenizer byte for byte (invariant 1)`,
+    );
+  }
+  if (verdict.kind === "continue") {
+    for (
+      const line of continuationWarnings(verdict.record, {
+        batch,
+        seqLen,
+        loraRank,
+        data: dataName,
+        dataBytes,
+      })
+    ) console.log(line);
+  }
+  const runBase = {
+    mode,
+    steps,
+    lr: muonLr,
+    auxLr,
+    batch,
+    seqLen,
+    loraRank,
+    data: dataName,
+    dataBytes,
+    tokenizer: tokenizerHash,
+  };
+  const gpu = await requireGPU("training");
+  console.log("Device:");
+  for (const line of gpu.describeDevice()) console.log(line);
 
   const tokensPerStep = batch * seqLen;
   console.log(
@@ -721,10 +795,15 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // file beside it, and the run keeps training from where it was. The writer
   // holds its own copy of every tensor's bytes (serialize copies), so the file
   // can be written after the unmerge.
-  const exportWriter = (q: QuantName): GGUFWriter => {
+  const exportWriter = (q: QuantName, step: number): GGUFWriter => {
     lora?.merge();
     try {
-      return arch.exportGGUF(model, tok.export(), cfg, { quant: q, name, chatTemplate });
+      return arch.exportGGUF(model, tok.export(), cfg, {
+        quant: q,
+        name,
+        chatTemplate,
+        run: { ...runBase, step },
+      });
     } finally {
       lora?.unmerge(); // an export that throws must not leave the fold applied
     }
@@ -735,8 +814,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
    * part, and safe to interrupt, since nothing a resume reads has changed yet.
    * Returns the GGUF and sidecar sizes in bytes (the sidecar is 0 on LoRA).
    */
-  const writeCheckpointTmp = async (): Promise<{ bytes: number; optBytes: number }> => {
-    const bytes = await writeGGUFFile(`${outPath}.tmp`, exportWriter(quant));
+  const writeCheckpointTmp = async (
+    step: number,
+  ): Promise<{ bytes: number; optBytes: number }> => {
+    const bytes = await writeGGUFFile(`${outPath}.tmp`, exportWriter(quant, step));
     // A LoRA run must not leave a sidecar: it would hold adapter moments beside
     // a merged dense GGUF, and the next full fine-tune resuming from that
     // checkpoint would find a sidecar for a parameter set that is not its own.
@@ -848,7 +929,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
       }
-      const { bytes, optBytes } = await writeCheckpointTmp();
+      const { bytes, optBytes } = await writeCheckpointTmp(step);
       commitCheckpoint(() => {
         // The canonical --out path is overwritten every time, so a finished run
         // leaves one checkpoint and nothing to choose between. Copy the file the
@@ -925,7 +1006,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   console.log(`\nSample:\n${await generateGpu(gpu, model, tok, SAMPLE_PROMPTS, 60)}`);
 
-  const { bytes, optBytes } = await writeCheckpointTmp();
+  const { bytes, optBytes } = await writeCheckpointTmp(steps);
   commitCheckpoint();
   // Checked against the file on disk, not the writer that produced it.
   const g = await readGGUFFileHeader(outPath);
@@ -950,7 +1031,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     if (eq === quant) continue; // already the main artifact
     const variantPath = outPath.replace(/\.gguf$/i, `.${eq.toUpperCase()}.gguf`);
     // Same fold as the main artifact: a quant variant is not a different model.
-    const vb = await writeGGUFFile(variantPath, exportWriter(eq));
+    const vb = await writeGGUFFile(variantPath, exportWriter(eq, steps));
     console.log(
       `Wrote ${basename(variantPath)} (${(vb / 1e6).toFixed(0)} MB, ${eq})`,
     );
@@ -1114,7 +1195,8 @@ const SHARED_FLAGS: Flag[] = [
     name: "start-step",
     type: "number",
     default: 0,
-    describe: "resume the step counter and LR schedule here (crash recovery mid-run)",
+    describe:
+      "resume the step counter and LR schedule here (crash recovery mid-run); 0 starts a new schedule from these weights",
   },
   {
     name: "checkpoint-every",
@@ -1250,8 +1332,13 @@ reserves CURRICULUM_SPECIALS. --holdout P moves the last P percent of that strea
 
 To CONTINUE an existing model (for example the published Minueza-3-95M-Base), pass --resume
 and repeat that checkpoint's architecture flags exactly; a mismatch aborts before any
-compute with the field that differs. Put the checkpoint's .optstate sidecar next to it and
-the optimizer resumes warm.
+compute with the field that differs. Every checkpoint records its run schedule under
+gguf_trainer.run.*; a continuation refuses a different --steps, --start-step, --lr or
+--aux-lr before any compute. An unfinished run resumed without --start-step prints the exact
+flags that continue it; --start-step 0 starts a new schedule from these weights, and a
+finished run starts one without the flag. A mode change on a continuation or an unfinished
+resume is refused, and a tokenizer fingerprint mismatch is refused before the GPU adapter.
+Put the checkpoint's .optstate sidecar next to it and the optimizer resumes warm.
 
 The run writes its GGUF every --checkpoint-every steps, atomically, so an interrupted run
 always leaves a loadable model plus an .optstate to resume from. Add
@@ -1277,8 +1364,9 @@ export const finetuneCommand: Command = {
 the exported GGUF so llama.cpp renders turns the way the model was trained on them. Both
 files come from \`chat-corpus\`.
 
---resume is required: fine-tuning starts from a base model. The optimizer cold-starts by
-default (--no-cold-optimizer to inherit the base run's momentum instead).
+--resume is required: fine-tuning starts from a base model. A new fine-tune cold-starts by
+default; a continuation of the same fine-tune loads its .optstate sidecar unless
+--cold-optimizer is passed (a new schedule via --start-step 0 stays cold).
 
 Use a learning rate around a tenth of the pretraining peak: SFT nudges a base model, it
 does not reshape it.

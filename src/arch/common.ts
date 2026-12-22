@@ -11,6 +11,7 @@ import type { QuantName } from "../gguf/quantize.ts";
 import { assertRank, Tensor } from "../model/autograd.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import type { ExportOpts } from "../model/arch.ts";
+import { writeRunRecord } from "../train/run-record.ts";
 
 // llama.cpp token types.
 const TOKEN_TYPE_NORMAL = 1;
@@ -93,6 +94,7 @@ export function startGGUF(arch: string, tok: TokenizerData, opts: ExportOpts): G
   w.meta_string("general.architecture", arch);
   w.meta_string("general.name", opts.name ?? `gguf-trainer-${arch}`);
   w.meta_u32("general.file_type", fileType(opts.quant));
+  if (opts.run) writeRunRecord(w, opts.run);
 
   w.meta_string("tokenizer.ggml.model", "gpt2");
   w.meta_string("tokenizer.ggml.pre", "qwen2");
