@@ -344,6 +344,10 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
         "b".repeat(64)
       }); reuse the tokenizer`,
     ],
+    "<file>.optstate is from step 4500 and <file> is from step 5000": [
+      "out/base.gguf.optstate is from step 4500 and out/base.gguf is from step 5000: " +
+      "restore the matching pair, or pass --cold-optimizer to continue with fresh momentum",
+    ],
     "no sibling tokenizer <prefix>.tokenizer.json": [
       "no sibling tokenizer data/c.tokenizer.json for data/c.tokens (run `tokenize` first)",
     ],
