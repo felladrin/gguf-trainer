@@ -21,7 +21,11 @@ export function stepCheckpointPath(outPath: string, step: number): string {
   return outPath.replace(/(\.gguf)?$/, `-step${step}.gguf`);
 }
 
-/** Serialize the GGUF and, unless LoRA is active, its optimizer sidecar to .tmp. */
+/**
+ * Serialize the GGUF and, unless LoRA is active, its optimizer sidecar to .tmp.
+ * `step` is the run's global step, which the sidecar records so a resume can
+ * check it against the step the GGUF records.
+ */
 export async function writeCheckpointTmp(
   outPath: string,
   optStatePath: string,
@@ -29,6 +33,7 @@ export async function writeCheckpointTmp(
   quant: QuantName,
   lora: boolean,
   opt: CheckpointOptimizer,
+  step: number,
 ): Promise<{ bytes: number; optBytes: number }> {
   const bytes = await writeGGUFFile(`${outPath}.tmp`, exportWriter(quant));
   // A LoRA run must not leave a sidecar: it would hold adapter moments beside
@@ -36,7 +41,7 @@ export async function writeCheckpointTmp(
   // parameter set that is not its own.
   const optBytes = lora
     ? 0
-    : await writeOptStateFile(`${optStatePath}.tmp`, await opt.exportState());
+    : await writeOptStateFile(`${optStatePath}.tmp`, { ...(await opt.exportState()), step });
   return { bytes, optBytes };
 }
 

@@ -31,6 +31,8 @@ import {
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { resolveArgvPaths } from "../shared/argv.ts";
 import {
+  type ChatMessage,
+  type JobArgv,
   type JobEvent,
   type JobState,
   jobsToStart,
@@ -49,6 +51,7 @@ import {
   stepFromCheckpointPath,
 } from "../shared/runs.ts";
 import type { CliSchema } from "../shared/schema.ts";
+import { type FailureRow, matchFailure } from "../shared/failures.ts";
 
 /**
  * How long a cancelled job has to acknowledge its stop request before SIGTERM.
@@ -361,7 +364,29 @@ export class JobRunner {
     }
   }
 
-  async start(command: string, formArgv: string[]): Promise<JobState> {
+  /** Start a chat turn with its complete conversation beside the run's other files. */
+  async startChat(
+    model: string,
+    messages: ChatMessage[],
+    maxTokens?: string,
+  ): Promise<JobState> {
+    return this.start("generate", ({ cwd }) => {
+      const conversationPath = join(cwd, "conversation.json");
+      writeJson(conversationPath, messages);
+      const argv = [
+        "--model",
+        model,
+        "--chat",
+        "--messages",
+        conversationPath,
+        "--completion-only",
+      ];
+      if (maxTokens !== undefined) argv.push("--max-tokens", maxTokens);
+      return argv;
+    });
+  }
+
+  async start(command: string, formArgv: JobArgv): Promise<JobState> {
     if (this.closing) throw new Error("the app is quitting: no new jobs");
     const cmd = (await this.opts.schema()).commands.find((c) => c.name === command);
     if (!cmd) throw new Error(`unknown command "${command}"`);
@@ -370,7 +395,10 @@ export class JobRunner {
     mkdirSync(cwd, { recursive: true });
     const workspace = this.opts.workspace();
     mkdirSync(workspace, { recursive: true });
-    const { argv, paths } = resolveArgvPaths(cmd, formArgv, { workspace, cwd }, {
+    const inputArgv = typeof formArgv === "function"
+      ? await formArgv({ id, cwd, workspace })
+      : formArgv;
+    const { argv, paths } = resolveArgvPaths(cmd, inputArgv, { workspace, cwd }, {
       isAbsolute,
       join,
       exists: existsSync,
@@ -680,6 +708,14 @@ export class JobRunner {
   log(id: string, tail: number): { lines: LogLine[]; total: number } {
     const all = readRecord(this.dir(id));
     return { lines: all.slice(-tail), total: all.length };
+  }
+
+  /** The failure-table row that explains a failed run's last error, or null (also for any other status). */
+  failure(id: string, rows: FailureRow[]): FailureRow | null {
+    const s = this.jobs.get(id);
+    if (!s) throw new Error(`no run ${id}`);
+    if (s.status !== "failed") return null;
+    return matchFailure(rows, this.log(id, 200).lines.map((l) => l.text));
   }
 
   /**

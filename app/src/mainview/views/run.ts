@@ -8,6 +8,7 @@ import {
   argvToValues,
   type Checkpoint,
   checkpointPrune,
+  checkpointRowsStale,
   flagValue,
   optimizerSidecarPath,
   resumeArgv,
@@ -67,6 +68,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const chartBox = el("section", { className: "section" });
   const ckptBox = el("section", { className: "section" });
   const log = el("div", { className: "log mono", role: "log" });
+  const failureBox = el("div");
   const logState = { total: 0, loading: true };
   let chart: LossChart | null = null;
   // Points that arrive while the whole-log series loads; replayed after it, past its last step.
@@ -81,7 +83,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       actions,
       chartBox,
       ckptBox,
-      el("section", { className: "section" }, el("h2", { textContent: "Log" }), log),
+      el("section", { className: "section" }, el("h2", { textContent: "Log" }), failureBox, log),
     ),
   );
 
@@ -93,6 +95,40 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     return () => {};
   }
   const runOut = flagValue(r0.argv, "out");
+  let current = r0;
+
+  /**
+   * A failed run's matching row of the agents.md failure table, above the log.
+   * No match shows nothing: the log alone, as before.
+   */
+  const renderFailure = async (r: JobState) => {
+    if (r.status !== "failed") return failureBox.replaceChildren();
+    // The table's cells mark flags and file names with backticks.
+    const inline = (text: string) =>
+      text.split("`").map((part, i) => (i % 2 ? el("code", { textContent: part }) : part));
+    try {
+      const row = await rpc.request.getRunFailure({ id });
+      failureBox.replaceChildren(...kids(
+        row && el(
+          "div",
+          { className: "callout error failure-fix" },
+          el(
+            "dl",
+            {},
+            el("dt", { textContent: "What it means" }),
+            el("dd", {}, ...inline(row.meaning)),
+            el("dt", { textContent: "Fix" }),
+            el("dd", {}, ...inline(row.fix)),
+          ),
+          el("p", { className: "note", textContent: 'From agents.md, "When something fails".' }),
+        ),
+      ));
+    } catch (e) {
+      failureBox.replaceChildren(
+        note(`The failure table could not be read: ${(e as Error).message}`, "warn"),
+      );
+    }
+  };
 
   const renderHead = (r: JobState) => {
     const step = r.lastStep;
@@ -236,6 +272,20 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     await refreshSeries();
   };
 
+  const resumeFrom = async (c: Checkpoint) => {
+    const plan = resumeArgv(current.command, current.argv, c.step, c.path);
+    if (!plan.ok) return;
+    const newest = Math.max(...checkpoints.filter((x) => x.exists).map((x) => x.step));
+    const keep = current.argv.includes("--keep-checkpoints");
+    const msg =
+      `Resume from step ${c.step}?\n\n${c.path}\n\nThe resumed run saves its checkpoints to ${runOut} again, replacing the file there${
+        keep ? " and each kept step file it reaches again" : ""
+      }. Copy aside any newer checkpoint you want to keep.`;
+    if (c.step < newest && !confirm(msg)) return;
+    const { id: next } = await rpc.request.startJob({ command: current.command, argv: plan.argv });
+    go({ kind: "run", id: next });
+  };
+
   const pruneAllButLatest = async () => {
     const { latest, doomed, reason } = checkpointPrune(checkpoints, runOut);
     if (reason || !latest || doomed.length === 0) return;
@@ -260,6 +310,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const renderCheckpoints = () => {
     if (!TRAINS.has(r0.command)) return;
     const prune = checkpointPrune(checkpoints, runOut);
+    const ended = current.status !== "queued" && current.status !== "running";
     const rows = checkpoints.map((c) =>
       el(
         "tr",
@@ -275,6 +326,9 @@ export function renderRun(id: string, main: HTMLElement): () => void {
           ...kids(
             c.exists
               ? button("Open", () => go({ kind: "model", path: c.path }), "button small")
+              : null,
+            c.exists && ended && !c.final
+              ? button("Resume", () => void resumeFrom(c), "button small")
               : null,
             c.exists
               ? button("Delete", () => void deleteCheckpoint(c), "button small danger")
@@ -336,6 +390,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   };
 
   renderHead(r0);
+  void renderFailure(r0);
   if (TRAINS.has(r0.command)) {
     chart = new LossChart();
     chartBox.append(el("h2", { textContent: "Loss" }), chart.element);
@@ -356,8 +411,13 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const stop = listen({
     jobUpdate: (job) => {
       if (job?.id !== id) return;
+      const before = current;
+      current = job;
+      if (job.status !== before.status) void renderFailure(job);
       renderHead(job);
-      if (TRAINS.has(job.command) && job.checkpoints.length !== checkpoints.length) {
+      // Row Resume buttons appear only once the run has ended.
+      if (job.status !== before.status && TRAINS.has(job.command)) renderCheckpoints();
+      if (TRAINS.has(job.command) && checkpointRowsStale(checkpoints.length, before, job)) {
         void rpc.request.getRunSeries({ id }).then((s) => {
           checkpoints = s.checkpoints;
           renderCheckpoints();

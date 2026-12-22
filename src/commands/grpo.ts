@@ -361,6 +361,7 @@ async function run(v: Values, stop: StopState): Promise<void> {
         quant,
         lora !== null,
         opt,
+        atStep,
       );
       commitCheckpointShared(outPath, optStatePath, lora !== null, () => {
         lastCheckpointStep = atStep;
