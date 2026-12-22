@@ -64,6 +64,21 @@ function fail(msg: string): never {
 
 /** Encode docs into a growable Uint32Array (a number[] hits V8's max-array-length
  * near 10^8 tokens), one document at a time with EOS between documents. */
+/** How many times `id` occurs in a token file, read in chunks. */
+async function countToken(path: string, bpt: 2 | 4, id: number): Promise<number> {
+  const src = await diskTokenSource(path, bpt);
+  let n = 0;
+  try {
+    for (let off = 0; off < src.length; off += 1 << 20) {
+      const w = src.window(off, Math.min(1 << 20, src.length - off));
+      for (let i = 0; i < w.length; i++) if (w[i] === id) n++;
+    }
+  } finally {
+    src.close();
+  }
+  return n;
+}
+
 function encodeDocs(tok: BPETokenizer, docs: string[]): Uint32Array {
   let cap = 1 << 20, n = 0;
   let ids = new Uint32Array(cap);
@@ -250,9 +265,9 @@ async function tokenize(v: Values) {
     }
   }
   // The old stamp and card go before the new file arrives: neither may describe
-  // a file it did not see. An earlier held-out file goes too: unsplit, the new
-  // stream would overlap it, and a split brings its own. The new card is written
-  // below, from the new file.
+  // a file it did not see. An earlier held-out file goes too, with its stamp and
+  // card: unsplit, the new stream would overlap it, and a split brings its own.
+  // The new cards are written below, from the new files.
   await removeIfPresent(tokenIdPath(tokensPath));
   await removeIfPresent(cardPath(tokensPath));
   await dropHoldout(tokensPath);
@@ -275,34 +290,48 @@ async function tokenize(v: Values) {
     );
   }
 
-  // 5. The data card, from the files just written and the parts' own cards.
-  const head = await diskTokenSource(tokensPath, bpt);
-  let firstDoc: number[];
-  try {
-    firstDoc = Array.from(head.window(0, Math.min(head.length, 4 * CARD_SAMPLE_CHARS)));
-  } finally {
-    head.close();
+  // 5. The data cards, from the files just written and the parts' own cards.
+  //    With --holdout each half gets its own, counting what that file holds:
+  //    every document ends with EOS, so a file's documents are its EOS count,
+  //    plus the one the cut splits when it is not at a boundary.
+  const tokenCard = async (path: string, docs: number, part?: "train" | "holdout") => {
+    const head = await diskTokenSource(path, bpt);
+    let firstDoc: number[];
+    try {
+      firstDoc = Array.from(head.window(0, Math.min(head.length, 4 * CARD_SAMPLE_CHARS)));
+    } finally {
+      head.close();
+    }
+    const eos = firstDoc.indexOf(tok.eosId);
+    if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
+    const bytes = await fileSize(path);
+    await writeCard(path, {
+      format: 1,
+      kind: "tokens",
+      file: path.split(/[\\/]/).pop()!,
+      bytes,
+      tokens: bytes / bpt,
+      docs,
+      vocabSize: tok.vocabSize,
+      bytesPerToken: bpt,
+      tokenizer: (JSON.parse(await readFileText(tokenIdPath(path))) as { tokenizer: string })
+        .tokenizer,
+      date: new Date().toISOString(),
+      sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
+      ...(part && split ? { split: { part, percent: holdout, atBoundary: split.atBoundary } } : {}),
+      inputs,
+    });
+  };
+  if (split) {
+    const heldEos = await countToken(holdoutPath(tokensPath), bpt, tok.eosId);
+    await tokenCard(tokensPath, totalDocs - heldEos + (split.atBoundary ? 0 : 1), "train");
+    await tokenCard(holdoutPath(tokensPath), heldEos, "holdout");
+  } else {
+    await tokenCard(tokensPath, totalDocs);
   }
-  const eos = firstDoc.indexOf(tok.eosId);
-  if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
-  const bytes = await fileSize(tokensPath);
-  await writeCard(tokensPath, {
-    format: 1,
-    kind: "tokens",
-    file: tokensPath.split(/[\\/]/).pop()!,
-    bytes,
-    tokens: bytes / bpt,
-    docs: totalDocs,
-    vocabSize: tok.vocabSize,
-    bytesPerToken: bpt,
-    tokenizer: (JSON.parse(await readFileText(tokenIdPath(tokensPath))) as { tokenizer: string })
-      .tokenizer,
-    date: new Date().toISOString(),
-    sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
-    inputs,
-  });
   console.log(
-    `Card: ${cardPath(tokensPath)} (${carded} of ${inPaths.length} parts carry a corpus card)`,
+    `Card: ${cardPath(tokensPath)}${split ? ` and ${cardPath(holdoutPath(tokensPath))}` : ""} ` +
+      `(${carded} of ${inPaths.length} parts carry a corpus card)`,
   );
   const seconds = (Date.now() - t0) / 1000;
   console.log(`\n=== tokenize OK (${seconds.toFixed(1)}s total) ===`);

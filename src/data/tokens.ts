@@ -434,7 +434,7 @@ export function holdoutPath(tokensPath: string): string {
 }
 
 /**
- * Remove the held-out file split from `tokensPath`, with its stamp. Call before
+ * Remove the held-out file split from `tokensPath`, with its stamp and card. Call before
  * rewriting `tokensPath` without a split: the old held-out tokens are then the
  * tail of the new training stream, and their stamp, which only names the
  * tokenizer, would still pass, so `eval-loss` would report the optimistic
@@ -442,6 +442,7 @@ export function holdoutPath(tokensPath: string): string {
  */
 export async function dropHoldout(tokensPath: string): Promise<void> {
   await removeIfPresent(tokenIdPath(holdoutPath(tokensPath)));
+  await removeIfPresent(cardPath(holdoutPath(tokensPath)));
   await removeIfPresent(holdoutPath(tokensPath));
 }
 
