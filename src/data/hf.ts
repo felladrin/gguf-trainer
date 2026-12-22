@@ -53,14 +53,14 @@ export function licenseOf(meta: unknown): string {
   return list.length > 0 ? list.join(", ") : "unknown";
 }
 
-/** A dataset's declared license and current repo commit, for its data card. */
+/** A dataset's declared license and its repo's current `main` commit, for its data card. */
 export async function fetchDatasetInfo(
   id: string,
   token?: string,
-): Promise<{ license: string; revision: string }> {
+): Promise<{ license: string; hubMainSha: string }> {
   const meta = await getJSON(`${HUB}/api/datasets/${id}`, token);
   const sha = (meta as { sha?: unknown }).sha;
-  return { license: licenseOf(meta), revision: typeof sha === "string" ? sha : "unknown" };
+  return { license: licenseOf(meta), hubMainSha: typeof sha === "string" ? sha : "unknown" };
 }
 
 export interface SplitInfo {

@@ -292,11 +292,11 @@ async function run(v: Values) {
 
   const wsum = sources.reduce((s, x) => s + x.weight, 0);
   console.log("=== Felladrin's GGUF Trainer +∞ :: pretraining corpus blend ===\n");
-  // Read each dataset's license and revision before downloading anything, for
+  // Read each dataset's license and main commit before downloading anything, for
   // the data card beside every part: a run that cannot record where its text
   // came from stops here, not after the download.
   const date = new Date().toISOString();
-  const infos = new Map<string, { license: string; revision: string }>();
+  const infos = new Map<string, { license: string; hubMainSha: string }>();
   for (const s of sources) {
     if (infos.has(s.id)) continue;
     try {
@@ -375,9 +375,10 @@ export const corpusCommand: Command = {
 <|endoftext|>, which is what \`tokenize\` and raw \`pretrain\` expect.
 
 Beside each part it writes <part>.card.json: the sources with the license their Hub
-metadata declares ("unknown" when none) and the dataset revision, --size-mb, --parts,
---seed, the date, and the part's byte size, SHA-256 and document count. \`tokenize\` carries
-it into the token file's card.
+metadata declares ("unknown" when none) and the Hub's main commit when the download
+started (the download is not pinned to it), --size-mb, --parts, --seed, the date, and the
+part's byte size, SHA-256 and document count. \`tokenize\` carries it into the token file's
+card, and refuses a part whose SHA-256 no longer matches its card.
 
 The default blend mirrors what open-weight models pretrain on: filtered web as the bulk,
 plus code, math and synthetic textbooks. Use --source to pull from a single dataset

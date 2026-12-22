@@ -133,7 +133,7 @@ try {
           field: "text",
           weight: 1,
           license: "odc-by",
-          revision: "rev123",
+          hubMainSha: "rev123",
         }],
         sizeMb: 0.002,
         parts: 2,
@@ -156,7 +156,7 @@ try {
   await corpus(["--source", "o/nolic:default:text", "--size-mb", "0.002", "--out", one]);
   ok(
     readJSON(cardPath(one)).corpus.sources[0].license === "unknown" &&
-      readJSON(cardPath(one)).corpus.sources[0].revision === "rev456",
+      readJSON(cardPath(one)).corpus.sources[0].hubMainSha === "rev456",
     `a dataset with no license must say "unknown": ${readFileSync(cardPath(one), "utf8")}`,
   );
 
@@ -268,6 +268,28 @@ try {
   ]);
   ok(failed.code !== 0, "tokenize with an empty part must fail");
   ok(!existsSync(stale), "a failed rewrite must not leave the old token card behind");
+
+  // A part changed after `corpus` wrote its card no longer is what the card
+  // describes: tokenize refuses it, naming both hashes, before encoding.
+  const edited = join(dir, "edited.txt");
+  writeFileSync(edited, readFileSync(parts[0]));
+  writeFileSync(cardPath(edited), readFileSync(cardPath(parts[0])));
+  writeFileSync(edited, "A completely different text now.<|endoftext|>");
+  const stalePart = await cli([
+    "tokenize",
+    "--text",
+    edited,
+    "--out",
+    join(dir, "ed"),
+    "--tokenizer",
+    tokJson,
+  ]);
+  ok(
+    stalePart.code === 1 && stalePart.err.includes(cardPath(edited)) &&
+      stalePart.err.includes(partCards[0].sha256) && stalePart.err.includes(sha(edited)) &&
+      !existsSync(join(dir, "ed.tokens")),
+    `a part that no longer matches its card must exit 1 naming both hashes, before writing: ${stalePart.err}`,
+  );
 
   // A broken input card is refused, by name, before anything is encoded.
   writeFileSync(cardPath(plain), "{ not json");

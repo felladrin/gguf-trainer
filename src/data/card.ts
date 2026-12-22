@@ -29,8 +29,13 @@ export interface CardSource {
   weight: number;
   /** From the Hub's dataset metadata (`cardData.license`), or "unknown". */
   license: string;
-  /** The dataset repo's commit when the download started, or "unknown". */
-  revision: string;
+  /**
+   * The dataset repo's `main` commit on the Hub when the download started, or
+   * "unknown". The download is not pinned to it: Parquet comes from the
+   * Datasets Server's conversion, which can lag `main`, and the raw-file
+   * fallback reads `main`, which can move during a long download.
+   */
+  hubMainSha: string;
 }
 
 export interface TextCard {

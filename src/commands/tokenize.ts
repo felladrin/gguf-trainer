@@ -92,15 +92,25 @@ async function run(v: Values) {
   }
   if (trainSampleMB <= 0) fail(`--sample-mb must be > 0, got ${trainSampleMB}`);
   const inPaths = inArg.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
-  // Read the parts' cards first, so a broken one stops the run before any encoding.
-  const inputCards: (TextCard | null)[] = [];
+  // Read the parts' cards and hash the parts first, so a broken card, or one
+  // describing a part that has since changed, stops the run before any encoding.
+  const inputs: { path: string; bytes: number; sha256: string; card: TextCard | null }[] = [];
   for (const p of inPaths) {
     const card = await readCard(p);
     if (card !== null && card.kind !== "text") {
       fail(`${cardPath(p)} describes a ${card.kind} file, not the text part ${p}`);
     }
-    inputCards.push(card);
+    const sha256 = await fileSha256(p);
+    if (card !== null && card.sha256 !== sha256) {
+      fail(
+        `${p} has changed since ${cardPath(p)} was written: its SHA-256 is ${sha256}, ` +
+          `the card's is ${card.sha256}. Re-run corpus to rebuild the part, or remove the ` +
+          `card if this text is meant to replace it`,
+      );
+    }
+    inputs.push({ path: p, bytes: await fileSize(p), sha256, card });
   }
+  const carded = inputs.filter((i) => i.card !== null).length;
 
   console.log("=== Felladrin's GGUF Trainer +∞ :: tokenize ===\n");
 
@@ -206,15 +216,6 @@ async function run(v: Values) {
   }
   const eos = firstDoc.indexOf(tok.eosId);
   if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
-  const inputs = [];
-  for (let p = 0; p < inPaths.length; p++) {
-    inputs.push({
-      path: inPaths[p],
-      bytes: await fileSize(inPaths[p]),
-      sha256: await fileSha256(inPaths[p]),
-      card: inputCards[p],
-    });
-  }
   const bytes = await fileSize(tokensPath);
   await writeCard(tokensPath, {
     format: 1,
@@ -232,9 +233,7 @@ async function run(v: Values) {
     inputs,
   });
   console.log(
-    `Card: ${cardPath(tokensPath)} (${
-      inputCards.filter((c) => c).length
-    } of ${inPaths.length} parts carry a corpus card)`,
+    `Card: ${cardPath(tokensPath)} (${carded} of ${inPaths.length} parts carry a corpus card)`,
   );
   console.log(`\n=== tokenize OK (${((Date.now() - t0) / 1000).toFixed(1)}s total) ===`);
 }
