@@ -8,7 +8,6 @@ import {
   type BudgetShape,
   largestBuffers,
   memoryBudget,
-  STATE_BYTES_PER_PARAM,
 } from "../src/train/memory-budget.ts";
 
 let failures = 0;
@@ -34,7 +33,8 @@ const m95: BudgetShape = {
   batch: 8,
 };
 const b95 = memoryBudget(m95, { ...roomy, memoryBytes: lots });
-check("state is 20 bytes per parameter", b95.stateBytes === m95.params * STATE_BYTES_PER_PARAM);
+// The literal, not the constant: docs/design.md:203 is what the module must agree with.
+check("state is 20 bytes per parameter", b95.stateBytes === m95.params * 20);
 check(
   "batch 8 x seq 2048 lands within 5% of the measured 39.3 GB",
   Math.abs(b95.totalBytes - 39.3e9) / 39.3e9 < 0.05,
