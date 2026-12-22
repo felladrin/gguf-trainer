@@ -11,8 +11,10 @@ Thanks for helping build a from-scratch, GGUF-native LLM trainer in TypeScript.
    `src/commands/`; do not let them reach the engine, and import them where they are used rather
    than at the top, so nothing pays to resolve a package it never calls. The third, `webgpu`
    (dawn.node), is imported only by `src/cli/gpu.ts`, and only when a command asks for a GPU
-   adapter. Every test file belongs in `bun run test`, which `tests/task-coverage.ts` checks against
-   the directory: a file sat in `tests/` unrun for weeks once, and nothing about it looked wrong.
+   adapter. `bun run test` runs every `.ts` (not `.d.ts`) in `tests/` outside `tests/fixtures/`
+   (`scripts/run-tests.ts` finds them), so a new test needs no list entry; put a shared helper in
+   `src/` or `tests/fixtures/`. `tests/task-coverage.ts` checks the runner against the directory: a
+   file sat in `tests/` unrun for weeks once, and nothing about it looked wrong.
 2. **GGUF loadability is a contract.** Each architecture's tensor names and metadata keys, in its
    own `src/arch/<name>.ts`, mirror what `llama.cpp` expects. Don't change them without validating
    the output loads in `llama-cli`.

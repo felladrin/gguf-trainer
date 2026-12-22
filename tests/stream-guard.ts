@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 
 const READ_ALLOWED: Record<string, string> = {
   "chat-corpus.ts": "reads a local dataset shard, not a model file",
+  "grpo.ts": "reads a local prompt JSONL file, not a model file",
 };
 
 const HEADER_ONLY: Record<string, string> = {
