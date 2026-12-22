@@ -475,24 +475,20 @@ console.log("\n=== loss chart controls ===");
     argv: ["--steps", "300", "--start-step", "100"],
     startedAt: 1000,
     endedAt: 9000,
-    status: "cancelled",
     lastStep: { step: 250 },
     checkpoints: [{ step: 200, at: 5000 }],
   };
   check(
     "anchors are the start at --start-step, each checkpoint, and the end at the last step",
-    same(timeAnchors(job, 0), [{ step: 100, at: 1000 }, { step: 200, at: 5000 }, {
+    same(timeAnchors(job), [{ step: 100, at: 1000 }, { step: 200, at: 5000 }, {
       step: 250,
       at: 9000,
     }]),
-    JSON.stringify(timeAnchors(job, 0)),
+    JSON.stringify(timeAnchors(job)),
   );
   check(
-    "a running run ends its anchors at the last step, now",
-    same(timeAnchors({ ...job, status: "running", endedAt: null }, 7000).at(-1), {
-      step: 250,
-      at: 7000,
-    }),
+    "a running run's anchors end at its last checkpoint: its last step has no known time",
+    same(timeAnchors({ ...job, endedAt: null }).at(-1), { step: 200, at: 5000 }),
   );
 
   // The engine's schedule, built the way pretrain builds it (src/commands/pretrain.ts).

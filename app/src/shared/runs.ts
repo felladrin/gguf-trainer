@@ -427,27 +427,25 @@ export interface TimeAnchor {
 
 /**
  * The step/time pairs a run's wall clock is read from: its start at
- * --start-step, each checkpoint's arrival, and its last step at the end (or
- * now, while it runs). Step lines carry no time, so these are all there is.
+ * --start-step, each checkpoint's arrival, and its last step at the end. Step
+ * lines carry no time, and a running run's last step in the job state lags the
+ * log, so while it runs the clock ends at its last checkpoint.
  */
 export function timeAnchors(
   job: {
     argv: string[];
     startedAt: number | null;
     endedAt: number | null;
-    status: string;
     lastStep: { step: number } | null;
     checkpoints: { step: number; at: number }[];
   },
-  now: number,
 ): TimeAnchor[] {
   const out: TimeAnchor[] = [];
   if (job.startedAt !== null) {
     out.push({ step: Number(flagValue(job.argv, "start-step") ?? 0), at: job.startedAt });
   }
   for (const c of job.checkpoints) out.push({ step: c.step, at: c.at });
-  const end = job.status === "running" ? now : job.endedAt;
-  if (job.lastStep && end !== null) out.push({ step: job.lastStep.step, at: end });
+  if (job.lastStep && job.endedAt !== null) out.push({ step: job.lastStep.step, at: job.endedAt });
   return out;
 }
 
