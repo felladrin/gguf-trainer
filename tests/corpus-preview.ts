@@ -1,0 +1,127 @@
+// `preview` shows the first samples of a corpus before a GPU day goes into it:
+// raw text as it is, and a `.tokens` file decoded through the tokenizer beside
+// it. The PTB rules from scripts/detokenize-corpus.ts count damage in what is
+// shown rather than repair it, since a repaired preview would hide the damage.
+//
+// Run: bun --no-install tests/corpus-preview.ts
+
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BPETokenizer } from "../src/tokenizer/bpe.ts";
+import { stampTokenFile, tokenBytes, writeTokenFile } from "../src/data/tokens.ts";
+import { textSamples } from "../src/commands/preview.ts";
+
+function ok(cond: boolean, msg: string): void {
+  if (!cond) throw new Error(msg);
+}
+
+async function run(args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const proc = Bun.spawn(["bun", "--no-install", "cli.ts", ...args], {
+    cwd: import.meta.dir + "/..",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, out, err] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { code, out, err };
+}
+
+const dir = await mkdtemp(join(tmpdir(), "gguf-preview-"));
+try {
+  // 1. Raw text: the first N documents, as they are, with damage counted.
+  const docs = [
+    "The first story begins here.\nIt has two lines.",
+    "you could n't blame it on the rain",
+    "A third document that must not be shown.",
+  ];
+  const textPath = join(dir, "corpus.txt");
+  await writeFile(textPath, docs.join("<|endoftext|>"));
+  const t = await run(["preview", "--data", textPath, "--samples", "2"]);
+  ok(t.code === 0, `preview of a text file failed: ${t.err || t.out}`);
+  ok(
+    t.out.includes(docs[0]) && t.out.includes(docs[1]) && !t.out.includes(docs[2]),
+    `preview --samples 2 must show the first two documents only:\n${t.out}`,
+  );
+  ok(t.out.includes("could n't"), "the preview must show damage as it is, not repaired");
+  ok(
+    /1 of 3 lines/.test(t.out) && t.out.includes("scripts/detokenize-corpus.ts"),
+    `the preview must count the damaged lines and name the fix:\n${t.out}`,
+  );
+
+  // 2. Comma-separated parts: samples continue into the next part.
+  const part2 = join(dir, "corpus-p2.txt");
+  await writeFile(part2, "The second part opens with this.<|endoftext|>And then this.");
+  const parts = await run(["preview", "--data", `${textPath},${part2}`, "--samples", "4"]);
+  ok(parts.code === 0, `preview of parts failed: ${parts.err || parts.out}`);
+  ok(
+    parts.out.includes(docs[2]) && parts.out.includes("The second part opens with this.") &&
+      !parts.out.includes("And then this."),
+    `preview must read on into the next part for its samples:\n${parts.out}`,
+  );
+
+  // 3. --chars bounds what each sample prints.
+  const long = join(dir, "long.txt");
+  await writeFile(long, "word ".repeat(400));
+  const cut = await run(["preview", "--data", long, "--samples", "1", "--chars", "50"]);
+  ok(cut.code === 0, `preview --chars failed: ${cut.err || cut.out}`);
+  ok(
+    !cut.out.includes("word ".repeat(11)) && cut.out.includes("1949 more characters"),
+    `--chars 50 must cut the sample and say how much was left out:\n${cut.out}`,
+  );
+
+  // The read budget stops inside a document with no separators, and says so,
+  // rather than reading a whole part to show its first characters.
+  const capped = await textSamples([long], 3, 100);
+  ok(
+    capped.length === 1 && capped[0].partial && capped[0].text.length <= 100,
+    `a budget of 100 bytes must give one partial sample: ${JSON.stringify(capped)}`,
+  );
+  const whole = await textSamples([long], 3);
+  ok(whole.length === 1 && !whole[0].partial, "a file read to its end is not partial");
+
+  // 4. A .tokens file decodes through the tokenizer beside it, to the exact text.
+  const tok = new BPETokenizer();
+  tok.train(docs.join(" "), 300);
+  const tokDocs = ["The first story begins here.", "It has two lines."];
+  const ids: number[] = [];
+  for (const d of tokDocs) ids.push(...tok.encode(d), tok.eosId);
+  const tokensPath = join(dir, "data.tokens");
+  const bpt = tokenBytes(tok.vocabSize);
+  await writeTokenFile(tokensPath, ids, bpt);
+  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
+  await writeFile(join(dir, "data.tokenizer.json"), JSON.stringify(tok.export()));
+  const decoded = await run(["preview", "--data", tokensPath]);
+  ok(decoded.code === 0, `preview of a .tokens file failed: ${decoded.err || decoded.out}`);
+  for (const d of tokDocs) {
+    ok(
+      decoded.out.includes(`\n${d}\n`),
+      `the decoded sample "${d}" must appear whole:\n${decoded.out}`,
+    );
+  }
+  ok(decoded.out.includes("data.tokenizer.json"), "the preview must name the tokenizer it used");
+
+  // 5. A .tokens file without its tokenizer, or with another one, is refused.
+  const lonely = join(dir, "lonely.tokens");
+  await writeTokenFile(lonely, ids, bpt);
+  const missing = await run(["preview", "--data", lonely]);
+  ok(
+    missing.code === 1 && missing.err.includes("lonely.tokenizer.json"),
+    `a .tokens file without its tokenizer must exit 1 naming it: ${missing.err}`,
+  );
+  const other = new BPETokenizer();
+  other.train("completely different words zzz qqq", 300);
+  await writeFile(join(dir, "data.tokenizer.json"), JSON.stringify(other.export()));
+  const wrong = await run(["preview", "--data", tokensPath]);
+  ok(
+    wrong.code === 1 && wrong.err.includes("different tokenizer"),
+    `a .tokens file beside another tokenizer must exit 1: ${wrong.err}`,
+  );
+
+  console.log("corpus-preview: all assertions passed");
+} finally {
+  await rm(dir, { recursive: true, force: true });
+}
