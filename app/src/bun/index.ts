@@ -133,6 +133,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       listRuns: async () => (await runner).list(),
       getRunLog: async ({ id, tail }) => (await runner).log(id, tail),
       getRunSeries: async ({ id }) => (await runner).series(id),
+      listScores: async () => (await runner).scores(),
       // Read on each call: the engine's own agents.md, so the fix is the manual's text.
       getRunFailure: async ({ id }: AppRPC["bun"]["requests"]["getRunFailure"]["params"]) =>
         (await runner).failure(

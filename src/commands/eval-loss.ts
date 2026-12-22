@@ -24,13 +24,11 @@
 
 import { basename } from "node:path";
 import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
-import { mulberry32 } from "../model/autograd.ts";
-import {
-  freezeForScoring,
-  lossChunkModelError,
-  lossChunkValueError,
-  sequenceLoss,
-} from "../train/loss.ts";
+import { readGGUFFileHeader } from "../gguf/gguf.ts";
+import { readRunRecord } from "../train/run-record.ts";
+import { freezeForScoring, lossChunkModelError, lossChunkValueError } from "../train/loss.ts";
+import { heldOutFrom, heldOutStarts, holdoutKind, mean, scoreWindows } from "../eval/held-out.ts";
+import { formatScore } from "../train/progress.ts";
 import {
   assertCorpusFitsVocab,
   checkTokenFileWidth,
@@ -67,6 +65,11 @@ async function evalLoss(v: Values) {
   // Scoring never runs backward, and a gradient buffer per parameter would be
   // allocated once and staged back to the host on every window.
   freezeForScoring(model);
+  // Which checkpoint was scored: --out is overwritten at every save, so the
+  // path alone does not say. Text output is unchanged; the JSON carries it.
+  const record = readRunRecord(await readGGUFFileHeader(modelPath));
+  if (record.kind === "invalid") console.log(`${record.message}; the result records no step`);
+  const step = record.kind === "record" ? record.record.step : null;
   if (seqLen > cfg.maxSeq) die(`--seqLen ${seqLen} exceeds model ctx ${cfg.maxSeq}`);
   const badForModel = lossChunkModelError(lossChunk, cfg.vocabSize, cfg.arch, model);
   if (badForModel) die(badForModel);
@@ -90,14 +93,12 @@ async function evalLoss(v: Values) {
     );
   }
   const src = await diskTokenSource(tokensPath, tokenBytes(cfg.vocabSize));
-  // Held-out region: the last `holdout` fraction of the stream. maxStart leaves
-  // room for the input window plus its +1-shifted target.
-  const regionStart = Math.floor(src.length * (1 - holdout));
-  const lo = regionStart;
-  const hi = src.length - seqLen - 1; // last valid window start
-  if (hi <= lo) {
-    die(`holdout region too small: need > ${seqLen + 1} tokens, have ${src.length - lo}`);
-  }
+  // Held-out region: the last `holdout` fraction of the stream, through the
+  // windows every scoring command shares (src/eval/held-out.ts).
+  const lo = heldOutFrom(src.length, holdout);
+  // FIXED windows: seeded once, so every checkpoint is scored on the same tokens.
+  const starts = heldOutStarts(src.length, { windows, seqLen, holdout, seed });
+  if (typeof starts === "string") die(starts);
 
   // Up front, not on whichever window happens to hold the bad id: the whole
   // score is meaningless if the corpus and the checkpoint disagree. Only over
@@ -112,41 +113,29 @@ async function evalLoss(v: Values) {
       `${cfg.vocabSize} ✓`,
   );
 
-  // FIXED windows: seeded once, so every checkpoint is scored on the same tokens.
-  const rng = mulberry32(seed);
-  const starts = Array.from({ length: windows }, () => lo + Math.floor(rng() * (hi - lo)));
-
   const gpu = await requireGPU("eval-loss");
   gpu.install();
   gpu.uploadParams(model.params());
-
-  let sum = 0;
-  const losses: number[] = [];
+  let losses: number[];
   try {
-    for (const start of starts) {
-      const inputs = src.window(start, seqLen);
-      const targets = src.window(start + 1, seqLen);
-      const loss = sequenceLoss(model, inputs, targets, lossChunk);
-      await gpu.sync([loss]); // recycles this window's transients too
-      sum += loss.data[0];
-      losses.push(loss.data[0]);
-    }
+    losses = await scoreWindows(gpu, model, src, starts, seqLen, lossChunk);
   } finally {
     gpu.uninstall();
     src.close();
   }
-
-  const mean = sum / windows;
-  const kind = holdout >= 1
-    ? "held-out file"
-    : `in-distribution tail ${(holdout * 100).toFixed(1)}%`;
-  console.log(
-    `val loss ${mean.toFixed(4)}  ppl ${Math.exp(mean).toFixed(2)}  ` +
-      `(${windows} x ${seqLen} tok, ${kind}, seed ${seed})  ${basename(modelPath)}`,
-  );
+  const loss = mean(losses);
+  console.log(formatScore({
+    loss,
+    windows,
+    seqLen,
+    kind: holdoutKind(holdout),
+    seed,
+    file: basename(modelPath),
+  }));
   if (v.bool("json")) {
     writeJson({
       model: modelPath,
+      step,
       data: tokensPath,
       windows,
       seqLen,
@@ -159,8 +148,8 @@ async function evalLoss(v: Values) {
       regionTokens: scanned,
       scoredTokens: windows * seqLen,
       losses,
-      loss: mean,
-      perplexity: Math.exp(mean),
+      loss,
+      perplexity: Math.exp(loss),
     });
   }
 }

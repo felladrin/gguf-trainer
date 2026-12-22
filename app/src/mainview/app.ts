@@ -13,6 +13,7 @@ export type View =
   | { kind: "new-recipe"; recipe: string; outputs?: Record<string, string> }
   | { kind: "recipe"; id: string }
   | { kind: "run"; id: string }
+  | { kind: "compare" }
   | { kind: "command"; name: string; values?: FormValues }
   | { kind: "model"; path: string }
   | { kind: "chat"; model: string };

@@ -53,13 +53,18 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. Since #147
   the step line ends with `(<N> tok/s, aux grad norm <G>, <M>MB gpu)`: the grad norm is the
   pre-clip norm of the AdamW group only (embeddings, output head, norms; Muon computes none; with
-  `--lora-rank` the group is every adapter, so it covers all that trains), `--` when the clip is
-  off. `parseStepLine` (`src/train/progress.ts`) reads both forms. With
+  `--lora-rank` the group is every adapter, so it covers all that trains; with `--grad-rank` it is
+  the norms plus the projected gradients, which share its clip), `--` when the clip is off.
+  `parseStepLine` (`src/train/progress.ts`) reads both forms. With
   `--json`, `pretrain` and `finetune` write JSON Lines instead: one `{"type":"step",...}` or
   `{"type":"ckpt",...}` object per progress line (the fields `parseStepLine` and `parseCkptLine`
   return), then one `{"type":"result",...}` with `mode`, `out`, `step`, `bytes`, `optstateBytes`
-  (null for LoRA), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
-  lines included, goes to stderr. A stop request writes no result.
+  (null for LoRA and `--grad-rank`), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
+  lines included, goes to stderr. A stop request writes no result. A run
+  with `--resume` first prints `[eval @ N, baseline]`: the resumed file's held-out loss on
+  `eval-loss`'s windows (64, seed 1234, last 1% of `--data`) at the run's `--seq-len`, so
+  `eval-loss --seq-len <same>` on the output is its "after". When the file cannot be scored, the
+  run prints `Baseline: cannot score` and trains anyway. With `--json` the baseline is a `{"type":"eval",...}` object with the fields `parseEvalLine` returns.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
@@ -148,6 +153,19 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    `.optstate` sidecar, because that file describes the full parameter set. It also DELETES one
    sitting beside `--out`, when it rewrites that checkpoint: the rewrite invalidates the sidecar,
    whose parameter count would still match well enough to be accepted.
+   2c. **`--grad-rank` changes the gradient parameterization, not the checkpoint.** Each hidden
+   projection is trained through an activation-fitted orthonormal basis, then lifted back into its
+   dense weight; the exported GGUF has the usual dense tensors and loads in llama.cpp. The rank is
+   capped to `min(out, in)` per matrix and the cap is logged. Embeddings and the readout stay frozen,
+   while 1-D norm parameters remain on AdamW. A refit calibrates the basis from a forward pass and
+   carries momentum into the new basis. There is no optimizer sidecar: resume cold-starts the
+   projected optimizer, so the sidecar step check does not apply to it, and rewriting `--out`
+   removes a stale full-run sidecar just as 2b requires.
+   With `--grad-rank N`, each `[out, in]` matrix keeps for the whole run three `[N, in]` buffers
+   (basis, next basis, sketch), three `[out, N]` buffers (momentum, projected gradient, diagnostic)
+   and an `[out]` Adam variance. One dense scratch the size of the largest matrix is allocated once,
+   for the diagnostic. On the Qwen3-0.6B shape at rank 128 that is 925 MiB plus 12 MiB, against 3360 MiB
+   for the dense gradient and momentum. The refit interval does not change it.
 3. **The optimizer sidecar is `<model>.gguf.optstate`.** Same directory, exact name. Missing means a
    cold optimizer, which re-warms momentum over the first few hundred steps rather than failing. A
    `--lora-rank` run neither writes one nor keeps one: see 2b. Its `OPT2` header records the run's
@@ -287,6 +305,7 @@ bun cli.ts pretrain --data corpus/blend-p1.txt,corpus/blend-p2.txt,corpus/blend-
 For a raw `.txt` corpus, `pretrain` trains a tokenizer inline and writes `<corpus-stem>.tokenizer.json` and `<corpus-stem>.tokens` beside the raw input. With comma-separated parts, it reads each part separately and uses the first part's stem for those derived files.
 The inline tokenizer has a fixed cap of 16384 tokens (smaller on a small sample) and reserves `CURRICULUM_SPECIALS`, including ChatML. Reuse that tokenizer verbatim for every later `tokenize` or `chat-corpus` run.
 If you pretokenize separately, pass `--tokenizer` to `tokenize` (or place a `.tokenizer.json` beside the output prefix); `tokenize` aborts before training a fresh vocab when neither exists.
+`corpus` writes a data card, `<part>.card.json`, beside each part: the sources with the license their Hub metadata declares ("unknown" when none) and the dataset's Hub `main` commit when the download started (`hubMainSha`; the download is not pinned to it), the flags, the date, and the part's bytes, SHA-256 and document count. `tokenize` writes `<prefix>.tokens.card.json` with the token and byte counts, the tokenizer hash from the `.id` stamp, a decoded sample, and each part's hash and card. A part's path is relative to the card when the folder they share names no home folder, and its file name alone otherwise (the run manifest's rule), since a card is meant to be shared. Every rewrite of a data file drops its old card first. Raw `pretrain` and `chat-corpus` write no card yet.
 
 ### Fine-tune for chat
 
@@ -344,13 +363,16 @@ number.
 With `--json`, each prints one document. `tests/json-output.ts` snapshots the shapes, so a change
 to a field fails there first:
 
-- `eval-loss`: `model`, `data`, `windows`, `seqLen`, `holdout`, `seed`, `lossChunk`, `region`
-  (`file` for `--holdout 1`, `tail` otherwise), `regionTokens` (the tokens the windows are drawn
-  from), `scoredTokens` (`windows` x `seqLen` target positions; windows may overlap), `losses` (one
-  per window), `loss` (their mean) and `perplexity`.
-- `eval-choice`: `model`, `task`, `shots`, `limit`, `chance`, `items`, `correct`, `correctNorm`,
-  `acc`, `accNorm` and `seconds`. `chance`, `acc` and `accNorm` are fractions; the text prints
-  percent.
+- `eval-loss`: `model`, `step`, `data`, `windows`, `seqLen`, `holdout`, `seed`, `lossChunk`,
+  `region` (`file` for `--holdout 1`, `tail` otherwise), `regionTokens` (the tokens the windows are
+  drawn from), `scoredTokens` (`windows` x `seqLen` target positions; windows may overlap), `losses`
+  (one per window), `loss` (their mean) and `perplexity`.
+- `eval-choice`: `model`, `step`, `task`, `shots`, `limit`, `chance`, `items`, `correct`,
+  `correctNorm`, `acc`, `accNorm` and `seconds`. `chance`, `acc` and `accNorm` are fractions; the
+  text prints percent.
+- `step` in both is the step the checkpoint recorded (`gguf_trainer.run.step`), or `null` for a
+  file without a run record. `--out` is overwritten at every checkpoint, so the path alone does not
+  say which one was scored.
 - `tokenize`: `tokensPath`, `tokenizerPath`, `tokenizerSource`, `bytesPerToken`, `parts` (each with
   `path`, `chars`, `docs` and `tokens`), `tokenCount`, `chars`, `docs` and `seconds`.
 
@@ -475,6 +497,12 @@ conversation to a run input file and passes its path, so a long session does not
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
 
+Its Compare evals page reads the `--json` result every finished `eval-loss` and `eval-choice` run
+recorded (`app/src/shared/compare.ts`); it never runs an eval. One row per checkpoint file and step,
+one column per eval set: the same data, holdout, windows, length, seed and region size, or the
+same task, shots, limit and items. A score from other settings gets its own column, never a shared
+one. A run without `--json` is listed with that reason, and the Evaluate guide passes `--json`.
+
 ## Architectures
 
 `archs` lists what this build can train. Three today:
@@ -545,6 +573,7 @@ line, failing or not, each check as `{name, status, detail, fix?}`.
 | NaN loss partway into a run                                                                                               | f16 overflow, or a learning rate above 0.01                                                                                                                         | keep compute f32; `--lr 0.01` is the proven ceiling, 0.02 diverged                                                                                                                                                                                                                                                                                                                                         |
 | a loss far worse than the checkpoint deserves, on a model that still generates readable text                              | this engine and llama.cpp disagree about the forward pass                                                                                                           | score one file with both before blaming the corpus: `docs/correctness.md`, "The four instruments"                                                                                                                                                                                                                                                                                                          |
 | OOM at long context                                                                                                       | the activation pool, ~2.3 MB per token in flight                                                                                                                    | add `--recompute` first (activations ~12.1 GB to ~0.8 GB measured alongside `--reclaim`, not instead of it; faster on this host-bound step on Deno, expect the textbook ~30% slower on a GPU-bound one), then `--reclaim`, then lower `--seq-len` or `--batch`                                                                                                                                             |
+| OOM because a full fine-tune does not fit                                                                                 | persistent dense gradients and momentum for every hidden matrix                                                                                                     | try `--grad-rank N`: 937 MiB of optimizer state instead of 3360 MiB on the Qwen3-0.6B shape at `N` 128 (what it keeps is in invariant 2c). It scales with `N`, so lower `N` if it still does not fit; `--grad-refit-every` does not change memory                                                                                                                                                          |
 | `GPU storage buffer of N MiB exceeds this device's limit`                                                                 | a `[seq-len, vocab]` logits buffer past `maxStorageBufferBindingSize`                                                                                               | `--loss-chunk 8192`, taken by `pretrain`, `finetune`, `eval-loss` and `eval-choice`; `generate` still builds dense logits                                                                                                                                                                                                                                                                                  |
 | `an item's stem rendered to nothing` / `an item's choice rendered to nothing`                                             | an `eval-choice` task's render produced an empty half for some item                                                                                                 | a dataset or render bug, not a model one: the pair is printed. Raised before the first forward rather than hours into the run: `docs/correctness.md`, "Catch it when the file opens"                                                                                                                                                                                                                       |
 | `a choice takes N tokens and needs one more of context`, `a choice rendered to 0 tokens`, `the stem rendered to 0 tokens` | an `eval-choice` option, or the stem it follows, cannot be scored in this model's context                                                                           | for the first, score a checkpoint with a longer context; `--shots` does not reach it, the preamble is trimmed from the left and only the choice itself has to fit. The two zero-token messages are a render or dataset problem, not a context one: `docs/correctness.md`, "Numerical forms that hide a defect"                                                                                             |
@@ -558,6 +587,8 @@ line, failing or not, each check as `{name, status, detail, fix?}`.
 | `Tokenizer match: <file> predates the .id stamp, so it cannot be checked`                                                 | the `.tokens` file was written before the stamp existed                                                                                                             | not an error: the run proceeds. Rebuild the file to get the check. Every file written from here on is stamped; the ones already on disk are as unguarded as they were. `docs/correctness.md`, "Catch it when the file opens"                                                                                                                                                                               |
 | `Token file: <file> predates the .id stamp, so its id width cannot be checked against this checkpoint`                    | the same, from `eval-loss`, which checks the id width and not the tokenizer                                                                                         | not an error: the run proceeds. `eval-loss` has no tokenizer it can compare, since a GGUF-derived export is not guaranteed equal to a json-derived one. `docs/correctness.md`, "Catch it when the file opens"                                                                                                                                                                                              |
 | `<file> is N bytes and its stamp was written for M`                                                                       | something rewrote or truncated the `.tokens` without restamping it                                                                                                  | rebuild both. Every writer here drops the stamp before writing, so this means the file changed by some other route: an external truncation, an interrupted copy, a restore from backup, or an `.id` moved beside a different file. `docs/correctness.md`, "Catch it when the file opens"                                                                                                                   |
+| `cannot read data card <file>.card.json`                                                                                  | the card beside a corpus part was truncated or hand-edited; `tokenize` reads the parts' cards before encoding                                                       | fix it, or remove it so the token card records the part with `card: null`; rerunning `corpus` writes it again                                                                                                                                                                                                                                                                                              |
+| `cannot read the Hub metadata of <id> for its data card`                                                                  | `corpus` reads each dataset's license and main commit before downloading, and the Hub did not answer                                                                | check the dataset id and the network; nothing was downloaded yet, so rerun when the Hub answers                                                                                                                                                                                                                                                                                                            |
 | `id N at position M is not an integer in [0,V)`                                                                           | the `.tokens` file was built with a different vocab than the checkpoint, caught on the input side                                                                   | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. This fires one step before the target check, since the inputs reach the embedding table first. Before it, the reference returned a NaN row and the GPU a row of zeros: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                |
 | `teacher id N at slot J of row T is not an integer in [0,V)`                                                              | the KL-anchor teacher file was built against a different vocab than the checkpoint                                                                                  | rebuild the teacher logits with the checkpoint's own tokenizer. Before this check the reference refused and the GPU did not: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                                                                                  |
 | `target N at position M is not -1 (ignore) or an integer in [0,V)`                                                        | the `.tokens` file was built with a different vocab than the checkpoint                                                                                             | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. Before this check both backends read the next row's logits and reported a plausible loss rather than stopping: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                        |

@@ -96,6 +96,9 @@ try {
     `mixed input must be refused before I/O; error=${mixedText}; tokensChanged=${tokensChanged}; stampChanged=${stampChanged}`,
   );
 
+  // A card left from an earlier stream must not outlive its rebuild.
+  const staleCard = `${paths[0].replace(/\.[a-z]+$/i, "")}.tokens.card.json`;
+  await writeFile(staleCard, '{"format":1,"kind":"tokens"}');
   const result = await run(args);
   if (/no GPU adapter found/.test(result.err)) {
     console.log("  SKIP pretrain raw-parts integration check: no GPU adapter found");
@@ -110,6 +113,10 @@ try {
       `all three raw parts should be encoded, got:\n${result.out}`,
     );
 
+    ok(
+      !(await readFile(staleCard).then(() => true, () => false)),
+      "a multi-part rebuild must drop the old token card",
+    );
     const stem = paths[0].replace(/\.[a-z]+$/i, "");
     const tokenizerPath = `${stem}.tokenizer.json`;
     const tokensPath = `${stem}.tokens`;

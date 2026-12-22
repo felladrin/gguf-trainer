@@ -31,12 +31,23 @@ import {
   writeGGUFFile,
 } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
+import {
+  HELD_OUT_DEFAULTS,
+  heldOutFrom,
+  heldOutStarts,
+  holdoutKind,
+  mean,
+  scoreWindows,
+} from "../eval/held-out.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
+import { applyGradRank } from "../train/gradrank.ts";
+import { GradRankGpu } from "../backend/gradrank-gpu.ts";
 import { acquireRunLock, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
   formatCkptLine,
+  formatEvalLine,
   formatMem,
   formatStepLine,
   progressObject,
@@ -85,6 +96,7 @@ import {
 } from "../data/tokens.ts";
 import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
+import { cardPath } from "../data/card.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
 import { preflight, type PreflightData } from "../train/preflight.ts";
 import type { QuantName } from "../gguf/quantize.ts";
@@ -187,6 +199,52 @@ export async function probeGpuLosses(
     return { gpuLoss: l.data[0], fusedLoss: f ? f.data[0] : null };
   } finally {
     gpu.uninstall();
+  }
+}
+
+/**
+ * Issue #146: score the checkpoint a resumed run starts from before step 1, on
+ * eval-loss's fixed windows from the tail of the run's data, at the run's
+ * seq-len, so `eval-loss --seq-len <same>` on the run's output is its "after".
+ * A baseline is an anchor, not a gate: when it cannot be scored the run says
+ * why and trains anyway. After the trust gate, so the gradients are already
+ * kept on the device and a forward-only sync stages none of them back.
+ */
+async function printBaseline(
+  gpu: WebGPUBackend,
+  model: LanguageModel,
+  src: TokenSource,
+  data: string,
+  file: string,
+  step: number,
+  seqLen: number,
+  lossChunk: number,
+): Promise<void> {
+  const w = { ...HELD_OUT_DEFAULTS, seqLen };
+  const starts = heldOutStarts(src.length, w);
+  try {
+    if (typeof starts === "string") throw new Error(starts);
+    gpu.install();
+    let loss: number;
+    try {
+      loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
+    } finally {
+      gpu.uninstall();
+    }
+    console.log(formatEvalLine({
+      step,
+      baseline: true,
+      loss,
+      ...w,
+      kind: holdoutKind(w.holdout),
+      file,
+      data,
+      regionTokens: src.length - heldOutFrom(src.length, w.holdout),
+    }));
+  } catch (e) {
+    console.log(
+      `Baseline: cannot score ${basename(file)} (${(e as Error).message}); training goes on`,
+    );
   }
 }
 
@@ -376,6 +434,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const quant = v.str("checkpoint-precision") as QuantName;
   const loraRank = v.num("lora-rank");
   const loraAlpha = v.num("lora-alpha");
+  const gradRank = v.num("grad-rank");
+  const gradRefitEvery = v.num("grad-refit-every");
   if (!Number.isInteger(loraRank) || loraRank < 0) {
     die(`--lora-rank must be a whole number, 0 (full fine-tune) or positive, got ${loraRank}`);
   }
@@ -386,6 +446,18 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   if (loraRank === 0 && v.given("lora-alpha")) {
     die("--lora-alpha does nothing without --lora-rank");
+  }
+  if (!Number.isInteger(gradRank) || gradRank < 0) {
+    die(`--grad-rank must be a whole number, 0 (full fine-tune) or positive, got ${gradRank}`);
+  }
+  if (!Number.isInteger(gradRefitEvery) || gradRefitEvery <= 0) {
+    die(`--grad-refit-every must be a positive whole number, got ${gradRefitEvery}`);
+  }
+  if (gradRank > 0 && loraRank > 0) {
+    die("--grad-rank and --lora-rank are mutually exclusive");
+  }
+  if (gradRank === 0 && v.given("grad-refit-every")) {
+    die("--grad-refit-every does nothing without --grad-rank");
   }
   if (v.given("bench-report") && !v.bool("dry-run")) {
     die("--bench-report does nothing without --dry-run");
@@ -492,6 +564,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         reclaim: flags.has("reclaim"),
         recompute: flags.has("recompute"),
         loraRank,
+        gradRank,
         resume: resumePath && resumeHead
           ? {
             path: resumePath,
@@ -516,8 +589,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   for (const line of verdict.lines) console.log(line);
   // The sidecar the optimizer block below will load must be from the step the
   // weights are from. Checked here, before any data or GPU work, because the
-  // answer depends only on the two headers.
-  if (resumePath && loraRank === 0 && !coldOpt && await fileExists(`${resumePath}.optstate`)) {
+  // answer depends only on the two headers. LoRA and --grad-rank load no sidecar
+  // (see the optimizer block), so one beside the file is not theirs to check.
+  if (
+    resumePath && loraRank === 0 && gradRank === 0 && !coldOpt &&
+    await fileExists(`${resumePath}.optstate`)
+  ) {
     const pair = checkOptStatePair(
       resumePath,
       recorded?.step,
@@ -602,6 +679,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         if (multipleParts) {
           // Invalidate the old stamp before publishing the new token stream.
           await removeIfPresent(tokenIdPath(tokensPath));
+          await removeIfPresent(cardPath(tokensPath));
           renameSync(writePath, tokensPath);
         }
       } catch (e) {
@@ -722,6 +800,15 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         `including the embeddings, norms and readout. Merged into the weights on export`,
     );
   }
+  const gradRankHandle = gradRank > 0 ? applyGradRank(model, gradRank, gradRefitEvery) : null;
+  if (gradRankHandle) {
+    console.log(
+      `Grad rank: rank ${gradRank}, refit every ${gradRefitEvery} steps over ` +
+        `${gradRankHandle.adapted} projections; ${gradRankHandle.frozen} untrained ` +
+        `(embeddings and readout), norms stay on AdamW. Weights stay dense on export`,
+    );
+    if (gradRankHandle.capLine) console.log(gradRankHandle.capLine);
+  }
   // Set before the probe, so the trust gate exercises the graph the run will
   // actually build rather than a different one.
   setCheckpointing(flags.has("recompute"));
@@ -739,7 +826,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const { gpuLoss, fusedLoss } = await probeGpuLosses(
     gpu,
     model,
-    lora,
+    lora ?? gradRankHandle,
     probeIn,
     probeTgt,
     lossChunk,
@@ -769,16 +856,36 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     if (fdrift > 1e-3 + 1e-3 * Math.abs(gpuLoss)) die("chunked/dense loss probe failed");
   }
 
+  if (resumePath) {
+    // The file's own step, as eval-loss --json reports it, so a later eval of
+    // the same file lands beside this score; --start-step without a record.
+    const fileStep = recorded?.step ?? startStep;
+    await printBaseline(gpu, model, src, srcPath, resumePath, fileStep, seqLen, lossChunk);
+  }
+
   const groups = lora ? lora.groups : model.paramGroups();
-  const opt = new MuonGpu(gpu, groups.muon, groups.aux, {
-    lr: muonLr,
-    momentum: 0.95,
-    aux: { lr: auxLr, weightDecay: 0.0, clip: 1.0 },
-  });
+  const opt = gradRankHandle
+    ? new GradRankGpu(gpu, model, gradRankHandle, {
+      lr: muonLr,
+      aux: { lr: auxLr, weightDecay: 0.0, clip: 1.0 },
+      seqLen,
+      startStep,
+      seed: 4321,
+    })
+    : new MuonGpu(gpu, groups.muon, groups.aux, {
+      lr: muonLr,
+      momentum: 0.95,
+      aux: { lr: auxLr, weightDecay: 0.0, clip: 1.0 },
+    });
+  const fullOpt = opt instanceof MuonGpu ? opt : null;
   // Restore optimizer state (Muon momentum + Adam moments + step) if a sidecar
   // sits next to the resume checkpoint: a warm resume instead of a cold restart.
   // Absent (e.g. a weights-only checkpoint) -> cold optimizer, exactly as before.
-  if (resumePath && lora) {
+  if (resumePath && gradRankHandle) {
+    console.log(
+      "--grad-rank: ignoring any optimizer state (no full-set sidecar for projected spaces)",
+    );
+  } else if (resumePath && lora) {
     // The sidecar beside a checkpoint holds moments for the FULL parameter set,
     // and this run trains 392 adapters instead. Beyond the count mismatch, a
     // resumed LoRA run re-initializes A from the seed and B to zero while their
@@ -789,7 +896,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   } else if (resumePath && !flags.has("coldOpt")) {
     const optPath = `${resumePath}.optstate`;
     if (await fileExists(optPath)) {
-      opt.importState(await readOptStateFile(optPath));
+      if (!fullOpt) throw new Error("optimizer state import requires the full Muon optimizer");
+      fullOpt.importState(await readOptStateFile(optPath));
       console.log(`Resumed optimizer state from ${optPath}`);
     } else {
       console.log(`No optimizer state at ${optPath}; optimizer cold-starts (momentum re-warms)`);
@@ -818,6 +926,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     }, recompute ${flags.has("recompute") ? "on" : "off"}, ${
       loraRank > 0
         ? `lora r${loraRank} a${loraAlpha} (adapters train at aux lr; muon lr is inert)`
+        : gradRank > 0
+        ? `grad-rank r${gradRank} refit ${gradRefitEvery}`
         : "full fine-tune"
     }`,
   );
@@ -875,18 +985,20 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   };
   const fs = await import("node:fs");
   // The step reaches the export so each checkpoint records the run's schedule.
+  // LoRA and --grad-rank write no sidecar (and a rewrite removes a stale one).
+  const noSidecar = lora !== null || gradRankHandle !== null;
   const writeCheckpointTmp = (step: number) =>
     writeCheckpointTmpShared(
       outPath,
       optStatePath,
       (q) => exportWriter(q, step),
       quant,
-      lora !== null,
-      opt,
+      noSidecar,
+      fullOpt,
       step,
     );
   const commitCheckpoint = (after: () => void = () => {}): void =>
-    commitCheckpointShared(outPath, optStatePath, lora !== null, after);
+    commitCheckpointShared(outPath, optStatePath, noSidecar, after);
   // Opt-in wall-clock cadence, so what an interruption costs is bounded in
   // minutes rather than in steps. Both can be on; either one fires a write.
   const ckptEveryMs = v.has("checkpoint-every-minutes")
@@ -978,7 +1090,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
           step,
           file: basename(outPath),
           bytes,
-          optBytes: lora ? null : optBytes,
+          optBytes: lora ? "lora" : gradRankHandle ? "grad-rank" : optBytes,
           loss: lastLoss,
           rate,
           etaSec: (steps - step) / rate,
@@ -1066,7 +1178,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   console.log(
     `\nWrote ${outPath} (${(bytes / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
       `${arch.name} ✓, ctx ${cfg.maxSeq})${
-        lora ? "" : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
+        lora || gradRankHandle
+          ? ""
+          : ` + ${basename(optStatePath)} (${(optBytes / 1e6).toFixed(0)} MB)`
       }. Next stage resumes with --resume.`,
   );
   if (v.bool("json")) {
@@ -1076,7 +1190,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       out: outPath,
       step: steps,
       bytes,
-      optstateBytes: lora ? null : optBytes,
+      optstateBytes: lora || gradRankHandle ? null : optBytes,
       ...summary,
     });
   }
@@ -1262,6 +1376,22 @@ const SHARED_FLAGS: Flag[] = [
     placeholder: "A",
     default: 16,
     describe: "LoRA scaling numerator; the update is (alpha/rank) * B*A",
+  },
+  {
+    name: "grad-rank",
+    type: "number",
+    placeholder: "N",
+    default: 0,
+    describe:
+      "train the hidden projections through a rank-N activation-fitted gradient basis and update the dense weights in that basis (0 = full fine-tune; mutually exclusive with --lora-rank)",
+  },
+  {
+    name: "grad-refit-every",
+    type: "number",
+    placeholder: "N",
+    default: 8,
+    describe:
+      "steps between --grad-rank activation-basis refits; the first step of each segment refits",
   },
   {
     name: "recompute",

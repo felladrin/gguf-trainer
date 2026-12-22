@@ -104,10 +104,11 @@ export function memoryChecks(
 /**
  * The most disk one checkpoint pair takes: the GGUF at its precision, and the optimizer
  * sidecar, which holds one f32 moment per Muon parameter and two per AdamW parameter
- * (MuonGpu.exportState), so at most 8 bytes per parameter. A LoRA run writes no sidecar.
+ * (MuonGpu.exportState), so at most 8 bytes per parameter. A LoRA or --grad-rank run writes
+ * no sidecar.
  */
-export function checkpointPairBytes(params: number, precision: string, lora: boolean): number {
-  return params * (precision === "f16" ? 2 : 4) + (lora ? 0 : params * 8);
+export function checkpointPairBytes(params: number, precision: string, noSidecar: boolean): number {
+  return params * (precision === "f16" ? 2 : 4) + (noSidecar ? 0 : params * 8);
 }
 
 /** How many step-cadence checkpoints fall in (startStep, steps]. */
@@ -195,6 +196,8 @@ export interface PreflightInput {
   reclaim: boolean;
   recompute: boolean;
   loraRank: number;
+  /** --grad-rank: projected optimizer state, smaller than the budget counts, and no sidecar. */
+  gradRank: number;
   resume: { path: string; head: GGUFHeader; kind: "new" | "continue" } | null;
   outPath: string;
   precision: string;
@@ -317,6 +320,7 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
     const uncounted = [
       ...(p.recompute ? ["--recompute"] : []),
       ...(p.loraRank > 0 ? ["--lora-rank"] : []),
+      ...(p.gradRank > 0 ? ["--grad-rank"] : []),
     ];
     const pool = memoryBudget(shape, lifted, measured);
     for (const c of memoryChecks(budget, pool, { measured: !!row, uncounted })) add(c);
@@ -325,7 +329,7 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
   const dir = dirname(resolve(p.outPath));
   try {
     const fs = statfsSync(dir);
-    const lora = p.loraRank > 0;
+    const noSidecar = p.loraRank > 0 || p.gradRank > 0;
     const kept = p.keepCheckpoints
       ? checkpointCount(p.startStep, p.steps, p.checkpointEvery) *
         checkpointPairBytes(params, p.precision, true)
@@ -333,7 +337,7 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
     add(diskCheck({
       dir,
       freeBytes: fs.bavail * fs.bsize,
-      pairBytes: checkpointPairBytes(params, p.precision, lora),
+      pairBytes: checkpointPairBytes(params, p.precision, noSidecar),
       keptBytes: kept,
     }));
   } catch (e) {

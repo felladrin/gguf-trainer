@@ -321,6 +321,7 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     "NaN loss partway into a run",
     "a loss far worse than the checkpoint deserves",
     "OOM at long context",
+    "OOM because a full fine-tune does not fit",
     "an export that never finishes",
   ];
   // One real message per printed form, in the shape its raise site prints it.
@@ -354,6 +355,16 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     "<file>.optstate is from step 4500 and <file> is from step 5000": [
       "out/base.gguf.optstate is from step 4500 and out/base.gguf is from step 5000: " +
       "restore the matching pair, or pass --cold-optimizer to continue with fresh momentum",
+    ],
+    // Printed by `tokenize` for a card truncated mid-string (card.ts readCard).
+    "cannot read data card <file>.card.json": [
+      "cannot read data card data/a.txt.card.json " +
+      "(SyntaxError: JSON Parse error: Unterminated string); fix or remove it",
+    ],
+    // A runtime failure, so cli.ts prefixes `corpus failed: `; the cause is hf.ts getJSON's.
+    "cannot read the Hub metadata of <id> for its data card": [
+      "corpus failed: cannot read the Hub metadata of org/corpus for its data card: " +
+      "HF request failed 503 Service Unavailable for https://huggingface.co/api/datasets/org/corpus: ",
     ],
     "no sibling tokenizer <prefix>.tokenizer.json": [
       "no sibling tokenizer data/c.tokenizer.json for data/c.tokens (run `tokenize` first)",

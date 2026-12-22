@@ -141,6 +141,16 @@ function commonDir(a: string, b: string): string | null {
   }
 }
 
+/**
+ * How a file written in `fromDir` (a data card) names `abs` without naming the
+ * machine, by the rule the manifest's paths follow: relative when the folder
+ * they share is shareable, otherwise the file's name alone.
+ */
+export function sharedPath(fromDir: string, abs: string): string {
+  const c = commonDir(fromDir, abs);
+  return c !== null && shareable(c) ? toSlash(relative(fromDir, abs)) : basename(abs);
+}
+
 const depth = (from: string, to: string) => {
   const rel = relative(from, to);
   return rel === "" ? 0 : rel.split(sep).length;

@@ -86,6 +86,7 @@ const TOKENIZE_SHAPE = {
 
 const EVAL_LOSS_SHAPE = {
   model: "string",
+  step: "number",
   data: "string",
   windows: "number",
   seqLen: "number",
@@ -102,6 +103,7 @@ const EVAL_LOSS_SHAPE = {
 
 const EVAL_CHOICE_SHAPE = {
   model: "string",
+  step: "number",
   task: "string",
   shots: "number",
   limit: "number",
@@ -234,6 +236,7 @@ try {
   const { evalChoiceResult } = await import("../src/commands/eval-choice.ts");
   const choice = evalChoiceResult({
     model: "m.gguf",
+    step: 40,
     task: "piqa",
     shots: 0,
     limit: 4,
@@ -344,6 +347,45 @@ try {
       "pretrain --json: the text, step lines included, moved to stderr",
       runJson.err.includes("Wrote ") && /^ {2}step +\d+ {2}loss /m.test(runJson.err),
     );
+    // A resumed run's baseline (issue #146) is an eval object, before the first
+    // step. --seq-len 4: this corpus's last 1% holds 9 tokens, one 5-token window.
+    const resumed = await cli([
+      "pretrain",
+      "--arch",
+      "qwen3",
+      "--data",
+      join(dir, "corpus.tokens"),
+      "--out",
+      join(dir, "r.gguf"),
+      "--steps",
+      "2",
+      "--hidden",
+      "64",
+      "--layers",
+      "1",
+      "--seq-len",
+      "4",
+      "--batch",
+      "1",
+      "--resume",
+      model,
+      "--json",
+    ]);
+    check("pretrain --resume --json: exit 0", resumed.code === 0, resumed.err.slice(-300));
+    const rObjects = resumed.out.split("\n").filter((l) => l !== "").map((l) => JSON.parse(l));
+    const evalAt = rObjects.findIndex((o) => o.type === "eval");
+    const ev = rObjects[evalAt];
+    check(
+      "pretrain --resume --json: the baseline is an eval object, before the first step",
+      ev?.baseline === true && ev.step === 2 && ev.windows === 64 && ev.seqLen === 4 &&
+        ev.seed === 1234 && ev.holdout === 0.01 && ev.file === model &&
+        typeof ev.loss === "number" && evalAt < rObjects.findIndex((o) => o.type === "step"),
+      JSON.stringify(ev ?? rObjects.map((o) => o.type)),
+    );
+    check(
+      "pretrain --resume --json: its text line moved to stderr",
+      /^ {2}\[eval @ 2, baseline\] val loss /m.test(resumed.err),
+    );
     const tokens = join(dir, "corpus.tokens");
     const args = [
       "eval-loss",
@@ -380,6 +422,11 @@ try {
             ) < 1e-9,
       );
       check("eval-loss --json: progress moved to stderr", ejson.err.includes("fit vocab"));
+      check(
+        "eval-loss --json: step is the checkpoint's recorded step",
+        edoc.step === 2,
+        String(edoc.step),
+      );
       check(
         "eval-loss --json: scoredTokens is the target positions scored, windows x seqLen",
         edoc.scoredTokens === 4 * 32,
