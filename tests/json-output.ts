@@ -12,7 +12,7 @@
 // Run: bun --no-install tests/json-output.ts
 
 import process from "node:process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
@@ -93,6 +93,7 @@ const EVAL_LOSS_SHAPE = {
   seed: "number",
   lossChunk: "number",
   region: "string",
+  regionTokens: "number",
   scoredTokens: "number",
   losses: ["number"],
   loss: "number",
@@ -279,6 +280,18 @@ try {
             ) < 1e-9,
       );
       check("eval-loss --json: progress moved to stderr", ejson.err.includes("fit vocab"));
+      check(
+        "eval-loss --json: scoredTokens is the target positions scored, windows x seqLen",
+        edoc.scoredTokens === 4 * 32,
+        String(edoc.scoredTokens),
+      );
+      // --holdout 1 draws from the whole file; the tiny corpus's vocab fits 2-byte ids.
+      const fileTokens = (await stat(tokens)).size / 2;
+      check(
+        "eval-loss --json: regionTokens is the region the windows are drawn from",
+        edoc.regionTokens === fileTokens,
+        `${edoc.regionTokens} vs ${fileTokens}`,
+      );
     }
   }
 } finally {

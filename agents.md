@@ -288,8 +288,9 @@ With `--json`, each prints one document. `tests/json-output.ts` snapshots the sh
 to a field fails there first:
 
 - `eval-loss`: `model`, `data`, `windows`, `seqLen`, `holdout`, `seed`, `lossChunk`, `region`
-  (`file` for `--holdout 1`, `tail` otherwise), `scoredTokens`, `losses` (one per window), `loss`
-  (their mean) and `perplexity`.
+  (`file` for `--holdout 1`, `tail` otherwise), `regionTokens` (the tokens the windows are drawn
+  from), `scoredTokens` (`windows` x `seqLen` target positions; windows may overlap), `losses` (one
+  per window), `loss` (their mean) and `perplexity`.
 - `eval-choice`: `model`, `task`, `shots`, `limit`, `chance`, `items`, `correct`, `correctNorm`,
   `acc`, `accNorm` and `seconds`. `chance`, `acc` and `accNorm` are fractions; the text prints
   percent.
