@@ -18,6 +18,7 @@ import { evalLossCommand } from "../commands/eval-loss.ts";
 import { evalChoiceCommand } from "../commands/eval-choice.ts";
 import { demoCommand } from "../commands/demo.ts";
 import { archsCommand } from "../commands/archs.ts";
+import { rerunCommand } from "../commands/rerun.ts";
 import { benchCommand } from "../commands/bench.ts";
 import { styleSeedCommand } from "../commands/style-seed.ts";
 import { styleRestyleCommand } from "../commands/style-restyle.ts";
@@ -32,6 +33,7 @@ export const COMMANDS: Command[] = [
   compareCorporaCommand,
   pretrainCommand,
   finetuneCommand,
+  rerunCommand,
   grpoCommand,
   evalLossCommand,
   evalChoiceCommand,

@@ -34,6 +34,11 @@ export interface Flag {
   placeholder?: string; // shown in help, e.g. "PATH"
   choices?: string[];
   path?: PathKind;
+  /**
+   * The flag imports any value outside this list as a module, so its top-level
+   * code runs. `rerun` accepts only these values from a manifest.
+   */
+  loadsCode?: readonly string[];
 }
 
 export interface Command {

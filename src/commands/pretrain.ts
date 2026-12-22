@@ -105,6 +105,11 @@ import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 import { withJsonLines, writeJsonLine } from "../cli/json-output.ts";
 
+/** The fixed seeds a training run uses, recorded in its run manifest. Each step's
+ * windows are drawn from (`batches`, global step), so a resume from step N draws
+ * what the uninterrupted run drew at step N. */
+export const TRAIN_SEEDS = { init: 1234, lora: 4321, batches: 7 } as const;
+
 export { stepCheckpointPath } from "../train/checkpoint.ts";
 
 const DOC_SEP = "<|endoftext|>"; // TinyStories and most raw dumps mark doc boundaries with this
@@ -725,7 +730,11 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     v,
   );
   if (seqLen > cfg.maxSeq) die(`seqLen ${seqLen} exceeds context_length ${cfg.maxSeq}`);
-  const model = arch.build(cfg, mulberry32(1234), baseWidth === hidden ? undefined : { baseWidth });
+  const model = arch.build(
+    cfg,
+    mulberry32(TRAIN_SEEDS.init),
+    baseWidth === hidden ? undefined : { baseWidth },
+  );
   console.log(
     `Model: ${arch.describe(cfg)}, ~${(arch.paramCount(cfg) / 1e6).toFixed(1)}M params`,
   );
@@ -756,7 +765,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // build, and the freeze has to be in place before any forward materializes the
   // weights on device, or entryFor allocates a full-size gradient buffer for
   // every one of them and the memory win never appears.
-  const lora = loraRank > 0 ? applyLora(model, loraRank, loraAlpha, mulberry32(4321)) : null;
+  const lora = loraRank > 0
+    ? applyLora(model, loraRank, loraAlpha, mulberry32(TRAIN_SEEDS.lora))
+    : null;
   if (lora) {
     const total = arch.paramCount(cfg);
     console.log(
@@ -985,9 +996,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     reclaimTransients: flags.has("reclaim"),
     lossChunk,
     logEvery: Math.max(1, Math.round(steps / 100)),
-    // Each step draws its windows from (7, global step), so a resumed run sees
-    // the data the uninterrupted run would have.
-    seed: 7,
+    // Each step draws its windows from (TRAIN_SEEDS.batches, global step), so a
+    // resumed run sees the data the uninterrupted run would have.
+    seed: TRAIN_SEEDS.batches,
     startStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,

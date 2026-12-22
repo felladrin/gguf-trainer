@@ -13,7 +13,8 @@
 // that loads dawn.node only when a command asks for an adapter.
 import "./src/cli/gpu.ts";
 import process from "node:process";
-import { type Command, helpFor, parse, schema, UsageError } from "./src/cli/args.ts";
+import { type Command, helpFor, schema, UsageError } from "./src/cli/args.ts";
+import { runWithManifest } from "./src/cli/run-manifest.ts";
 import { COMMANDS } from "./src/cli/registry.ts";
 
 const BIN = "bun cli.ts";
@@ -74,7 +75,7 @@ export async function main(argv: string[]): Promise<void> {
       console.log(helpFor(cmd, BIN));
     } else {
       try {
-        await cmd.run(parse(cmd, rest));
+        await runWithManifest(cmd, rest);
       } catch (e) {
         if (e instanceof UsageError) fail(`${e.message}`, 1);
         fail(`${cmd.name} failed: ${(e as Error).message}`, 2);
