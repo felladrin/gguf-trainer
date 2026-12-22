@@ -414,10 +414,10 @@ export function parseRunLine(text: string): RunShape | null {
  */
 export function wsdPhases(steps: number): { warmupEnd: number; cooldownStart: number } {
   const warmupEnd = Math.max(1, Math.round(steps * 0.1));
-  return {
-    warmupEnd,
-    cooldownStart: warmupEnd + Math.max(0, steps - warmupEnd - Math.round(steps * 0.2)),
-  };
+  // The stable length uses the unclamped warmup, as pretrain does: under 5
+  // steps the cooldown then starts past the run's end, and none is drawn.
+  const stable = Math.max(0, steps - Math.round(steps * 0.1) - Math.round(steps * 0.2));
+  return { warmupEnd, cooldownStart: warmupEnd + stable };
 }
 
 export interface TimeAnchor {

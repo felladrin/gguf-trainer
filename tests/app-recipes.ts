@@ -491,13 +491,30 @@ console.log("\n=== loss chart controls ===");
     same(timeAnchors({ ...job, endedAt: null }).at(-1), { step: 200, at: 5000 }),
   );
 
-  // The engine's schedule, built the way pretrain builds it (src/commands/pretrain.ts).
-  for (const steps of [10, 30, 999, 20000]) {
-    const w = Math.max(1, Math.round(steps * 0.1));
+  // The engine's schedule, built with pretrain's own options. The source check
+  // keeps this copy honest: if pretrain changes them, this fails.
+  const ENGINE_OPTIONS = [
+    "warmupSteps: Math.max(1, Math.round(steps * 0.1)),",
+    "stableSteps: Math.max(0, steps - Math.round(steps * 0.1) - Math.round(steps * 0.2)),",
+    "cooldownSteps: Math.max(1, Math.round(steps * 0.2)),",
+    "minScale: 0.1,",
+  ];
+  const pretrainSource = readFileSync(
+    new URL("../src/commands/pretrain.ts", import.meta.url),
+    "utf8",
+  );
+  check(
+    "pretrain still builds its schedule with the options mirrored here",
+    pretrainSource.includes(
+      `wsdSchedule({\n${ENGINE_OPTIONS.map((o) => `    ${o}\n`).join("")}  });`,
+    ),
+  );
+  for (const steps of [1, 2, 3, 4, 10, 30, 999, 20000]) {
     const lr = wsdSchedule({
-      warmupSteps: w,
-      stableSteps: Math.max(0, steps - w - Math.round(steps * 0.2)),
+      warmupSteps: Math.max(1, Math.round(steps * 0.1)),
+      stableSteps: Math.max(0, steps - Math.round(steps * 0.1) - Math.round(steps * 0.2)),
       cooldownSteps: Math.max(1, Math.round(steps * 0.2)),
+      minScale: 0.1,
     });
     const { warmupEnd, cooldownStart } = wsdPhases(steps);
     check(
