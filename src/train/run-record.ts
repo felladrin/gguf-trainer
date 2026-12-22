@@ -26,6 +26,7 @@ export const RUN_KEYS = {
   data: "gguf_trainer.run.data",
   dataBytes: "gguf_trainer.run.data_bytes",
   tokenizer: "gguf_trainer.run.tokenizer",
+  holdout: "gguf_trainer.run.holdout",
 } as const;
 
 export interface RunRecord {
@@ -41,6 +42,13 @@ export interface RunRecord {
   data: string;
   dataBytes: number;
   tokenizer: string;
+  /**
+   * Percent of the raw corpus `--holdout` kept out of training, 0 for none. The
+   * held-out tail is the last P percent, so a continuation on another split
+   * would hold out tokens the run already trained on, or train on ones it held
+   * out; `--data` and its size cannot show that, since the raw files are the same.
+   */
+  holdout: number;
 }
 
 export type RunRecordRead =
@@ -104,6 +112,9 @@ export function readRunRecord(g: Pick<GGUFInfo, "metadata">): RunRecordRead {
   if (dataBytes === undefined) return bad(RUN_KEYS.dataBytes, "must be a u64");
   const tokenizer = m.get(RUN_KEYS.tokenizer);
   if (typeof tokenizer !== "string") return bad(RUN_KEYS.tokenizer, "must be a string");
+  // Absent in records written before --holdout existed, which held nothing out.
+  const holdout = m.has(RUN_KEYS.holdout) ? f32(m.get(RUN_KEYS.holdout)) : 0;
+  if (holdout === undefined) return bad(RUN_KEYS.holdout, "must be a finite f32");
   const record: RunRecord = {
     mode,
     step: fields[0][2]!,
@@ -116,6 +127,7 @@ export function readRunRecord(g: Pick<GGUFInfo, "metadata">): RunRecordRead {
     data,
     dataBytes,
     tokenizer,
+    holdout,
   };
   return { kind: "record", record };
 }
@@ -133,6 +145,7 @@ export function writeRunRecord(w: GGUFWriter, r: RunRecord): void {
   w.meta_string(RUN_KEYS.data, r.data);
   w.meta_u64(RUN_KEYS.dataBytes, r.dataBytes);
   w.meta_string(RUN_KEYS.tokenizer, r.tokenizer);
+  w.meta_f32(RUN_KEYS.holdout, r.holdout);
 }
 
 /**
@@ -159,6 +172,7 @@ export function continuationFlags(r: RunRecord): string {
     `--batch ${r.batch}`,
     `--seq-len ${r.seqLen}`,
     `--lora-rank ${r.loraRank}`,
+    ...(r.holdout > 0 ? [`--holdout ${formatF32(r.holdout)}`] : []),
   ].join(" ");
 }
 
@@ -176,6 +190,8 @@ export interface VerdictInput {
   steps: number;
   lr: number;
   auxLr: number;
+  /** The run's --holdout on raw text; undefined when the input cannot be split (.tokens, finetune). */
+  holdout?: number;
 }
 
 export type RunVerdict =
@@ -233,6 +249,14 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
     if (Math.fround(auxLr) !== Math.fround(record.auxLr)) {
       mismatches.push(
         `aux-lr: given ${formatF32(Math.fround(auxLr))} vs checkpoint ${formatF32(record.auxLr)}`,
+      );
+    }
+    const { holdout } = input;
+    if (holdout !== undefined && Math.fround(holdout) !== Math.fround(record.holdout)) {
+      mismatches.push(
+        `holdout: given ${formatF32(Math.fround(holdout))} vs checkpoint ${
+          formatF32(record.holdout)
+        }`,
       );
     }
     if (mismatches.length > 0) {

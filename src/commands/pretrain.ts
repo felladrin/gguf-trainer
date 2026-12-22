@@ -412,6 +412,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       steps,
       lr: muonLr,
       auxLr,
+      holdout: mode === "pretrain" && !inputPath.endsWith(".tokens") ? holdout : undefined,
     })
     : { kind: "new", record: null, lines: [] };
   if (verdict.kind === "refuse") die(verdict.message);
@@ -598,6 +599,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     data: dataName,
     dataBytes,
     tokenizer: tokenizerHash,
+    holdout,
   };
   const gpu = await requireGPU("training");
   console.log("Device:");

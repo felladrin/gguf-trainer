@@ -53,6 +53,7 @@ const RUN: RunRecord = {
   data: "corpus.tokens",
   dataBytes: 4096,
   tokenizer: "c".repeat(64),
+  holdout: 0,
 };
 
 for (const arch of ARCHITECTURES) {

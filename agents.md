@@ -137,9 +137,11 @@ Violating any of these wastes a run. They are checked where possible; a few cann
 6. **The LR schedule is derived from `--steps`, and every checkpoint records it.** Warmup is 10%
    and cooldown 20% of the total, so resuming with a different `--steps` would reshape the schedule
    mid-run. Each checkpoint and final export writes `gguf_trainer.run.*` (`mode`, `step`, `steps`,
-   `lr`, `aux_lr`, `batch`, `seq_len`, `lora_rank`, `data`, `data_bytes`, `tokenizer`). A resume
-   refuses a different `--start-step`, `--steps`, `--lr` or `--aux-lr` before any compute and names
-   both values. A mode change on a continuation or unfinished resume is also refused; an explicit
+   `lr`, `aux_lr`, `batch`, `seq_len`, `lora_rank`, `data`, `data_bytes`, `tokenizer`, `holdout`).
+   A resume refuses a different `--start-step`, `--steps`, `--lr` or `--aux-lr` before any compute
+   and names both values. A continuation on raw text also refuses a different `--holdout`, since
+   the held-out tail would then hold tokens the run trained on; a record without the key reads as
+   no split. A mode change on a continuation or unfinished resume is also refused; an explicit
    new run uses `--start-step 0` (or a finished run without `--start-step`). Keep the flags constant
    across resumes and move `--start-step` only. Differences in `--batch`, `--seq-len`, `--lora-rank`,
    data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1.

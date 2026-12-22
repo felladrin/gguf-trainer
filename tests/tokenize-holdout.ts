@@ -20,6 +20,8 @@ import {
   tokenBytes,
   writeTokenFile,
 } from "../src/data/tokens.ts";
+import { readGGUFFileHeader } from "../src/gguf/gguf.ts";
+import { readRunRecord } from "../src/train/run-record.ts";
 
 function ok(cond: boolean, msg: string): void {
   if (!cond) throw new Error(msg);
@@ -295,6 +297,18 @@ try {
     ok(
       !existsSync(`${stem}.holdout.tokens`) && !existsSync(`${stem}.holdout.tokens.id`),
       "a plain multi-part pretrain after a split must remove the held-out file",
+    );
+
+    // A real one-step run records its split, so a resume on another one is refused.
+    const trained = join(dir, "trained.gguf");
+    const realArgs = [...pre.slice(0, pre.indexOf("--lora-rank")), "--holdout", "10"];
+    realArgs[realArgs.indexOf("--out") + 1] = trained;
+    const real = await run(realArgs);
+    ok(real.code === 0, `one-step pretrain --holdout failed: ${real.err || real.out}`);
+    const rec = readRunRecord(await readGGUFFileHeader(trained));
+    ok(
+      rec.kind === "record" && rec.record.holdout === 10,
+      `the checkpoint must record --holdout 10: ${JSON.stringify(rec)}`,
     );
   }
 

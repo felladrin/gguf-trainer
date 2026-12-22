@@ -49,6 +49,7 @@ const RECORD: RunRecord = {
   data: "corpus.tokens",
   dataBytes: 123456789,
   tokenizer: "a".repeat(64),
+  holdout: 0,
 };
 
 console.log("=== record write and read ===");
@@ -74,6 +75,36 @@ console.log("=== record write and read ===");
     "no gguf_trainer.run.* keys is absent",
     readRunRecord(readGGUF(empty.build())).kind === "absent",
   );
+  {
+    const w = new GGUFWriter();
+    writeRunRecord(w, { ...RECORD, holdout: 1.5 });
+    const r = readRunRecord(readGGUF(w.build()));
+    check(
+      "a --holdout split round-trips as its percent",
+      r.kind === "record" && r.record.holdout === 1.5,
+      JSON.stringify(r),
+    );
+  }
+  {
+    // A record written before the holdout key existed: every other key, no split.
+    const w = new GGUFWriter();
+    writeRunRecord(w, RECORD);
+    const meta = readGGUF(w.build()).metadata;
+    meta.delete(RUN_KEYS.holdout);
+    const r = readRunRecord({ metadata: meta });
+    check(
+      "a record without the holdout key reads as no split",
+      r.kind === "record" && r.record.holdout === 0,
+      JSON.stringify(r),
+    );
+    meta.set(RUN_KEYS.holdout, "one");
+    const bad = readRunRecord({ metadata: meta });
+    check(
+      "a non-numeric holdout is invalid and names its key",
+      bad.kind === "invalid" && bad.message.includes(RUN_KEYS.holdout),
+      bad.kind === "invalid" ? bad.message : bad.kind,
+    );
+  }
   const partial = new GGUFWriter().meta_string(RUN_KEYS.mode, "pretrain");
   const bad = readRunRecord(readGGUF(partial.build()));
   check(
@@ -98,8 +129,8 @@ try {
   const header = await readGGUFFileHeader(recordPath);
   const runKeys = [...header.metadata.keys()].filter((k) => k.startsWith("gguf_trainer.run."));
   check(
-    "the checkpoint has all eleven gguf_trainer.run.* keys",
-    runKeys.length === 11 && Object.values(RUN_KEYS).every((k) => header.metadata.has(k)),
+    "the checkpoint has all twelve gguf_trainer.run.* keys",
+    runKeys.length === 12 && Object.values(RUN_KEYS).every((k) => header.metadata.has(k)),
     `${runKeys.length}: ${runKeys.join(", ")}`,
   );
   const read = readRunRecord(header);
@@ -206,6 +237,48 @@ try {
         v.kind === "refuse" ? v.message : v.kind,
       );
     }
+  }
+
+  console.log("\n=== the --holdout split is part of a continuation ===");
+  {
+    const split = { ...RECORD, holdout: 1 };
+    const base = {
+      file: "split.gguf",
+      mode: "pretrain" as const,
+      record: split,
+      startStepGiven: true,
+      startStep: 2500,
+      steps: 5000,
+      lr: 0.01,
+      auxLr: 0.003,
+    };
+    for (const given of [0, 5]) {
+      const v = decideRunVerdict({ ...base, holdout: given });
+      check(
+        `a continuation with --holdout ${given} against a recorded 1 is refused`,
+        v.kind === "refuse" && v.message.startsWith("--resume schedule mismatch (") &&
+          v.message.includes(`holdout: given ${given} vs checkpoint 1`),
+        v.kind === "refuse" ? v.message : v.kind,
+      );
+    }
+    check(
+      "the same --holdout continues",
+      decideRunVerdict({ ...base, holdout: 1 }).kind === "continue",
+    );
+    check(
+      "a .tokens input, which cannot be split, is not compared",
+      decideRunVerdict({ ...base, holdout: undefined }).kind === "continue",
+    );
+    check(
+      "--start-step 0 starts a new run on any split",
+      decideRunVerdict({ ...base, startStep: 0, holdout: 0 }).kind === "new",
+    );
+    check(
+      "the continuation flags carry a recorded split",
+      continuationFlags(split).endsWith("--holdout 1") &&
+        !continuationFlags(RECORD).includes("--holdout"),
+      continuationFlags(split),
+    );
   }
 
   console.log("\n=== recorded mode is part of the verdict ===");
@@ -586,6 +659,36 @@ try {
       tokenizerResult.exitCode === 1 && tokenizerErr.includes("--resume tokenizer mismatch") &&
         !tokenizerOut.includes("Device:") && !tokenizerOut.includes("continuing anyway"),
       `code=${tokenizerResult.exitCode} ${tokenizerErr.trim()}`,
+    );
+
+    const splitPath = path.join(dir, "split.gguf");
+    fs.writeFileSync(
+      splitPath,
+      gemma3.exportGGUF(model, tok.export(), cfg, {
+        quant: "f32",
+        run: { ...RECORD, holdout: 1 },
+      }).build(),
+    );
+    const splitResult = cli(
+      "pretrain",
+      "--data",
+      "raw.txt",
+      "--out",
+      "out.gguf",
+      "--resume",
+      splitPath,
+      "--steps",
+      "5000",
+      "--start-step",
+      "2500",
+    );
+    const splitErr = splitResult.stderr.toString();
+    check(
+      "CLI refuses a continuation on a different --holdout before touching the corpus",
+      splitResult.exitCode === 1 && splitErr.includes("holdout: given 0 vs checkpoint 1") &&
+        !fs.existsSync(path.join(dir, "raw.tokens")) &&
+        !splitResult.stdout.toString().includes("Device:"),
+      `code=${splitResult.exitCode} ${splitErr.trim()}`,
     );
   }
 } finally {

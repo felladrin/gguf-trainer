@@ -59,6 +59,7 @@ try {
     data: "corpus.tokens",
     dataBytes: 123456789,
     tokenizer: "d".repeat(64),
+    holdout: 0,
   };
   const plain = write("plain.gguf");
   const chat = write("chat.gguf", CURRICULUM_SPECIALS);
