@@ -40,6 +40,12 @@ const COLUMNS = [
   ["verdict", "Verdict"],
 ] as const;
 
+// What the table cannot show: bench times batch 1 only, and WebGPU does not report a
+// separate graphics card's own memory, so the verdict compares against system RAM.
+const REPORT_CAPTION = "The days column assumes the batch-1 rate for every batch. Memory is " +
+  "compared with this computer's RAM: on a separate graphics card with its own, smaller " +
+  "memory, a fit can be optimistic.";
+
 /** The report section: it follows the newest report job and redraws on its updates. */
 function machineReport(): { section: HTMLElement; dispose: () => void } {
   const body = el("div", {});
@@ -118,6 +124,7 @@ function machineReport(): { section: HTMLElement; dispose: () => void } {
             }),
           ),
         ),
+        el("p", { className: "note", textContent: REPORT_CAPTION }),
         el("div", { className: "actions-row" }, measure(), error),
       );
     } catch (e) {

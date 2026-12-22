@@ -272,6 +272,10 @@ check(
     text(rows[2]).includes("not measured"),
   `rows ${rows.length}`,
 );
+check(
+  "the table says the days assume the batch-1 rate and the memory check can be optimistic",
+  text(main).includes("assumes the batch-1 rate") && text(main).includes("can be optimistic"),
+);
 const again = all(main).find((n) => n.tag === "button" && n.textContent === "Measure this machine");
 again?.onclick?.();
 again?.onclick?.();

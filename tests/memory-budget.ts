@@ -21,7 +21,7 @@ const GiB = 1024 * MiB;
 const roomy = { maxStorageBufferBindingSize: 4 * GiB - 4, maxBufferSize: 4 * GiB - 4 };
 const lots = 1e15;
 
-console.log("=== the 95M shape against its measured peak (agents.md:440) ===");
+console.log("=== the 95M shape against its measured peak (agents.md, 'Hardware reality') ===");
 const cfg95 = gemma3Config(32768, 640, 12, 8192, 64);
 const m95: BudgetShape = {
   params: gemma3.paramCount(cfg95),
@@ -33,7 +33,7 @@ const m95: BudgetShape = {
   batch: 8,
 };
 const b95 = memoryBudget(m95, { ...roomy, memoryBytes: lots });
-// The literal, not the constant: docs/design.md:203 is what the module must agree with.
+// The literal, not the constant: docs/design.md, "Training-state footprint", is what the module must agree with.
 check("state is 20 bytes per parameter", b95.stateBytes === m95.params * 20);
 check(
   "batch 8 x seq 2048 lands within 5% of the measured 39.3 GB",
@@ -41,7 +41,7 @@ check(
   `${(b95.totalBytes / 1e9).toFixed(1)} GB`,
 );
 check(
-  "activations scale with width x depth (docs/design.md:206)",
+  "activations scale with width x depth (docs/design.md, 'Training-state footprint')",
   activationBytesPerToken(1280, 12) === 2 * activationBytesPerToken(640, 12) &&
     activationBytesPerToken(640, 24) === 2 * activationBytesPerToken(640, 12),
 );
@@ -60,7 +60,7 @@ check(
   String(measured.totalBytes),
 );
 
-console.log("=== invariant 7's buffers (agents.md:146-161) ===");
+console.log("=== invariant 7's buffers (agents.md, 'Invariants', item 7) ===");
 const at = (seqLen: number, vocab = 32768): BudgetShape => ({ ...m95, seqLen, vocab, batch: 1 });
 const logits8192 = largestBuffers(at(8192)).find((b) => b.name.startsWith("logits"))!;
 check("vocab 32768 at 8192 needs 1 GiB of logits", logits8192.bytes === GiB);
@@ -116,7 +116,7 @@ check(
   memoryBudget(qwen(544), { ...dawn, memoryBytes: lots }).verdict === "fits",
 );
 check(
-  "attention scores are counted below T 2048 and not from it (agents.md:147-148)",
+  "attention scores are counted below T 2048 and not from it (agents.md, 'Invariants', item 7)",
   largestBuffers(at(1024)).some((b) => b.name.startsWith("attention")) &&
     !largestBuffers(at(2048)).some((b) => b.name.startsWith("attention")),
 );
