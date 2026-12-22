@@ -69,6 +69,16 @@ The rest of the docs are consulted, not read. This is when each one earns openin
     step, and a resume that would load it refuses a pair from different steps before any compute.
   - A `--lora-rank` run writes no sidecar, so it leaves the GGUF alone.
   - A kill before the first checkpoint leaves nothing.
+- **One run per `--out`.** `pretrain`, `finetune` and `grpo` create `<out>.lock` (pid, host, start
+  time, command) before they read any data, and remove it on every exit that runs exit handlers (a
+  normal end, exit 2 after a stop request, the immediate exit of a second request, and an error) and on
+  SIGTERM. A second run on the same `--out` exits 1 while the first runs, and of runs started at the
+  same moment exactly one trains. SIGKILL and power loss leave the file behind; the next run takes
+  it over with one line when its pid is not running on this host, when it was taken before this
+  machine booted, or when it cannot be read and is older than 10 seconds. A lock from another host (a
+  shared or synced folder) is never taken over: stop that run, or remove the file. Readers
+  (`eval-loss`, `eval-choice`, `generate`, `inspect`) ignore the lock: they read the renamed file,
+  which is always complete.
 - **A stop request ends a training run cleanly.** On the first request, `pretrain`,
   `finetune` and `grpo` print a line that starts with `Stop requested`, finish the current step, write a
   checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N`
@@ -213,6 +223,7 @@ bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
 # 3. Build a corpus (or bring your own .txt)
 bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
+bun cli.ts preview --data corpus/more.txt   # read the first 20 documents before spending GPU on them
 
 # 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER
 bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json
@@ -268,6 +279,7 @@ not have to match ours.
 
 ```
 bun cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
+bun cli.ts preview --data corpus/blend-p1.txt
 bun cli.ts pretrain --data corpus/blend-p1.txt,corpus/blend-p2.txt,corpus/blend-p3.txt,corpus/blend-p4.txt,corpus/blend-p5.txt --out out/base.gguf \
   --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01
 ```
@@ -281,6 +293,7 @@ If you pretokenize separately, pass `--tokenizer` to `tokenize` (or place a `.to
 ```
 bun cli.ts chat-corpus --data HuggingFaceTB/smol-smoltalk \
   --tokenizer corpus/blend-p1.tokenizer.json --out data/chat
+bun cli.ts preview --data data/chat.tokens --samples 5   # decoded through data/chat.tokenizer.json
 bun cli.ts finetune --data data/chat.tokens --mask data/chat.mask \
   --template data/chat.template.txt --resume out/base.gguf --out out/instruct.gguf \
   --hidden 640 --layers 12 --steps 300 --seq-len 1024 --batch 8 --lr 0.001
@@ -357,6 +370,15 @@ that trained for different numbers of epochs: whatever you hold out from the sho
 training data for the longer one. `eval-loss --holdout 1` wants a separate `.tokens` file;
 its default 1% tail is corpus the run has already seen.
 
+To choose between two candidate corpora before a long run, `compare-corpora --a a.tokens --b
+b.tokens --eval held.tokens --tokens 2000000 --out-dir ab` trains the Tiny shape on each through
+`pretrain` with the same flags except `--data` and `--out`, then scores every kept checkpoint of
+both on the same windows of `--eval`, exactly as `eval-loss --holdout 1` would. All three files need
+`.id` stamps from one tokenizer, checked before the first run, and `--eval` may not be either candidate. `--tokens` is capped at 10M per
+candidate: about 6 minutes each at 27.6k tok/s on an AMD rdna-3 adapter (radv) with a 298-token vocab (a large
+vocab is slower, unmeasured). It prints both curves and which is lower at the cap, and writes
+`compare.json`. `--out-dir` must not hold an earlier comparison.
+
 Never pick between checkpoints on the training loss. A longer SFT run reached a lower training loss
 and was the worse model on every other axis, benchmarks included (`docs/evaluation.md`,
 "Picking a checkpoint").
@@ -374,6 +396,15 @@ through llama.cpp with a repetition penalty. `generate` is greedy by default, bu
 `--top-k`, `--seed` enable reproducible host-side sampling). A base model can loop under bare
 greedy decoding and read worse than it is; keep the battery and preset fixed so checkpoints stay
 comparable.
+
+`battery --models a.gguf,b.gguf` runs a fixed prompt list over checkpoints without llama.cpp and
+prints each prompt with every checkpoint's completion under it (`--json` for one document). It
+refuses checkpoints that do not share a tokenizer, checked from their headers before any weights
+load, and stops with exit 1 when a file's step or tokenizer differs at its turn (a training run
+saved over it meanwhile). It records the sampler: greedy by default, with `--repeat-penalty 1.15`, or seeded with
+`--temperature`. The default list, `src/eval/battery-rp.txt`, is the PROMPTS array of
+`scripts/eval-rp-completions.sh`, and `tests/battery.ts` fails when the two differ. In the app,
+tick checkpoints on a training run's page to run it; a finished battery shows as a table.
 
 With `--chat`, `--messages` takes a JSON array of `{role, content}` turns or a path to one and must
 end with a user turn; `--prompt` is a single-user-turn shorthand. The conversation renders through
@@ -399,6 +430,20 @@ results (`--evals`) when passed. It refuses a data card whose files, bytes or to
 the run record, and an eval that scored another file or step. A value no source holds reads "not
 recorded" or "unknown", never a default.
 
+### Share or re-run a run
+
+Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts: the argv, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). A run whose `--resume` names its own `--out` appends an entry; a fresh run, or a `--resume` from another file (a base model, as `grpo` always takes), replaces the file; a `--dry-run` writes none; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
+
+It holds no absolute path, home path, environment, token, hostname or user name. Paths are relative to the run's tree root, the nearest folder holding the manifest and the run's files (`rootUp` folders above the manifest), and never contain `..`. A file that would put that root at the filesystem root or above the home folder, such as data in the home folder with the output under `/tmp`, is stored as its file name alone and listed in `external`.
+
+```
+bun cli.ts rerun --manifest out/base.gguf.run.json --root .              # the same flags again
+bun cli.ts rerun --manifest out/base.gguf.run.json --export docs/measurements/base.run.json
+bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on another machine
+```
+
+`--root` names the folder the run reads and writes under; it may be left out only when every file is under the manifest's folder. A manifest can come from anyone, so `rerun` checks every comma-separated part of every value of a path-kind flag (from the command's own flag definitions) and refuses, with exit 1 and the flag named: a part that is absolute or climbs out with `..`; a part the manifest does not list in `pathFlags`, unless it is a Hugging Face dataset id (`owner/name`) naming nothing on disk; an output not listed in `pathFlags`; a stamp key outside the root; a value of a code-loading flag (marked `loadsCode` in its definition, as `grpo --reward` is) other than its built-in names, since anything else is imported and `rerun` never loads code a manifest names; and a command this CLI lacks. It also refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. It re-runs the configuration; bit-exact results are not claimed. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it or read a file from outside their folder.
+
 ### Run the desktop app
 
 ```
@@ -420,6 +465,7 @@ quits and prints each step's result. It needs a GPU and a display.
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
+Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run.
 
 Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
 Hardware reality). The
@@ -495,6 +541,7 @@ line, failing or not, each check as `{name, status, detail, fix?}`.
 | `--resume <file> is an unfinished run at step N of M. Continue it with: --steps ... --start-step ...`                     | you resumed an unfinished recorded run without `--start-step`; both a continuation and a new schedule are legitimate                                                | paste the printed flags back, or pass `--start-step 0` to start a new schedule from these weights                                                                                                                                                                                                                                                                                                          |
 | `--resume mode mismatch (checkpoint pretrain vs current finetune)` (or the reverse)                                       | a continuation or unfinished resume would change the recorded run mode and could import the wrong optimizer sidecar                                                 | use the recorded mode, or pass `--start-step 0` for an explicit cold new run in the current mode; `--no-cold-optimizer` is refused                                                                                                                                                                                                                                                                         |
 | `--resume tokenizer mismatch (checkpoint ... vs current ...)`                                                             | the current tokenizer fingerprint differs from the checkpoint's record, even at the same vocab size                                                                 | reuse the checkpoint's tokenizer byte for byte; rebuild the data with that tokenizer (invariant 1)                                                                                                                                                                                                                                                                                                         |
+| `another run (pid 4242, started 2026-12-13 14:02) is writing <out>` (or `another run on <host> ...`)                      | a run on this `--out` is still running, here or on another host                                                                                                     | stop it first, or pick another `--out`. A run on another host cannot be checked from here: remove `<out>.lock` only once that run is gone                                                                                                                                                                                                                                                                  |
 | `<file>.optstate is from step 4500 and <file> is from step 5000`                                                          | the sidecar beside the checkpoint was written at another step (a hard kill between the two renames, or a sidecar moved by hand)                                     | restore the sidecar that was written with this GGUF, or pass `--cold-optimizer` to continue with fresh momentum                                                                                                                                                                                                                                                                                            |
 | `no sibling tokenizer <prefix>.tokenizer.json`                                                                            | `pretrain` got a `.tokens` file with no tokenizer next to it                                                                                                        | keep the pair together, or re-run `tokenize`                                                                                                                                                                                                                                                                                                                                                               |
 | `does not encode [...] atomically`                                                                                        | fine-tuning a base whose vocab has no ChatML tokens                                                                                                                 | the base tokenizer must already carry ChatML in its specials list; raw-text `pretrain` reserves CURRICULUM_SPECIALS inline                                                                                                                                                                                                                                                                                 |
@@ -502,7 +549,7 @@ line, failing or not, each check as `{name, status, detail, fix?}`.
 | `mask supervises nothing`                                                                                                 | the template rendered no assistant turns                                                                                                                            | check the dataset actually has `assistant` roles                                                                                                                                                                                                                                                                                                                                                           |
 | `no GPU adapter found, and <command> needs one`                                                                           | the machine has no usable GPU adapter                                                                                                                               | there is no CPU execution path, by decision rather than omission. For training on a CPU, use `transformers` with `peft`: readme.md, "If you only have a CPU"                                                                                                                                                                                                                                               |
 | `parity probe failed`                                                                                                     | the backend disagrees with the reference at init                                                                                                                    | a real bug; stop and report it, do not train through it                                                                                                                                                                                                                                                                                                                                                    |
-| `error: could not load the WebGPU runtime (dawn.node): <reason>`                                                          | the native WebGPU addon did not load: for example, the Vulkan loader is missing on Linux, or the `webgpu` package does not ship a build for this platform           | run `bun install`, check that the `webgpu` package ships a build for your platform, and on Linux install the Vulkan loader. A `no GPU adapter found` line follows it. Commands that need no GPU (`help`, `inspect`, `tokenize`, `archs`) still work, because dawn.node loads only when a command asks for an adapter                                                                                       |
+| `error: could not load the WebGPU runtime (dawn.node): <reason>`                                                          | the native WebGPU addon did not load: for example, the Vulkan loader is missing on Linux, or the `webgpu` package does not ship a build for this platform           | run `bun install`, check that the `webgpu` package ships a build for your platform, and on Linux install the Vulkan loader. A `no GPU adapter found` line follows it. Commands that need no GPU (`help`, `inspect`, `tokenize`, `preview`, `archs`) still work, because dawn.node loads only when a command asks for an adapter                                                                            |
 | `bindings I and J are the same buffer and K is read_write`, or `binding N is bound but no ... was parsed`                 | a kernel binds one buffer twice with a writable slot, which WebGPU section 14.1 forbids (`WritableBindingAliasError`), or a binding's access mode is unreadable     | a bug in the code, not in your data or flags: stop and report it. `docs/correctness.md`, "Device behaviour the suite pins"                                                                                                                                                                                                                                                                                 |
 | NaN loss partway into a run                                                                                               | f16 overflow, or a learning rate above 0.01                                                                                                                         | keep compute f32; `--lr 0.01` is the proven ceiling, 0.02 diverged                                                                                                                                                                                                                                                                                                                                         |
 | a loss far worse than the checkpoint deserves, on a model that still generates readable text                              | this engine and llama.cpp disagree about the forward pass                                                                                                           | score one file with both before blaming the corpus: `docs/correctness.md`, "The four instruments"                                                                                                                                                                                                                                                                                                          |

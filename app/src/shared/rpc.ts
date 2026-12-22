@@ -6,7 +6,7 @@ import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
 import type { RecipeState } from "./recipes.ts";
 import type { ScoreRead } from "./compare.ts";
-import type { Checkpoint, RunShape, Series } from "./runs.ts";
+import type { Checkpoint, RunAgainPlan, RunShape, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
 
 export type { LogLine };
@@ -39,6 +39,7 @@ export type AppRPC = {
       chooseWorkspace: { params: {}; response: AppInfo };
       pickPath: { params: { kind: PathKind; current: string }; response: { path: string | null } };
       startJob: { params: { command: string; argv: string[] }; response: { id: string } };
+      runAgainPlan: { params: { id: string }; response: RunAgainPlan };
       /** Start a chat turn with the conversation written to a run input file. */
       startChatJob: {
         params: { model: string; messages: ChatMessage[]; maxTokens?: string };
