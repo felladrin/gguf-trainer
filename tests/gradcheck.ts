@@ -20,6 +20,7 @@ import {
   crossEntropy,
   embedding,
   fusedCrossEntropy,
+  fusedTokenLogProbs,
   gelu,
   linear,
   mul,
@@ -34,6 +35,7 @@ import {
   silu,
   softCrossEntropy,
   Tensor,
+  tokenLogProbs,
 } from "../src/model/autograd.ts";
 import { ARCHITECTURES } from "../src/model/registry.ts";
 import { gemma3, type Gemma3Config, Gemma3Model } from "../src/arch/gemma3.ts";
@@ -245,6 +247,16 @@ async function main() {
     const logits = randTensor([T, V], rng);
     const targets = [2, 7, 2, 0];
     fdCheck("crossEntropy", [logits], () => crossEntropy(logits, targets));
+  }
+  {
+    // The policy loss is a weighted sum, not a mean. Include an ignored row,
+    // a zero weight and a negative advantage so the gradient cannot pass by
+    // accidentally keeping the unweighted denominator.
+    const T = 4, V = 9;
+    const logits = randTensor([T, V], rng);
+    const targets = [2, -1, 5, 0];
+    const weights = [0.5, 17, -2, 0];
+    fdCheck("crossEntropy (weights)", [logits], () => crossEntropy(logits, targets, weights));
   }
   {
     // LoRA. Four claims: the adapted product is what the factorization says it
@@ -849,6 +861,49 @@ async function main() {
     }
   }
   {
+    // Weighted fused loss: same ignored-row and signed-weight coverage through
+    // every chunk layout, including a ragged final span.
+    const T = 4, H = 3, V = 9;
+    const targets = [2, -1, 5, 0];
+    const weights = [0.5, 17, -2, 0];
+    for (const chunk of [4, 3, 20]) {
+      const hidden = randTensor([T, H], rng);
+      const w = randTensor([V, H], rng);
+      fdCheck(
+        `fusedCrossEntropy weighted(chunk=${chunk})`,
+        [hidden, w],
+        () => fusedCrossEntropy(hidden, w, targets, chunk, weights),
+      );
+    }
+  }
+  {
+    // Per-token log-probs are forward-only values, so check them against an
+    // independent one-row cross-entropy oracle rather than finite differences.
+    const T = 4, H = 3, V = 9;
+    const targets = [2, -1, 5, 0];
+    const hidden = randTensor([T, H], rng);
+    const w = randTensor([V, H], rng);
+    const dense = tokenLogProbs(linear(hidden, w), targets);
+    const fused = fusedTokenLogProbs(hidden, w, targets, 4);
+    let worst = 0;
+    for (let t = 0; t < T; t++) {
+      const row = new Tensor(linear(hidden, w).data.slice(t * V, (t + 1) * V), [1, V]);
+      const nll = targets[t] < 0 ? 0 : crossEntropy(row, [targets[t]]).data[0];
+      const expected = targets[t] < 0 ? 0 : -nll;
+      worst = Math.max(
+        worst,
+        Math.abs(dense.data[t] - expected),
+        Math.abs(fused.data[t] - expected),
+      );
+    }
+    const ok = worst <= 1e-5 && dense.data[1] === 0 && fused.data[1] === 0;
+    if (!ok) failures++;
+    console.log(
+      `  ${ok ? "ok " : "FAIL"} ${"tokenLogProbs oracle".padEnd(24)}        ` +
+        `dense+fused maxAbs=${worst.toExponential(2)}`,
+    );
+  }
+  {
     // Chunking must not change the answer: same inputs, dense vs fused, both
     // directions. A gradcheck alone would pass on a self-consistent but wrong
     // loss, so this pins the fused path to the dense one it replaces.
@@ -1393,7 +1448,7 @@ async function main() {
           aux: { lr: 3e-3, clip: 1.0 },
         }),
         logEvery: 100,
-        rng: mulberry32(3),
+        seed: 3,
       });
       const r = rms(model.forward(ids).data);
       if (!(r > 0.01 && r < 2)) ok = false; // bounded, no explosion/collapse

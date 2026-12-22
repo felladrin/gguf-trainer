@@ -582,6 +582,23 @@ try {
     again.runner.shutdown();
   }
 
+  console.log("the series carries the CLI's Run line, for the chart's units and phases");
+  {
+    const { runner, spawned, job } = fakeRunner("series-run-line");
+    const a = await runner.start("pretrain", ["--data", "a.tokens", "--out", "m.gguf"]);
+    check("no Run line yet means no run shape", runner.series(a.id).run === null);
+    spawned[0].print("Run: 300 x 4 x 128 = 0M tokens (1.5 epochs of 0M), eos=2");
+    spawned[0].print(ckpt(10));
+    await settle(() => job(a.id).checkpoints.length === 1);
+    check(
+      "the Run line's steps, batch, seq-len and epochs reach the chart",
+      JSON.stringify(runner.series(a.id).run) ===
+        JSON.stringify({ steps: 300, batch: 4, seqLen: 128, epochs: 1.5 }),
+      JSON.stringify(runner.series(a.id).run),
+    );
+    runner.shutdown();
+  }
+
   console.log("a failed run shows the failure table's row for its last error");
   {
     const rows = parseFailureTable(
