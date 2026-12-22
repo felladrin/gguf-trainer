@@ -15,7 +15,6 @@ import { greedyComplete } from "../eval/generate.ts";
 import { loadModelFromGGUFFile, tokenizerFromGGUF } from "../export/load-gguf.ts";
 import { readGGUFFileHeader } from "../gguf/gguf.ts";
 import { readFileText } from "../io.ts";
-import { BPETokenizer } from "../tokenizer/bpe.ts";
 import { freezeForScoring } from "../train/loss.ts";
 import { readRunRecord } from "../train/run-record.ts";
 import { type Sampler, SAMPLER_FLAGS, samplerFromFlags } from "./generate.ts";
@@ -114,7 +113,7 @@ async function run(v: Values) {
     tokenizers.push({
       path,
       vocab: data.tokens.length,
-      fingerprint: await tokenizerFingerprint(BPETokenizer.fromData(data).export()),
+      fingerprint: await tokenizerFingerprint(data),
     });
   }
   const tokenizer = sameTokenizer(tokenizers);
