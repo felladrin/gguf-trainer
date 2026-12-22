@@ -49,8 +49,8 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. Since #147
   the step line ends with `(<N> tok/s, aux grad norm <G>, <M>MB gpu)`: the grad norm is the
-  pre-clip norm of the AdamW group only (embeddings, output head, norms; Muon computes none), `--`
-  when the clip is off. `parseStepLine` (`src/train/progress.ts`) reads both forms.
+  pre-clip norm of the AdamW group only (embeddings, output head, norms; Muon computes none; with
+  `--lora-rank` the group is every adapter, so it covers all that trains), `--` when the clip is off. `parseStepLine` (`src/train/progress.ts`) reads both forms.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
