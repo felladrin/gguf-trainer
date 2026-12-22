@@ -162,7 +162,10 @@ async function evalLoss(v: Values) {
       seed,
       lossChunk,
       region: holdout >= 1 ? "file" : "tail",
-      scoredTokens: scanned,
+      // The region the windows are drawn from, and the target positions scored
+      // in it: windows may overlap, so the second counts positions, not distinct tokens.
+      regionTokens: scanned,
+      scoredTokens: windows * seqLen,
       losses,
       loss: mean,
       perplexity: Math.exp(mean),
