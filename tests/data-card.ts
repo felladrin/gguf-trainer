@@ -253,8 +253,13 @@ try {
     `a card-less input must read card: null: ${JSON.stringify(pc.inputs)}`,
   );
 
-  // A rewrite that dies leaves no card describing the file it was replacing.
-  const stale = cardPath(join(dir, "plain.tokens"));
+  // A rewrite that dies before its checks pass leaves the previous token file,
+  // its stamp and its card exactly as they were (#199): the card still
+  // describes the file beside it. No .part file is left either.
+  const plainTokens = join(dir, "plain.tokens");
+  const kept = [plainTokens, `${plainTokens}.id`, cardPath(plainTokens)].map((p) =>
+    readFileSync(p)
+  );
   const empty = join(dir, "empty.txt");
   writeFileSync(empty, "");
   const failed = await cli([
@@ -267,7 +272,12 @@ try {
     tokJson,
   ]);
   ok(failed.code !== 0, "tokenize with an empty part must fail");
-  ok(!existsSync(stale), "a failed rewrite must not leave the old token card behind");
+  ok(
+    [plainTokens, `${plainTokens}.id`, cardPath(plainTokens)].every((p, i) =>
+      readFileSync(p).equals(kept[i])
+    ) && !existsSync(`${plainTokens}.part`),
+    "a failed rewrite leaves the previous tokens, stamp and card as they were",
+  );
 
   // A part changed after `corpus` wrote its card no longer is what the card
   // describes: tokenize refuses it, naming both hashes, before encoding.

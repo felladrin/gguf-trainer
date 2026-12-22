@@ -434,6 +434,19 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     "target N at position M is not -1 (ignore) or an integer in [0,V)": [
       "crossEntropy: target 70000 at position 3 is not -1 (ignore) or an integer in [0,32000)",
     ],
+    "rollout parity failed: mean absolute log-prob difference A, p95 B": [
+      "rollout parity failed: mean absolute log-prob difference 0.512000, p95 1.250000; first prompt row 3 (What is 2+2?) diff 1.900000",
+    ],
+    "only N of M updates had a usable reward signal: check the reward and the task": [
+      "only 0 of 4 updates had a usable reward signal: check the reward and the task",
+    ],
+    "cannot find llama-server": [
+      "cannot find llama-server (llama-server), which grpo runs for its rollouts: install llama.cpp, or set GGUF_TRAINER_LLAMA_SERVER to the binary's path",
+    ],
+    "reward <spec> returned X for row ...; a reward must be a finite number": [
+      'reward ./reward.ts returned NaN for row {"prompt":"2+2?","answer":"4"}; a reward must be a finite number',
+      'reward last-number: row has no usable answer field: {"prompt":"2+2?"}',
+    ],
   };
   const notice = (r: FailureRow) => r.fix.startsWith("not an error");
   const key = (r: FailureRow) => failurePatterns(r)[0]?.source ?? "";

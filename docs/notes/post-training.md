@@ -69,6 +69,35 @@ base coherence, not alignment. Source or synthesize preference pairs first.
 
 ## GRPO / RLVR (verifiable rewards: after DPO, and only if the base is competent)
 
+> **Built (2026-12):** `bun cli.ts grpo`, documented in [agents.md](../../agents.md), "Improve a
+> model with verifiable rewards". The design below is the August 2026 scoping; the built command
+> changed these parts of it:
+>
+> - **No frozen reference and no KL term.** One model, half the forwards. With one optimizer step
+>   per rollout batch the run is on-policy, so PPO ratio clipping is left out too.
+> - **Dr. GRPO normalization** ([arxiv.org](https://arxiv.org/abs/2503.20783)):
+>   `advantage = r - mean(r)`, with no division by the standard deviation, and the loss divided by
+>   the constant `prompts * samples * max_new_tokens` rather than each completion's own length,
+>   which biases GRPO toward long wrong answers. Groups whose rewards are all equal are skipped.
+> - **Rollouts come from llama.cpp** (option (b) below): `llama-server`'s `/completion` endpoint
+>   takes the prompt as token ids and returns each sampled id with its log-prob, at temperature 1,
+>   top-p 1 and every other sampler neutral. The model is exported to a temporary GGUF after each
+>   update. A `RolloutEngine` interface (`src/train/rollout.ts`) keeps an in-repo KV-cache sampler
+>   possible later without touching the loop.
+> - **Importance weight and parity check.** The loss weights each token by
+>   `min(exp(logp_train - logp_rollout), 2)`, detached, and the run exits 2 when the mean absolute
+>   log-prob difference over an update passes 0.35 or its 95th percentile passes 1.0. On the toy
+>   test (3-layer gemma3, f16 rollout GGUF, one-token completions) the spread was at most 0.032
+>   mean and 0.055 p95; the thresholds still need a measurement on a real base.
+> - **The loss is a weighted cross-entropy op**, not the CPU-scalar form planned in "Two ops to add
+>   first": `crossEntropy` and `fusedCrossEntropy` take per-row weights (so `--loss-chunk` works on a
+>   151936-token vocab), and `tokenLogProbs` / `fusedTokenLogProbs` give the per-row log-probs.
+> - **Learning rate: not measured yet.** The default `--lr 0.001` (Muon) and `--aux-lr 0.003` are
+>   placeholders; the literature's ~1e-6 for AdamW at 1.5B to 7B says little about Muon. Planned
+>   sweep: 1e-4, 3e-4, 1e-3 and 3e-3 on Qwen3-0.6B with a held-out arithmetic set
+>   (`--eval-data`), the same seed and update count, read on held-out accuracy. Record the result
+>   here.
+
 Group-relative policy optimization, no value network:
 
 - Sample a **group** of completions per prompt.
