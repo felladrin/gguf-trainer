@@ -81,8 +81,8 @@ async function run(v: Values) {
     );
   }
   const src = await diskTokenSource(tokensPath, tokenBytes(cfg.vocabSize));
-  // Held-out region: the last `holdout` fraction of the stream, the same
-  // windows a resumed pretrain run scores its base on (src/eval/held-out.ts).
+  // Held-out region: the last `holdout` fraction of the stream, through the
+  // windows every scoring command shares (src/eval/held-out.ts).
   const lo = heldOutFrom(src.length, holdout);
   // FIXED windows: seeded once, so every checkpoint is scored on the same tokens.
   const starts = heldOutStarts(src.length, { windows, seqLen, holdout, seed });
@@ -102,11 +102,13 @@ async function run(v: Values) {
   );
 
   const gpu = await requireGPU("eval-loss");
+  gpu.install();
   gpu.uploadParams(model.params());
   let loss: number;
   try {
     loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
   } finally {
+    gpu.uninstall();
     src.close();
   }
   console.log(formatScore({

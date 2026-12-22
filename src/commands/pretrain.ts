@@ -199,7 +199,13 @@ async function printBaseline(
   const starts = heldOutStarts(src.length, w);
   try {
     if (typeof starts === "string") throw new Error(starts);
-    const loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
+    gpu.install();
+    let loss: number;
+    try {
+      loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
+    } finally {
+      gpu.uninstall();
+    }
     console.log(formatEvalLine({
       step,
       baseline: true,

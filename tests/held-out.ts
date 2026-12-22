@@ -1,12 +1,12 @@
-// eval-loss's fixed held-out windows, shared with the baseline a resumed run
-// scores before step 1 (issue #146): the last `holdout` of the stream, drawn
-// from mulberry32(seed), the same on every call, so a baseline and a later
-// eval-loss on the run's output measure the same windows. No GPU: only the
-// window choice is checked here; tests/pretrain-sigint.ts scores a real run.
+// eval-loss's fixed held-out windows, shared with every command that scores
+// (issues #145, #146): the last `holdout` of the stream, drawn from
+// mulberry32(seed), the same on every call, so a score taken during or before
+// a run and a later eval-loss on the same file measure the same windows. No
+// GPU: only the window choice and the mean are checked here.
 //
 // Run:  bun --no-install tests/held-out.ts
 import { mulberry32 } from "../src/model/autograd.ts";
-import { HELD_OUT_DEFAULTS, heldOutStarts, holdoutKind } from "../src/eval/held-out.ts";
+import { HELD_OUT_DEFAULTS, heldOutStarts, holdoutKind, mean } from "../src/eval/held-out.ts";
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -24,7 +24,7 @@ const w = { ...HELD_OUT_DEFAULTS, seqLen: 64 };
 const N = 100_003;
 const starts = heldOutStarts(N, w);
 check("64 windows by default", Array.isArray(starts) && starts.length === 64);
-// The formula eval-loss used inline before it moved here.
+// The formula eval-loss used inline before it moved to src/eval/held-out.ts.
 const rng = mulberry32(1234);
 const lo = Math.floor(N * (1 - 0.01)), hi = N - 64 - 1;
 const want = Array.from({ length: 64 }, () => lo + Math.floor(rng() * (hi - lo)));
@@ -41,6 +41,13 @@ check(
   String(small),
 );
 check("holdout 1 is the held-out file", holdoutKind(1) === "held-out file");
+{
+  // eval-loss's old sum, in window order, then one division.
+  const xs = [3.1, 0.2, 7.7, 1e-9, 2.5];
+  let sum = 0;
+  for (const x of xs) sum += x;
+  check("mean sums in order, as eval-loss did", mean(xs) === sum / xs.length);
+}
 check("a fraction is the tail", holdoutKind(0.01) === "in-distribution tail 1.0%");
 
 console.log(

@@ -1,8 +1,8 @@
-// The held-out score `eval-loss` prints, as a path other commands share: a
-// fixed, seeded set of windows from the tail of a token stream, scored with the
-// training loss. `pretrain` uses it to score the checkpoint a resumed run starts
-// from, so that number and a later `eval-loss` on the run's output are the same
-// measurement.
+// The held-out score `eval-loss` prints, as one path every command that scores
+// shares: a fixed, seeded set of windows from the tail of a token stream,
+// scored with the training loss. A score taken through it during or before a
+// training run and a later `eval-loss` on the same file are the same
+// measurement, window for window.
 
 import { mulberry32 } from "../model/autograd.ts";
 import type { LanguageModel } from "../model/arch.ts";
@@ -48,10 +48,11 @@ export function holdoutKind(holdout: number): string {
 }
 
 /**
- * Each window's loss, one sync each, in `starts` order. Forward only. The caller decides
- * whether parameters are frozen: `eval-loss` freezes its own model, while a
- * training run scores its live model and has already kept its gradients on the
- * device (probeGpuLosses), so nothing is staged back.
+ * Each window's loss, one sync each, in `starts` order. Forward only. The
+ * caller installs the backend and decides whether parameters are frozen: a
+ * training run scores its live model with the backend it trains on still
+ * installed, and has already kept its gradients on the device
+ * (probeGpuLosses), so nothing is staged back; `eval-loss` freezes its own.
  */
 export async function scoreWindows(
   gpu: WebGPUBackend,
@@ -61,25 +62,21 @@ export async function scoreWindows(
   seqLen: number,
   lossChunk: number,
 ): Promise<number[]> {
-  gpu.install();
   const losses: number[] = [];
-  try {
-    for (const start of starts) {
-      const loss = sequenceLoss(
-        model,
-        src.window(start, seqLen),
-        src.window(start + 1, seqLen),
-        lossChunk,
-      );
-      await gpu.sync([loss]); // recycles this window's transients too
-      losses.push(loss.data[0]);
-    }
-  } finally {
-    gpu.uninstall();
+  for (const start of starts) {
+    const loss = sequenceLoss(
+      model,
+      src.window(start, seqLen),
+      src.window(start + 1, seqLen),
+      lossChunk,
+    );
+    await gpu.sync([loss]); // recycles this window's transients too
+    losses.push(loss.data[0]);
   }
   return losses;
 }
 
+/** Summed in order, as eval-loss has always summed, so the mean matches it bit for bit. */
 export function mean(xs: number[]): number {
   return xs.reduce((a, b) => a + b, 0) / xs.length;
 }
