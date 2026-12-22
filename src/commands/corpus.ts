@@ -66,7 +66,7 @@ export interface Source {
 export function parseSources(arg: string): Source[] {
   if (!arg) die(`--source must be "id:config:field[:weight]", got ${JSON.stringify(arg)}`);
   const seen = new Set<string>();
-  return arg.split(",").map((entry) => {
+  const sources = arg.split(",").map((entry) => {
     const parts = entry.split(":");
     const [id, config, field, weightArg] = parts;
     if (parts.length < 3 || parts.length > 4 || !id || !config || !field) {
@@ -93,11 +93,21 @@ export function parseSources(arg: string): Source[] {
     seen.add(key);
     return { id, config, split: "train", field, weight };
   });
+  sourceWeightSum(sources);
+  return sources;
+}
+
+function sourceWeightSum(sources: Source[]): number {
+  const sum = sources.reduce((s, x) => s + x.weight, 0);
+  if (!Number.isFinite(sum) || sum <= 0) {
+    die("source weights must have a finite, positive sum");
+  }
+  return sum;
 }
 
 /** Char budget per source for a part of `targetMB` MB: `weight / sum` of it. */
 export function sourceBudgets(sources: Source[], targetMB: number): number[] {
-  const wsum = sources.reduce((s, x) => s + x.weight, 0);
+  const wsum = sourceWeightSum(sources);
   return sources.map((s) => targetMB * 1e6 * (s.weight / wsum));
 }
 
@@ -316,7 +326,7 @@ async function run(v: Values) {
   // a continual-pretrain slice or a custom mix. One weightless entry is the
   // old single-dataset shape.
   const sourceArg = v.opt("source");
-  const sources = smoke ? SMOKE : (sourceArg ? parseSources(sourceArg) : BLEND);
+  const sources = smoke ? SMOKE : (sourceArg !== undefined ? parseSources(sourceArg) : BLEND);
   const targetMB = smoke ? 1 : v.num("size-mb");
   const outPath = v.opt("out") ??
     (smoke ? "corpus/pretrain-smoke.txt" : "corpus/pretrain-blend.txt");
@@ -327,7 +337,7 @@ async function run(v: Values) {
     die(`--parts must be a positive integer, got ${parts}`);
   }
 
-  const wsum = sources.reduce((s, x) => s + x.weight, 0);
+  const wsum = sourceWeightSum(sources);
   console.log("=== Felladrin's GGUF Trainer +∞ :: pretraining corpus blend ===\n");
   // Read each dataset's license and main commit before downloading anything, for
   // the data card beside every part: a run that cannot record where its text

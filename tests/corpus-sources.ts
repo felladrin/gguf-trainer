@@ -74,6 +74,20 @@ ok(
   same(sourceBudgets(parseSources("a/x:default:text"), 10), [10e6]),
   "a single source gets the whole budget",
 );
+let hugeSumRefused = "";
+try {
+  sourceBudgets(
+    parseSources("a/x:default:text:1e308,b/y:python:content:1e308"),
+    1,
+  );
+} catch (e) {
+  ok(e instanceof UsageError, "a non-finite weight sum must throw UsageError");
+  hugeSumRefused = (e as Error).message;
+}
+ok(
+  hugeSumRefused.includes("finite"),
+  `a non-finite weight sum is refused: ${hugeSumRefused}`,
+);
 
 // 3. Malformed entries are refused, naming the entry, before any download.
 for (
@@ -136,6 +150,20 @@ try {
     bad.code === 1 && bad.err.includes("a/x:default:text:0") && !existsSync(badOut),
     `a bad weight exits 1 naming the entry and writes nothing: ${JSON.stringify(bad)}`,
   );
+  const emptyOut = join(dir, "empty.txt");
+  const empty = await cli([
+    "corpus",
+    "--source",
+    "",
+    "--size-mb",
+    "0",
+    "--out",
+    emptyOut,
+  ]);
+  ok(
+    empty.code === 1 && empty.err.includes("--source must be") && !existsSync(emptyOut),
+    `an explicitly empty --source is refused before other validation: ${JSON.stringify(empty)}`,
+  );
 
   // 5. A weighted list against a fake Hub: both sources download, each with
   //    its own field, and the card lists both with their weights.
@@ -173,6 +201,8 @@ try {
       "a/x:default:text:0.7,b/y:python:content:0.3",
       "--size-mb",
       "0.004",
+      "--seed",
+      "2",
       "--out",
       out,
     ]),
@@ -186,12 +216,12 @@ try {
     stories > code,
     `the heavier source must get the larger share: ${stories} stories vs ${code} code`,
   );
-  // The shuffle is over the whole file: the last 1% (rounded up to one doc)
-  // of the stream holds both sources, not only the last one downloaded.
-  const tail = docs.slice(-Math.max(1, Math.ceil(docs.length * 0.01)));
+  // A fixed seed makes the two-document tail deterministic. The shuffle is over
+  // the whole file, so the tail holds both sources rather than only the last download.
+  const tail = docs.slice(-Math.max(2, Math.ceil(docs.length * 0.01)));
   ok(
-    tail.some((d) => d.startsWith("stories")) || tail.length > 1,
-    `the tail must not be one source by construction: ${JSON.stringify(tail)}`,
+    tail.some((d) => d.startsWith("stories")) && tail.some((d) => d.startsWith("code")),
+    `the tail must contain both sources: ${JSON.stringify(tail)}`,
   );
   const card = JSON.parse(readFileSync(cardPath(out), "utf8"));
   ok(
