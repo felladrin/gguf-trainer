@@ -40,7 +40,8 @@ const lossDoc = (over: Record<string, unknown> = {}) => ({
   seed: 1234,
   lossChunk: 0,
   region: "file",
-  scoredTokens: 50000,
+  regionTokens: 50000,
+  scoredTokens: 64 * 256,
   losses: [5.1, 4.9],
   loss: 5.0,
   perplexity: Math.exp(5.0),
@@ -130,7 +131,7 @@ console.log("=== like with like ===");
     ["windows", { windows: 128 }],
     ["seqLen", { seqLen: 512 }],
     ["seed", { seed: 7 }],
-    ["scoredTokens", { scoredTokens: 49999 }],
+    ["regionTokens (a rebuilt file under the same name)", { regionTokens: 49999 }],
   ];
   for (const [field, over] of variants) {
     const other = score("eval-loss", lossDoc({ model: "out/ft.gguf", ...over }));

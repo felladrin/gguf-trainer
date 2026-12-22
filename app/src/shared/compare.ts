@@ -96,7 +96,7 @@ export function scoreFromJob(job: JobState, stdout: string[]): ScoreRead | null 
       // The region's size: a rebuilt token file under the same name samples
       // other windows, so it is a different set. --loss-chunk is left out: it
       // changes the memory, not the number.
-      const scoredTokens = field(doc, "scoredTokens", "number");
+      const regionTokens = field(doc, "regionTokens", "number");
       const loss = field(doc, "loss", "number");
       return {
         ok: true,
@@ -106,7 +106,7 @@ export function scoreFromJob(job: JobState, stdout: string[]): ScoreRead | null 
           at,
           model,
           step,
-          set: JSON.stringify(["eval-loss", data, holdout, windows, seqLen, seed, scoredTokens]),
+          set: JSON.stringify(["eval-loss", data, holdout, windows, seqLen, seed, regionTokens]),
           setLabel: `loss on ${base(data)} (${
             holdout >= 1 ? "whole file" : `last ${+(holdout * 100).toFixed(2)}%`
           }, ${windows} x ${seqLen}, seed ${seed})`,

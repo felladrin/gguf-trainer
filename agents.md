@@ -377,7 +377,7 @@ It runs `inspect --json --full` to show which template is in use: the checkpoint
 
 Its Compare evals page reads the `--json` result every finished `eval-loss` and `eval-choice` run
 recorded (`app/src/shared/compare.ts`); it never runs an eval. One row per checkpoint file and step,
-one column per eval set: the same data, holdout, windows, length, seed and scored tokens, or the
+one column per eval set: the same data, holdout, windows, length, seed and region size, or the
 same task, shots, limit and items. A score from other settings gets its own column, never a shared
 one. A run without `--json` is listed with that reason, and the Evaluate guide passes `--json`.
 
