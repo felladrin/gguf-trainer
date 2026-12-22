@@ -23,7 +23,13 @@
 
 import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
+import {
+  type GGUFHeader,
+  type GGUFWriter,
+  readGGUFFile,
+  readGGUFFileHeader,
+  writeGGUFFile,
+} from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
@@ -75,6 +81,7 @@ import {
 import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
+import { preflight, type PreflightData } from "../train/preflight.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
@@ -332,6 +339,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const stop = watchStopRequests(stopFile);
   const resumeFlag = v.opt("resume");
   let resumeRecordRead: ReturnType<typeof readRunRecord> | undefined;
+  let resumeHead: GGUFHeader | undefined;
   // A checkpoint knows its own architecture, so --resume decides and --arch only
   // has to agree. Without a checkpoint, --arch decides.
   // oxlint-disable-next-line typescript/no-explicit-any
@@ -342,6 +350,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     const head = await readGGUFFileHeader(resumeFlag).catch(
       unreadable(`cannot read --resume ${resumeFlag}`),
     );
+    resumeHead = head;
     resumeRecordRead = readRunRecord(head);
     arch = archFromGGUF(head);
     if (v.given("arch") && v.str("arch") !== arch.name) {
@@ -378,6 +387,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   if (loraRank === 0 && v.given("lora-alpha")) {
     die("--lora-alpha does nothing without --lora-rank");
+  }
+  if (v.given("bench-report") && !v.bool("dry-run")) {
+    die("--bench-report does nothing without --dry-run");
   }
   const lossChunk = v.num("loss-chunk");
   // A fractional width would reach WGSL as `const N: u32 = 8192.5u;` and fail as
@@ -459,6 +471,47 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       }
     })()
     : [];
+  const ckptEvery = flags.get("ckpt")
+    ? Number(flags.get("ckpt"))
+    : Math.min(1000, Math.max(1, Math.round(steps / 20)));
+  // --dry-run (src/train/preflight.ts): every check above has passed; the pass checks the
+  // rest without building the model, and returns before the run asks for the GPU.
+  const dryRun = v.bool("dry-run")
+    ? async (data: PreflightData, vocabSize: number) => {
+      const checks = await preflight({
+        arch,
+        cfg: arch.configFromFlags(
+          { vocabSize, hiddenSize: hidden, nLayers: layers, maxSeq, headDim },
+          v,
+        ),
+        data,
+        seqLen,
+        batch,
+        steps,
+        startStep,
+        lossChunk,
+        reclaim: flags.has("reclaim"),
+        recompute: flags.has("recompute"),
+        loraRank,
+        resume: resumePath && resumeHead
+          ? {
+            path: resumePath,
+            head: resumeHead,
+            kind: verdict.kind === "continue" ? "continue" : "new",
+          }
+          : null,
+        outPath,
+        precision: quant,
+        keepCheckpoints: v.bool("keep-checkpoints"),
+        checkpointEvery: ckptEvery,
+        benchReport: v.opt("bench-report"),
+      }).finally(() => stop.dispose());
+      const failed = checks.filter((c) => c.status === "FAIL").length;
+      // The JSON Lines run's result: the checks themselves, written whether or not they pass.
+      if (v.bool("json")) writeJsonLine({ type: "preflight", ok: failed === 0, checks });
+      if (failed > 0) die(`preflight: ${failed} of ${checks.length} checks failed`);
+    }
+    : null;
 
   console.log(`=== ${mode}: ${arch.name} -> GGUF ===\n`);
   for (const line of verdict.lines) console.log(line);
@@ -493,6 +546,20 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     const tokenizerPath = `${stem}.tokenizer.json`;
     const tokensPath = `${stem}.tokens`;
     const multipleParts = inputPaths.length > 1;
+    if (
+      dryRun &&
+      (multipleParts || !(await fileExists(tokenizerPath)) || !(await fileExists(tokensPath)))
+    ) {
+      // The run would train a tokenizer or write a token file first, and a dry run writes
+      // nothing, so the checks that need the tokens wait for the run.
+      const vocab = await fileExists(tokenizerPath)
+        ? (await sharedTokenizer(tokenizerPath, "")).vocabSize
+        : VOCAB;
+      return dryRun({
+        pending: `${inputPath} is not tokenized yet, so the token count, ids and mask are not ` +
+          `checked here and vocab ${vocab} is assumed; the run tokenizes it first`,
+      }, vocab);
+    }
     let firstCorpus: string | undefined;
     const readPart = async (path: string): Promise<string> => {
       const corpus = await readFileText(path).catch(() => die(`cannot read corpus ${path}`));
@@ -591,6 +658,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     dataBytes,
     tokenizer: tokenizerHash,
   };
+  if (dryRun) return dryRun({ tokens: src, path: srcPath, mask: maskPath }, tok.vocabSize);
   const gpu = await requireGPU("training");
   console.log("Device:");
   for (const line of gpu.describeDevice()) console.log(line);
@@ -844,9 +912,6 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     }
     after();
   };
-  const ckptEvery = flags.get("ckpt")
-    ? Number(flags.get("ckpt"))
-    : Math.min(1000, Math.max(1, Math.round(steps / 20)));
   // Opt-in wall-clock cadence, so what an interruption costs is bounded in
   // minutes rather than in steps. Both can be on; either one fires a write.
   const ckptEveryMs = v.has("checkpoint-every-minutes")
@@ -1134,6 +1199,19 @@ function watchStopRequests(stopFile: string | undefined) {
 
 const SHARED_FLAGS: Flag[] = [
   {
+    name: "dry-run",
+    type: "boolean",
+    describe:
+      "check the run without training: data, resume, buffers, memory, disk and the plan, one line each; exit 1 if any check fails. With --json, stdout gets one preflight object with every check",
+  },
+  {
+    name: "bench-report",
+    type: "string",
+    placeholder: "FILE",
+    describe:
+      "with --dry-run: `bench --suite shapes --json` output, for the measured rate (an ETA) and memory of this shape",
+  },
+  {
     name: "json",
     type: "boolean",
     describe:
@@ -1363,6 +1441,7 @@ ${STOP_DETAILS}`,
   examples: [
     "pretrain --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12",
     "pretrain --data more.tokens --out continued.gguf --steps 5000 --hidden 640 --layers 12 --resume Minueza-3-95M-Base.F32.gguf",
+    "pretrain --dry-run --data corpus.tokens --out model.gguf --steps 20000 --hidden 640 --layers 12 --bench-report shapes.json",
   ],
   flags: [...SHARED_FLAGS, ...mergedArchFlags().flags, ...INJECT_FLAGS],
   run: (v) => withJsonLines(v.bool("json"), progressObject, () => run(v, "pretrain")),
