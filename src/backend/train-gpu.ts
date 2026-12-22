@@ -97,7 +97,8 @@ export interface TrainGpuResidentOpts {
   seed: number;
   /** The global step this call's step 0 is: a resumed run passes the step it resumes at. */
   startStep?: number;
-  onLog?: (step: number, loss: number) => void;
+  /** `run` carries the aux group's pre-clip grad norm, read only on these steps. */
+  onLog?: (step: number, loss: number, run: { auxGradNorm: number | null }) => void;
   /** WSD (or any) lr-multiplier by step; applied before each optimizer step. */
   schedule?: (step: number) => number;
   /** MuonClip/QK-logit clip threshold; when set, clip qNorm/kNorm after each step. */
@@ -295,7 +296,7 @@ export async function trainLMGpuResident(
       const avg = lossSum / opts.batchPerStep;
       if (step % logEvery === 0 || step === opts.steps - 1 || stop) {
         history.push({ step, loss: avg });
-        opts.onLog?.(step, avg);
+        if (opts.onLog) opts.onLog(step, avg, { auxGradNorm: await opt.auxGradNorm() });
       }
 
       const dueByStep = !!opts.checkpointEvery && step % opts.checkpointEvery === 0;

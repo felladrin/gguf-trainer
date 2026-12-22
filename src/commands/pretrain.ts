@@ -968,13 +968,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         if (stopping) stop.savedAt = step;
       });
     },
-    onLog: (localStep, loss) => {
+    onLog: (localStep, loss, run) => {
       const step = startStep + localStep;
       losses.push(loss);
       lastLoss = loss;
       const el = (Date.now() - t0) / 1000;
       const rate = localStep / Math.max(1, el);
-      console.log(formatStepLine(step, loss, rate, el, (steps - step) / rate));
+      console.log(formatStepLine(step, loss, rate, el, (steps - step) / rate, {
+        tokPerSec: rate * batch * seqLen, // invariant 5: tokens = steps x batch x seq-len
+        gradNorm: run.auxGradNorm,
+        mem: gpu.residentBytes(),
+      }));
     },
   });
   src.close();
