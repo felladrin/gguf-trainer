@@ -56,6 +56,7 @@ const RECORD: RunRecord = {
   data: "d.tokens",
   dataBytes: 4,
   tokenizer: "a".repeat(64),
+  holdout: 0,
 };
 
 let failures = 0;
@@ -303,6 +304,37 @@ check(
 );
 
 console.log("\n=== resume, run again, edit and run ===");
+{
+  // A raw-text run that held out a tail records its --holdout, and the
+  // run-record gate refuses a continuation on another split, so a resume must
+  // carry the flag through.
+  const raw = ["--data", "c/corpus.txt", "--out", "/o/r.gguf", "--steps", "1000", "--holdout", "1"];
+  const plan = resumeArgv("pretrain", raw, 400);
+  const gate = (argv: string[]) =>
+    decideRunVerdict({
+      file: "/o/r.gguf",
+      mode: "pretrain",
+      record: { ...RECORD, step: 400, steps: 1000, data: "c/corpus.tokens", holdout: 1 },
+      startStepGiven: true,
+      startStep: Number(flagValue(argv, "start-step")),
+      steps: Number(flagValue(argv, "steps")),
+      lr: RECORD.lr,
+      auxLr: RECORD.auxLr,
+      holdout: Number(flagValue(argv, "holdout") ?? 0),
+    }).kind;
+  const argv = plan.ok ? plan.argv : [];
+  const dropped = argv.filter((t, i) => t !== "--holdout" && argv[i - 1] !== "--holdout");
+  check(
+    "resuming a raw-text run keeps its --holdout, and the run-record gate continues it",
+    flagValue(argv, "holdout") === "1" && gate(argv) === "continue",
+    plan.ok ? `${argv.join(" ")} -> ${gate(argv)}` : plan.reason,
+  );
+  check(
+    "the same resume without --holdout is refused by the gate",
+    gate(dropped) === "refuse",
+    `${dropped.join(" ")} -> ${gate(dropped)}`,
+  );
+}
 const trained = ["--data", "d.tokens", "--out", "/o/m.gguf", "--steps", "1000", "--hidden", "128"];
 {
   const plan = resumeArgv("pretrain", trained, 400);
