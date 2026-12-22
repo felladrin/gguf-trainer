@@ -35,6 +35,7 @@ import {
   HELD_OUT_DEFAULTS,
   heldOutFrom,
   heldOutStarts,
+  type HeldOutWindows,
   holdoutKind,
   mean,
   scoreWindows,
@@ -202,6 +203,51 @@ export async function probeGpuLosses(
     return { gpuLoss: l.data[0], fusedLoss: f ? f.data[0] : null };
   } finally {
     gpu.uninstall();
+  }
+}
+
+/**
+ * Issue #146: score the checkpoint a resumed run starts from before step 1, on
+ * eval-loss's fixed windows from the tail of the run's data, at the run's
+ * seq-len, so `eval-loss --seq-len <same>` on the run's output is its "after".
+ * A baseline is an anchor, not a gate: when it cannot be scored the run says
+ * why and trains anyway. After the trust gate, so the gradients are already
+ * kept on the device and a forward-only sync stages none of them back.
+ */
+async function printBaseline(
+  gpu: WebGPUBackend,
+  model: LanguageModel,
+  src: TokenSource,
+  data: string,
+  file: string,
+  step: number,
+  w: HeldOutWindows,
+  lossChunk: number,
+): Promise<void> {
+  const starts = heldOutStarts(src.length, w);
+  try {
+    if (typeof starts === "string") throw new Error(starts);
+    gpu.install();
+    let loss: number;
+    try {
+      loss = mean(await scoreWindows(gpu, model, src, starts, w.seqLen, lossChunk));
+    } finally {
+      gpu.uninstall();
+    }
+    console.log(formatEvalLine({
+      step,
+      baseline: true,
+      loss,
+      ...w,
+      kind: holdoutKind(w.holdout),
+      file,
+      data,
+      regionTokens: src.length - heldOutFrom(src.length, w.holdout),
+    }));
+  } catch (e) {
+    console.log(
+      `Baseline: cannot score ${basename(file)} (${(e as Error).message}); training goes on`,
+    );
   }
 }
 
@@ -849,17 +895,23 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // --eval-every steps, so `[eval @ N]` equals eval-loss on the checkpoint of
   // step N. The held-out file a split wrote (tokenize/pretrain --holdout) when
   // there is one, else the tail of the training stream, as eval-loss's default.
+  // A resumed run's baseline (#146) scores the same windows, so the baseline and
+  // these scores read as one series.
+  const split = holdoutPath(srcPath);
+  const heldOutData = existsSync(split) ? split : srcPath;
+  const heldOutWindows: HeldOutWindows = {
+    ...HELD_OUT_DEFAULTS,
+    seqLen,
+    holdout: heldOutData === split ? 1 : HELD_OUT_DEFAULTS.holdout,
+  };
   let heldOut: TokenSource | null = null;
+  if (evalEvery > 0 || resumePath) {
+    heldOut = heldOutData === split ? await diskTokenSource(split, tokenBytes(cfg.vocabSize)) : src;
+  }
   let scoreHeldOut: ((step: number) => Promise<void>) | undefined;
-  if (evalEvery > 0) {
-    const split = holdoutPath(srcPath);
-    const data = existsSync(split) ? split : srcPath;
-    const w = {
-      ...HELD_OUT_DEFAULTS,
-      seqLen,
-      holdout: data === split ? 1 : HELD_OUT_DEFAULTS.holdout,
-    };
-    heldOut = data === split ? await diskTokenSource(split, tokenBytes(cfg.vocabSize)) : src;
+  if (evalEvery > 0 && heldOut) {
+    const data = heldOutData;
+    const w = heldOutWindows;
     const starts = heldOutStarts(heldOut.length, w);
     if (typeof starts === "string") die(`--eval-every: ${data}: ${starts}`);
     const lo = heldOutFrom(heldOut.length, w.holdout);
@@ -883,6 +935,21 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         regionTokens: scored.length - lo,
       }));
     };
+  }
+  if (resumePath && heldOut) {
+    // The file's own step, as eval-loss --json reports it, so a later eval of
+    // the same file lands beside this score; --start-step without a record.
+    const fileStep = recorded?.step ?? startStep;
+    await printBaseline(
+      gpu,
+      model,
+      heldOut,
+      heldOutData,
+      resumePath,
+      fileStep,
+      heldOutWindows,
+      lossChunk,
+    );
   }
 
   const groups = lora ? lora.groups : model.paramGroups();

@@ -237,6 +237,37 @@ try {
         r.code === 0 && evalLossValue(r.out) === ec[0].loss.toFixed(4),
         `${ec[0].loss.toFixed(4)} vs ${evalLossValue(r.out)}`,
       );
+      // A resumed run's baseline (#146) scores the same windows as --eval-every,
+      // so the two read as one series: here the held-out file, not the tail.
+      const resumed = cli(
+        "pretrain",
+        "--data",
+        path.join(dir, "split.tokens"),
+        "--out",
+        path.join(dir, "c2.gguf"),
+        "--resume",
+        path.join(dir, "c-step2.gguf"),
+        "--start-step",
+        "2",
+        "--steps",
+        "4",
+        ...shape,
+        "--eval-every",
+        "2",
+      );
+      const er = evals(resumed.out);
+      const set = (e: EvalLine) => JSON.stringify([e.data, e.holdout, e.windows, e.seqLen, e.seed]);
+      check(
+        "a resumed run's baseline scores the held-out file, as its --eval-every scores do",
+        resumed.code === 0 && er.length > 1 && er[0].baseline && er[0].step === 2 &&
+          er.every((e) => set(e) === set(ec[0])),
+        `exit ${resumed.code}: ${JSON.stringify(er)} ${resumed.err.slice(-300)}`,
+      );
+      check(
+        "and the baseline is the step-2 score of the run that wrote that checkpoint",
+        er.length > 0 && er[0].loss.toFixed(4) === ec[0].loss.toFixed(4),
+        `${er[0]?.loss} vs ${ec[0].loss}`,
+      );
     }
 
     console.log("=== a tail too short for one window is refused before training ===");
