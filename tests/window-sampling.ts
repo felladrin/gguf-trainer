@@ -13,6 +13,7 @@ import { gemma3 } from "../src/arch/gemma3.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { Muon } from "../src/train/muon.ts";
 import type { TokenSource } from "../src/data/tokens.ts";
+import { residentWindowOpts } from "../src/backend/train-gpu.ts";
 import {
   hash32,
   sampleWindowStart,
@@ -182,6 +183,51 @@ const same = (a: unknown[], b: unknown[]) => JSON.stringify(a) === JSON.stringif
   const split = [...starts(50, 0), ...starts(50, 50)];
   eq(whole.length, 200, "two windows per step for 100 steps");
   ok(same(whole, split), "trainLM resumed at step 50 draws the uninterrupted run's windows");
+}
+
+// The resident GPU trainer, the only one pretrain and finetune run, builds its
+// stepWindows arguments through residentWindowOpts. A call resumed at step 50
+// must ask for the windows the uninterrupted call asks for at the same global
+// step, with its local inject start (cooldown) moved to global too.
+{
+  const inj = { length: 700 } as TokenSource;
+  const base = {
+    seed: 7,
+    batchPerStep: 3,
+    seqLen: 16,
+    injectSource: inj,
+    injectFrac: 0.4,
+  };
+  const whole = Array.from(
+    { length: 100 },
+    (_, s) => stepWindows(residentWindowOpts({ ...base, injectFromStep: 60 }, 5000, s)),
+  );
+  const resumed = [
+    ...Array.from(
+      { length: 50 },
+      (_, s) => stepWindows(residentWindowOpts({ ...base, injectFromStep: 60 }, 5000, s)),
+    ),
+    ...Array.from(
+      { length: 50 },
+      (_, s) =>
+        stepWindows(
+          residentWindowOpts({ ...base, startStep: 50, injectFromStep: 10 }, 5000, s),
+        ),
+    ),
+  ];
+  ok(
+    same(whole, resumed),
+    "the resident trainer resumed at step 50 draws the uninterrupted windows",
+  );
+  const o = residentWindowOpts({ ...base, startStep: 50, injectFromStep: 10 }, 5000, 3);
+  ok(
+    o.step === 53 && o.inject?.fromStep === 60,
+    `local step 3 of a resume at 50 is global 53: ${JSON.stringify(o)}`,
+  );
+  ok(
+    residentWindowOpts({ seed: 7, batchPerStep: 3, seqLen: 16 }, 5000, 3).inject === undefined,
+    "no inject source, no injection",
+  );
 }
 
 console.log("window-sampling: all assertions passed");

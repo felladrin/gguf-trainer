@@ -14,7 +14,13 @@ import { backward } from "../model/autograd.ts";
 import { sequenceLoss } from "../train/loss.ts";
 import type { Tensor } from "../model/autograd.ts";
 import type { LanguageModel } from "../model/arch.ts";
-import { maskWindow, stepWindows, type TrainOpts, windowMaxStart } from "../train/trainer.ts";
+import {
+  maskWindow,
+  type StepWindowOpts,
+  stepWindows,
+  type TrainOpts,
+  windowMaxStart,
+} from "../train/trainer.ts";
 import { applyQKClip } from "../train/qk-clip.ts";
 import { toTokenSource } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
@@ -170,6 +176,44 @@ export interface TrainGpuResidentOpts {
 }
 
 /**
+ * The stepWindows arguments for local step `step` of a trainLMGpuResident call:
+ * the global step, and the inject start moved from local to global. Separate so
+ * a CPU test can check the resume arithmetic of the only trainer pretrain runs.
+ */
+export function residentWindowOpts(
+  opts: Pick<
+    TrainGpuResidentOpts,
+    | "seed"
+    | "startStep"
+    | "batchPerStep"
+    | "seqLen"
+    | "injectSource"
+    | "injectFrac"
+    | "injectFromStep"
+  >,
+  length: number,
+  step: number,
+): StepWindowOpts {
+  const startStep = opts.startStep ?? 0;
+  // WSD decay-phase injection (all optional; off -> no change to the windows).
+  const inject = opts.injectSource;
+  return {
+    seed: opts.seed,
+    step: startStep + step,
+    batch: opts.batchPerStep,
+    seqLen: opts.seqLen,
+    length,
+    inject: inject
+      ? {
+        length: inject.length,
+        frac: opts.injectFrac ?? 0,
+        fromStep: startStep + (opts.injectFromStep ?? 0),
+      }
+      : undefined,
+  };
+}
+
+/**
  * The device-resident twin of trainLMGpu for the GPU optimizer (muon-gpu.ts +
  * adamw-gpu.ts): BOTH param groups, Muon on the hidden matmuls, AdamW on the
  * aux group: keep their weights, moments, and grads on the GPU, so after
@@ -194,18 +238,7 @@ export async function trainLMGpuResident(
   if (windowMaxStart(tokens.length, opts.seqLen) < 0) {
     throw new Error("Not enough tokens for one training window");
   }
-  const startStep = opts.startStep ?? 0;
-
-  // WSD decay-phase injection (all optional; off -> no change to the windows).
   const inject = opts.injectSource;
-  const injectSettings = inject
-    ? {
-      length: inject.length,
-      frac: opts.injectFrac ?? 0,
-      fromStep: startStep + (opts.injectFromStep ?? 0),
-    }
-    : undefined;
-
   const history: { step: number; loss: number }[] = [];
   let lastCheckpointAt = performance.now();
 
@@ -226,14 +259,7 @@ export async function trainLMGpuResident(
       opt.zeroGrad(); // both groups device-resident: no per-step upload
 
       const losses: Tensor[] = [];
-      const draws = stepWindows({
-        seed: opts.seed,
-        step: startStep + step,
-        batch: opts.batchPerStep,
-        seqLen: opts.seqLen,
-        length: tokens.length,
-        inject: injectSettings,
-      });
+      const draws = stepWindows(residentWindowOpts(opts, tokens.length, step));
       for (let b = 0; b < draws.length; b++) {
         const { start, inject: useInject } = draws[b];
         const src = useInject ? inject! : tokens;
