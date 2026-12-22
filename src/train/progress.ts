@@ -116,6 +116,55 @@ export function parseCkptLine(line: string): CkptLine | null {
   };
 }
 
+/** A held-out score at a step: what `[eval @ N]` lines carry. */
+export interface EvalLine {
+  step: number;
+  /** The score of the checkpoint a resumed run starts from, before step 1. */
+  baseline: boolean;
+  loss: number;
+  windows: number;
+  seqLen: number;
+  /** `in-distribution tail 1.0%` or `held-out file`, as eval-loss prints it. */
+  kind: string;
+  seed: number;
+  /** The scored file. */
+  file: string;
+}
+
+/**
+ * `val loss 3.4567  ppl 31.73  (64 x 512 tok, in-distribution tail 1.0%, seed 1234)  base.gguf`:
+ * eval-loss's result line, and the body of an `[eval @ N]` line.
+ */
+export function formatScore(e: Omit<EvalLine, "step" | "baseline">): string {
+  return `val loss ${e.loss.toFixed(4)}  ppl ${Math.exp(e.loss).toFixed(2)}  ` +
+    `(${e.windows} x ${e.seqLen} tok, ${e.kind}, seed ${e.seed})  ${e.file}`;
+}
+
+export function formatEvalLine(e: EvalLine): string {
+  return `  [eval @ ${e.step}${e.baseline ? ", baseline" : ""}] ${formatScore(e)}`;
+}
+
+const EVAL_RE = new RegExp(
+  String.raw`^ {2}\[eval @ (\d+)(, baseline)?\] val loss (\S+) {2}ppl \S+ {2}` +
+    String.raw`\((\d+) x (\d+) tok, (.+), seed (\d+)\) {2}(.+)$`,
+);
+
+/** The `[eval @ N]` line's fields, or null when `line` is not one. */
+export function parseEvalLine(line: string): EvalLine | null {
+  const m = EVAL_RE.exec(line);
+  if (!m) return null;
+  return {
+    step: Number(m[1]),
+    baseline: m[2] !== undefined,
+    loss: Number(m[3]),
+    windows: Number(m[4]),
+    seqLen: Number(m[5]),
+    kind: m[6],
+    seed: Number(m[7]),
+    file: m[8],
+  };
+}
+
 /**
  * The first word of the line `pretrain` and `finetune` print when SIGINT asks
  * them to stop: the run is now saving a checkpoint and will exit by itself.

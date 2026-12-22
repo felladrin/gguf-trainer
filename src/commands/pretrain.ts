@@ -25,12 +25,14 @@ import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { type GGUFWriter, readGGUFFile, readGGUFFileHeader, writeGGUFFile } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
+import { HELD_OUT_DEFAULTS, heldOutStarts, holdoutKind, scoreWindows } from "../eval/held-out.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
 import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
   formatCkptLine,
+  formatEvalLine,
   formatMem,
   formatStepLine,
   STOP_FILE_ENV,
@@ -165,6 +167,41 @@ export async function probeGpuLosses(
     return { gpuLoss: l.data[0], fusedLoss: f ? f.data[0] : null };
   } finally {
     gpu.uninstall();
+  }
+}
+
+/**
+ * Issue #146: score the checkpoint a resumed run starts from before step 1, on
+ * eval-loss's fixed windows from the tail of the run's data, at the run's
+ * seq-len, so `eval-loss --seq-len <same>` on the run's output is its "after".
+ * A baseline is an anchor, not a gate: when it cannot be scored the run says
+ * why and trains anyway. After the trust gate, so the gradients are already
+ * kept on the device and a forward-only sync stages none of them back.
+ */
+async function printBaseline(
+  gpu: WebGPUBackend,
+  model: LanguageModel,
+  src: TokenSource,
+  file: string,
+  step: number,
+  seqLen: number,
+  lossChunk: number,
+): Promise<void> {
+  const w = { ...HELD_OUT_DEFAULTS, seqLen };
+  const starts = heldOutStarts(src.length, w);
+  try {
+    if (typeof starts === "string") throw new Error(starts);
+    const loss = await scoreWindows(gpu, model, src, starts, seqLen, lossChunk);
+    console.log(formatEvalLine({
+      step,
+      baseline: true,
+      loss,
+      ...w,
+      kind: holdoutKind(w.holdout),
+      file: basename(file),
+    }));
+  } catch (e) {
+    console.log(`Baseline: cannot score ${basename(file)} (${(e as Error).message}); training goes on`);
   }
 }
 
@@ -675,6 +712,8 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     );
     if (fdrift > 1e-3 + 1e-3 * Math.abs(gpuLoss)) die("chunked/dense loss probe failed");
   }
+
+  if (resumePath) await printBaseline(gpu, model, src, resumePath, startStep, seqLen, lossChunk);
 
   const groups = lora ? lora.groups : model.paramGroups();
   const opt = new MuonGpu(gpu, groups.muon, groups.aux, {

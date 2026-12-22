@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 import { readGGUFFileHeader } from "../src/gguf/gguf.ts";
 import { readOptStateFile } from "../src/backend/muon-gpu.ts";
 import { readRunRecord } from "../src/train/run-record.ts";
-import { isStopLine, parseCkptLine, parseStepLine } from "../src/train/progress.ts";
+import { isStopLine, parseCkptLine, parseEvalLine, parseStepLine } from "../src/train/progress.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -205,6 +205,13 @@ async function stopCases(ch: Channel) {
     `t ${opt.adamT}, N ${n}`,
   );
   check(!fs.existsSync(path.join(dir, `${ch.tag}a.gguf.tmp`)), "no temp file is left behind");
+  check(!a.lines.some((l) => parseEvalLine(l) !== null), "a run without --resume scores no baseline");
+
+  // What eval-loss says about the file b resumes from, before b overwrites it.
+  const ev = cli(["eval-loss", "--model", `${ch.tag}a.gguf`, "--data", "data.tokens", "--seq-len", "64"]);
+  const rev = await ev.done;
+  const evLine = ev.lines.find((l) => l.startsWith("val loss "));
+  check(rev.code === 0 && evLine !== undefined, "eval-loss scores the checkpoint", evLine ?? ev.stderr);
 
   console.log("--resume from that pair reads the sidecar and stops the same way");
   const b = cli([
@@ -222,6 +229,23 @@ async function stopCases(ch: Channel) {
   await b.waitFor(isStep, "the first resumed step line");
   ch.first(b);
   const rb = await b.done;
+  // Issue #146: a resumed run scores the file it resumes from before step 1,
+  // through eval-loss's windows, so the number is eval-loss's own.
+  const baseAt = b.lines.findIndex((l) => parseEvalLine(l) !== null);
+  const base = baseAt >= 0 ? parseEvalLine(b.lines[baseAt]) : null;
+  check(
+    base !== null && base.baseline && base.step === n && base.windows === 64 &&
+      base.seqLen === 64 && base.seed === 1234,
+    "the resumed run prints its baseline at the resume step",
+    baseAt >= 0 ? b.lines[baseAt] : "no [eval @ N] line",
+  );
+  check(baseAt >= 0 && baseAt < b.lines.findIndex(isStep), "before the first training step");
+  check(
+    base !== null && evLine !== undefined &&
+      evLine.startsWith(`val loss ${base.loss.toFixed(4)} `),
+    "and it is the score eval-loss gives the same file",
+    `${base?.loss} vs ${evLine}`,
+  );
   check(b.lines.some((l) => l.startsWith("Resumed optimizer state")), "the sidecar was read");
   check(rb.code === 2, "the resumed run stops the same way", `code ${rb.code}`);
   const afterB = readRunRecord(await readGGUFFileHeader(path.join(dir, `${ch.tag}a.gguf`)));
@@ -437,6 +461,35 @@ try {
     STOP_FILE.first(again);
     const rag = await again.done;
     check(rag.code === 2, "the resumed finetune stops the same way", `code ${rag.code}`);
+  }
+
+  console.log("a base whose held-out tail is too short is not scored, and the run trains");
+  {
+    // 3000 tokens: the last 1% is 30 tokens, short of one 65-token window.
+    const bytes = fs.readFileSync(path.join(dir, "data.tokens"));
+    fs.writeFileSync(path.join(dir, "small.tokens"), bytes.subarray(0, 6000));
+    fs.copyFileSync(path.join(dir, "data.tokenizer.json"), path.join(dir, "small.tokenizer.json"));
+    const r = cli([
+      "pretrain",
+      "--data",
+      "small.tokens",
+      "--out",
+      "small.gguf",
+      ...SHAPE,
+      "--batch",
+      "2",
+      "--steps",
+      "1",
+      "--resume",
+      `${STOP_FILE.tag}e.gguf`,
+    ]);
+    const rr = await r.done;
+    check(
+      r.lines.some((l) => l.startsWith("Baseline: cannot score") && l.includes("too small")),
+      "says the base could not be scored",
+      r.lines.find((l) => l.startsWith("Baseline")) ?? r.stderr.trim(),
+    );
+    check(rr.code === 0 && r.lines.some(isStep), "and trains anyway", `code ${rr.code}; ${r.stderr.trim()}`);
   }
 
   // A stop file already there at start: a leftover when it is older than the
