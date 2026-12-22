@@ -257,6 +257,12 @@ if (!gpu) {
 } else {
   const server = process.env.GGUF_TRAINER_LLAMA_SERVER ?? Bun.which("llama-server");
   if (!server) {
+    if (process.env.GGUF_TRAINER_REQUIRE_GPU === "1") {
+      throw new Error(
+        "llama-server not found, and GGUF_TRAINER_REQUIRE_GPU=1 forbids a SKIP: install llama.cpp " +
+          "or set GGUF_TRAINER_LLAMA_SERVER",
+      );
+    }
     console.log("SKIP: llama-server not found, so the GRPO end-to-end checks were skipped.");
   } else {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-grpo-e2e-"));
@@ -352,6 +358,34 @@ if (!gpu) {
         "resume writes a matching pair",
         fs.existsSync(resumedPath) && fs.existsSync(`${resumedPath}.optstate`),
       );
+      check(
+        "a continuation reads the sidecar",
+        resumed.stdout.includes(`Resumed optimizer state from ${learnPath}.optstate`),
+        resumed.stdout,
+      );
+
+      // learn.gguf has a sidecar from another run, as an SFT checkpoint would.
+      // A new run must not inherit its momentum.
+      const fresh = runCli([
+        "grpo",
+        ...common,
+        "--resume",
+        learnPath,
+        "--out",
+        path.join(dir, "fresh.gguf"),
+        "--updates",
+        "1",
+        "--samples",
+        "32",
+        "--max-rounds",
+        "25",
+      ]);
+      check(
+        "a new run (--start-step 0) cold-starts despite a sidecar beside --resume",
+        fresh.code === 0 && fresh.stdout.includes("Optimizer cold-starts") &&
+          !fresh.stdout.includes("Resumed optimizer state"),
+        fresh.stdout + fresh.stderr,
+      );
 
       const corrupted = runCli([
         "grpo",
@@ -414,6 +448,12 @@ if (!gpu) {
           "8",
           "--max-rounds",
           "1000",
+          // The learning run's rate: at the default the toy model answers the
+          // same way after one update, and its resume below has no signal left.
+          "--lr",
+          "0.0001",
+          "--aux-lr",
+          "0.0001",
         ],
         {
           cwd: root,
@@ -442,13 +482,62 @@ if (!gpu) {
         child.on("close", resolve);
       });
       clearTimeout(timer);
+      // The request lands while update 1 or a later one runs, and that update
+      // finishes first: the step comes from the run's own message.
+      const stopMatch = /Stopped on request after update (\d+)\./.exec(stopStdout);
+      const stoppedAt = stopMatch ? Number(stopMatch[1]) : null;
       check(
         "stop request saves a pair and exits 2",
-        stopCode === 2 && stopStdout.includes("[ckpt @ 1]") &&
+        stopCode === 2 && stoppedAt !== null && stopStdout.includes(`[ckpt @ ${stoppedAt}]`) &&
           stopStdout.includes("Stop requested") &&
-          stopStdout.includes("--start-step 1") && fs.existsSync(stopOut) &&
+          stopStdout.includes(`--start-step ${stoppedAt}`) && fs.existsSync(stopOut) &&
           fs.existsSync(`${stopOut}.optstate`),
         stopStderr,
+      );
+
+      // Resume the stopped run as its own message says, and train on from it.
+      const { readOptStateFile } = await import("../src/backend/muon-gpu.ts");
+      const stoppedSteps = fs.existsSync(`${stopOut}.optstate`)
+        ? (await readOptStateFile(`${stopOut}.optstate`)).adamT
+        : null;
+      const continuedOut = path.join(dir, "continued.gguf");
+      const continued = runCli([
+        "grpo",
+        ...common,
+        "--resume",
+        stopOut,
+        "--out",
+        continuedOut,
+        "--start-step",
+        String(stoppedAt),
+        "--updates",
+        String(stoppedAt! + 1),
+        "--samples",
+        "32",
+        "--max-rounds",
+        "25",
+        "--lr",
+        "0.0001",
+        "--aux-lr",
+        "0.0001",
+      ]);
+      const continuedUpdates = continued.stdout.split("\n").flatMap((line) => {
+        const parsed = parseGrpoLine(line);
+        return parsed ? [parsed.update] : [];
+      });
+      const continuedSteps = fs.existsSync(`${continuedOut}.optstate`)
+        ? (await readOptStateFile(`${continuedOut}.optstate`)).adamT
+        : null;
+      check(
+        "a stopped run resumes at its next update with its optimizer state",
+        continued.code === 0 &&
+          continued.stdout.includes(`Resumed optimizer state from ${stopOut}.optstate`) &&
+          stoppedAt !== null &&
+          continuedUpdates.join(",") === String(stoppedAt + 1) &&
+          continued.stdout.includes(`[ckpt @ ${stoppedAt + 1}]`) && fs.existsSync(continuedOut) &&
+          stoppedSteps === stoppedAt && continuedSteps === stoppedAt + 1,
+        `exit ${continued.code}, updates [${continuedUpdates}], optimizer steps ` +
+          `${stoppedSteps} -> ${continuedSteps}; ${continued.stderr}`,
       );
 
       if (process.platform !== "win32") {

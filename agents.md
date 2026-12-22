@@ -255,8 +255,9 @@ compare the row's `answer` with the last number, the last `\boxed{...}`, the who
 substring of it; `--reward path/to/file.ts:name` loads your own
 `(prompt, completion, row) => number`. Pass `--template` with the `.template.txt` that `chat-corpus`
 wrote for a chat model, or the prompt goes in as raw text. Watch the `equal` column: near 1.0, every
-group scores the same and nothing trains. The default learning rate is not measured yet
-(`docs/notes/post-training.md`).
+group scores the same and nothing trains. A new run starts with a cold optimizer, like `finetune`,
+and a resume with `--start-step` above 0 reads the sidecar. The default learning rate is not
+measured yet (`docs/notes/post-training.md`).
 
 ### Evaluate
 
@@ -513,7 +514,8 @@ repo.
   (`bun run check`) because `bun` runs a file without type-checking it. `bun run fmt:check` and
   `bun run lint` must pass too. CI runs all three on Linux, macOS and Windows. Two environment
   variables change the suite: `GGUF_TRAINER_REQUIRE_GPU=1` turns the GPU suites' no-adapter SKIP
-  into a FAIL, and `GGUF_TRAINER_BIG_IO=1` adds the file tests past 4 GiB (`docs/correctness.md`).
+  into a FAIL (and the `grpo` suite's missing-`llama-server` SKIP too, so that mode needs llama.cpp
+  installed), and `GGUF_TRAINER_BIG_IO=1` adds the file tests past 4 GiB (`docs/correctness.md`).
 - The engine stays dependency-free: two npm packages belong to data fetching and chat templating,
   and the third, `webgpu`, is imported only by `src/cli/gpu.ts`. None of them may reach
   `src/model/`, `src/arch/`, `src/train/`, `src/gguf/`, `src/tokenizer/`, `src/export/` or
