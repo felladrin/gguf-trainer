@@ -101,6 +101,7 @@ That prints the architecture, the exact `--resume` flags the checkpoint needs, a
 | `compare-corpora`             | a short run on each of two corpora, to pick one by held-out loss                                                 |
 | `pretrain`                    | train a base model, or continue one with `--resume`                                                              |
 | `finetune`                    | fine-tune on chat data, supervising only the assistant turns                                                     |
+| `rerun`                       | run a job again from its `<out>.run.json` manifest, or export the manifest to share                              |
 | `eval-loss`                   | held-out validation loss on fixed windows                                                                        |
 | `eval-choice`                 | ARC-Challenge / ARC-Easy / HellaSwag / PIQA / perplexity                                                         |
 | `generate`                    | completion or chat without llama.cpp, greedy by default with optional seeded sampling                            |
