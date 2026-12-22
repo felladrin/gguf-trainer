@@ -1,9 +1,154 @@
 // Home: what would you like to do?
 
+import type { JobState } from "../../shared/jobs.ts";
+import {
+  isReportJob,
+  latestReportJob,
+  parseReport,
+  REPORT_ARGV,
+  REPORT_COMMAND,
+  rowCells,
+  shouldAutoStart,
+} from "../../shared/machine-report.ts";
 import { recipes } from "../../shared/recipes.ts";
-import { go, recipeById, rpc, state } from "../app.ts";
-import { badge, button, el, when } from "../dom.ts";
+import { go, listen, recipeById, rpc, state } from "../app.ts";
+import { badge, button, el, note, when } from "../dom.ts";
 import { statusText } from "./run.ts";
+
+let autoStarted = false;
+let autoStartError = "";
+
+/** At first launch, measure what this machine can train; it queues behind any GPU job. */
+export async function autoStartMachineReport() {
+  if (autoStarted || !shouldAutoStart(state.runs.values(), state.info?.selftest ?? false)) return;
+  autoStarted = true;
+  try {
+    await rpc.request.startJob({ command: REPORT_COMMAND, argv: REPORT_ARGV });
+  } catch (e) {
+    autoStartError = `Could not start the measurement: ${(e as Error).message}`;
+    if (state.view.kind === "home") go(state.view);
+  }
+}
+
+const COLUMNS = [
+  ["shape", "Size"],
+  ["params", "Parameters"],
+  ["context", "Context x batch"],
+  ["rate", "Measured rate (batch 1)"],
+  ["billion", "1B tokens takes"],
+  ["memory", "Memory at that batch"],
+  ["verdict", "Verdict"],
+] as const;
+
+// What the table cannot show: bench times batch 1 only, and WebGPU does not report a
+// separate graphics card's own memory, so the verdict compares against system RAM.
+const REPORT_CAPTION = "The days column assumes the batch-1 rate for every batch. Memory is " +
+  "compared with this computer's RAM: on a separate graphics card with its own, smaller " +
+  "memory, a fit can be optimistic.";
+
+/** The report section: it follows the newest report job and redraws on its updates. */
+function machineReport(): { section: HTMLElement; dispose: () => void } {
+  const body = el("div", {});
+  const error = el("span", { className: "form-error", role: "alert", textContent: autoStartError });
+  const measure = () => {
+    const b = button("Measure this machine", () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      error.textContent = "";
+      rpc.request.startJob({ command: REPORT_COMMAND, argv: REPORT_ARGV }).catch((e) => {
+        b.disabled = false;
+        error.textContent = `Could not start the measurement: ${(e as Error).message}`;
+      });
+    });
+    return b;
+  };
+  let shown: string | null = null;
+  const refresh = async (job: JobState | null) => {
+    if (!job) {
+      body.replaceChildren(
+        el("p", {
+          className: "note",
+          textContent:
+            "Not measured yet. It trains a few steps of each size on this GPU and reports the rate, the memory and whether the size fits.",
+        }),
+        measure(),
+        error,
+      );
+      return;
+    }
+    if (job.status === "queued" || job.status === "running") {
+      body.replaceChildren(
+        el("p", {
+          className: "note",
+          textContent: job.status === "queued"
+            ? "Waiting for the GPU: another job is using it."
+            : "Measuring: a few training steps at each size.",
+        }),
+        button("Open the run", () => go({ kind: "run", id: job.id }), "link small"),
+      );
+      return;
+    }
+    if (job.status !== "succeeded") {
+      body.replaceChildren(
+        note(`The last measurement ${statusText(job)}.`, "warn"),
+        button("Open the run", () => go({ kind: "run", id: job.id }), "link small"),
+        measure(),
+        error,
+      );
+      return;
+    }
+    if (shown === job.id) return;
+    try {
+      const { lines } = await rpc.request.getRunLog({ id: job.id, tail: 1_000_000 });
+      const report = parseReport(
+        lines.filter((l) => l.stream === "out").map((l) => l.text).join("\n"),
+      );
+      shown = job.id;
+      body.replaceChildren(
+        el("p", {
+          className: "note",
+          textContent: `${report.device}, ${
+            (report.memoryBytes / 2 ** 30).toFixed(1)
+          } GiB of memory, measured ${when(job.endedAt)}.`,
+        }),
+        el(
+          "table",
+          { className: "table" },
+          el("thead", {}, el("tr", {}, ...COLUMNS.map(([, h]) => el("th", { textContent: h })))),
+          el(
+            "tbody",
+            {},
+            ...report.rows.map((r) => {
+              const c = rowCells(r);
+              return el("tr", {}, ...COLUMNS.map(([k]) => el("td", { textContent: c[k] })));
+            }),
+          ),
+        ),
+        el("p", { className: "note", textContent: REPORT_CAPTION }),
+        el("div", { className: "actions-row" }, measure(), error),
+      );
+    } catch (e) {
+      body.replaceChildren(
+        note(`The last measurement could not be read: ${(e as Error).message}`, "error"),
+        measure(),
+        error,
+      );
+    }
+  };
+  void refresh(latestReportJob(state.runs.values()));
+  const section = el(
+    "section",
+    { className: "section" },
+    el("h2", { textContent: "What this machine can train" }),
+    body,
+  );
+  const dispose = listen({
+    jobUpdate: (job) => {
+      if (isReportJob(job)) void refresh(latestReportJob(state.runs.values()));
+    },
+  });
+  return { section, dispose };
+}
 
 export async function openModelPicker() {
   const { path } = await rpc.request.pickPath({ kind: "file-in", current: "" }, {
@@ -12,7 +157,8 @@ export async function openModelPicker() {
   if (path) go({ kind: "model", path });
 }
 
-export function renderHome(main: HTMLElement) {
+export function renderHome(main: HTMLElement): () => void {
+  const report = machineReport();
   const cards = recipes().map((r) => {
     const card = el(
       "button",
@@ -74,6 +220,7 @@ export function renderHome(main: HTMLElement) {
           ),
         )
         : null,
+      report.section,
       el(
         "section",
         { className: "section" },
@@ -109,4 +256,5 @@ export function renderHome(main: HTMLElement) {
       ),
     ),
   );
+  return report.dispose;
 }
