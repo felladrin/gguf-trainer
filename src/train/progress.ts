@@ -119,11 +119,17 @@ const CKPT_RE = new RegExp(
  */
 export function progressObject(
   line: string,
-): ({ type: "step" } & StepLine) | ({ type: "ckpt" } & CkptLine) | null {
+):
+  | ({ type: "step" } & StepLine)
+  | ({ type: "ckpt" } & CkptLine)
+  | ({ type: "eval" } & EvalLine)
+  | null {
   const s = parseStepLine(line);
   if (s) return { type: "step", ...s };
   const c = parseCkptLine(line);
-  return c ? { type: "ckpt", ...c } : null;
+  if (c) return { type: "ckpt", ...c };
+  const e = parseEvalLine(line);
+  return e ? { type: "eval", ...e } : null;
 }
 
 /** The step line's fields, or null when `line` is not one. */
@@ -159,6 +165,73 @@ export function parseCkptLine(line: string): CkptLine | null {
     memMB: Number(m[8]),
     poolMB: Number(m[9]),
     stateMB: Number(m[10]),
+  };
+}
+
+/** A held-out score at a step: what `[eval @ N]` lines carry. */
+export interface EvalLine {
+  step: number;
+  /** The score of the checkpoint a resumed run starts from, before step 1. */
+  baseline: boolean;
+  loss: number;
+  windows: number;
+  seqLen: number;
+  /** `in-distribution tail 1.0%` or `held-out file`, as eval-loss prints it. */
+  kind: string;
+  seed: number;
+  /** The scored file, as the run was given it. */
+  file: string;
+  /** The token file the windows come from. */
+  data: string;
+  /** The scored region is the last `holdout` fraction of `data`. */
+  holdout: number;
+  /** Tokens in that region: eval-loss's `--json` regionTokens for the same file and holdout. */
+  regionTokens: number;
+}
+
+/**
+ * `val loss 3.4567  ppl 31.73  (64 x 512 tok, in-distribution tail 1.0%, seed 1234)  base.gguf`:
+ * eval-loss's result line, and the body of an `[eval @ N]` line.
+ */
+export function formatScore(
+  e: Pick<EvalLine, "loss" | "windows" | "seqLen" | "kind" | "seed" | "file">,
+): string {
+  return `val loss ${e.loss.toFixed(4)}  ppl ${Math.exp(e.loss).toFixed(2)}  ` +
+    `(${e.windows} x ${e.seqLen} tok, ${e.kind}, seed ${e.seed})  ${e.file}`;
+}
+
+/**
+ * eval-loss's result line, tagged with the step and followed by what a reader
+ * needs to group it with eval-loss results on the same windows: the token
+ * file, the holdout and the region's token count.
+ */
+export function formatEvalLine(e: EvalLine): string {
+  return `  [eval @ ${e.step}${e.baseline ? ", baseline" : ""}] ${formatScore(e)}  ` +
+    `data ${e.data}, holdout ${e.holdout}, region ${e.regionTokens} tok`;
+}
+
+const EVAL_RE = new RegExp(
+  String.raw`^ {2}\[eval @ (\d+)(, baseline)?\] val loss (\S+) {2}ppl \S+ {2}` +
+    String.raw`\((\d+) x (\d+) tok, (.+), seed (\d+)\) {2}(.+) {2}` +
+    String.raw`data (.+), holdout (\S+), region (\d+) tok$`,
+);
+
+/** The `[eval @ N]` line's fields, or null when `line` is not one. */
+export function parseEvalLine(line: string): EvalLine | null {
+  const m = EVAL_RE.exec(line);
+  if (!m) return null;
+  return {
+    step: Number(m[1]),
+    baseline: m[2] !== undefined,
+    loss: Number(m[3]),
+    windows: Number(m[4]),
+    seqLen: Number(m[5]),
+    kind: m[6],
+    seed: Number(m[7]),
+    file: m[8],
+    data: m[9],
+    holdout: Number(m[10]),
+    regionTokens: Number(m[11]),
   };
 }
 
