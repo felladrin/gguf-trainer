@@ -29,20 +29,34 @@ import {
   checkpointsFromFiles,
   checkpointsFromLog,
   decimate,
+  defaultSmoothing,
   flagValue,
+  leastSquares,
+  lossAxisValue,
   optimizerSidecarPath,
+  parseRunLine,
   resumeArgv,
   type Series,
   seriesFromLines,
+  smooth,
+  smoothingAlpha,
+  smoothingPosition,
   stepCheckpointPath,
   stepFromCheckpointPath,
+  stepStats,
+  stepTimes,
+  timeAnchors,
+  wsdPhases,
+  xAxis,
+  xLabel,
 } from "../app/src/shared/runs.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema as cliSchema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
 import { stepCheckpointPath as engineStepPath } from "../src/commands/pretrain.ts";
-import { formatCkptLine, formatStepLine } from "../src/train/progress.ts";
+import { formatCkptLine, formatStepLine, parseStepLine } from "../src/train/progress.ts";
 import { decideRunVerdict, type RunRecord } from "../src/train/run-record.ts";
+import { wsdSchedule } from "../src/train/schedule.ts";
 
 const RECORD: RunRecord = {
   mode: "pretrain",
@@ -445,6 +459,170 @@ console.log("\n=== the chart and the checkpoints ===");
   check("the points stay in step order", picked.every((v, i) => i === 0 || v > picked[i - 1]));
   check("a short run is drawn whole", same(decimate(s, 10, 15, 800), [10, 11, 12, 13, 14]));
 }
+
+console.log("\n=== loss chart controls ===");
+{
+  const losses = [4, 2, 3, 1];
+  check("smoothing position 0 is off", smoothingAlpha(0) === null);
+  check(
+    "a smoothing position round-trips through its factor",
+    [1, 17, 50, 77, 100].every((p) => smoothingPosition(smoothingAlpha(p)!) === p),
+  );
+  check(
+    "the slider starts at the run-length default factor",
+    [30, 1000, 100_000].every((n) =>
+      Math.abs(smoothingAlpha(smoothingPosition(defaultSmoothing(n)))! - defaultSmoothing(n)) <
+        defaultSmoothing(n) * 0.05
+    ),
+  );
+  check(
+    "smooth with the default factor matches smooth with no factor",
+    same(smooth(losses), smooth(losses, defaultSmoothing(losses.length))),
+  );
+  check(
+    "the log axis takes log10 of the loss and has no value for a loss at or below zero",
+    lossAxisValue(100, true) === 2 && lossAxisValue(3, false) === 3 &&
+      Number.isNaN(lossAxisValue(0, true)) && Number.isNaN(lossAxisValue(-1, true)),
+  );
+
+  const fit = leastSquares([0, 1, 2, 3], [1, 3, 5, 7]);
+  check(
+    "the trendline is the least-squares line",
+    fit !== null && Math.abs(fit.slope - 2) < 1e-12 && Math.abs(fit.intercept - 1) < 1e-12,
+    JSON.stringify(fit),
+  );
+  const noisy = leastSquares([0, 1, 2, 3], [1, 2, 1, 2]);
+  check(
+    "a noisy fit minimizes the squared error (slope 0.2, intercept 1.2)",
+    noisy !== null && Math.abs(noisy.slope - 0.2) < 1e-12 &&
+      Math.abs(noisy.intercept - 1.2) < 1e-12,
+    JSON.stringify(noisy),
+  );
+  check(
+    "no fit for fewer than two distinct x values, and non-finite points are skipped",
+    leastSquares([1], [2]) === null && leastSquares([1, 1], [2, 3]) === null &&
+      leastSquares([0, 1, 2], [1, Number.NaN, 5])?.slope === 2,
+  );
+
+  const runLine = "Run: 20000 x 8 x 2048 = 328M tokens (2.5 epochs of 131M), eos=2";
+  const run = parseRunLine(runLine);
+  check(
+    "the CLI's Run line gives steps, batch, seq-len and epochs",
+    same(run, { steps: 20000, batch: 8, seqLen: 2048, epochs: 2.5 }),
+    JSON.stringify(run),
+  );
+  check(
+    "a resumed run's Run line parses the same",
+    same(parseRunLine(`${runLine}, resuming @ step 4000`), run) &&
+      parseRunLine("Device:") === null,
+  );
+  const tokens = xAxis("tokens", run, []);
+  const epochs = xAxis("epochs", run, []);
+  check(
+    "tokens seen are step x batch x seq-len, and epochs scale with the stated epoch count",
+    typeof tokens === "function" && tokens(4000) === 4000 * 8 * 2048 &&
+      typeof epochs === "function" && epochs(4000) === 0.5 && epochs(20000) === 2.5,
+  );
+  const stepsAxis = xAxis("steps", null, []);
+  check(
+    "steps need nothing; tokens and epochs need the Run line, and say so",
+    typeof stepsAxis === "function" && stepsAxis(7) === 7 &&
+      typeof xAxis("tokens", null, []) === "string" &&
+      typeof xAxis("epochs", null, []) === "string",
+  );
+
+  const times = stepTimes([{ step: 0, at: 1000 }, { step: 100, at: 61_000 }, {
+    step: 200,
+    at: 81_000,
+  }]);
+  check(
+    "wall clock interpolates between checkpoint times, in seconds since the first",
+    times !== null && times(0) === 0 && times(50) === 30 && times(150) === 70 && times(200) === 80,
+  );
+  check(
+    "after the last time it continues at the last segment's rate",
+    times !== null && times(300) === 100,
+  );
+  check("one time is not enough for a clock axis", stepTimes([{ step: 0, at: 5 }]) === null);
+  check(
+    "the time axis is unavailable without two times, and says so",
+    typeof xAxis("time", run, [{ step: 0, at: 5 }]) === "string",
+  );
+  const job = {
+    argv: ["--steps", "300", "--start-step", "100"],
+    startedAt: 1000,
+    endedAt: 9000,
+    lastStep: { step: 250 },
+    checkpoints: [{ step: 200, at: 5000 }],
+  };
+  check(
+    "anchors are the start at --start-step, each checkpoint, and the end at the last step",
+    same(timeAnchors(job), [{ step: 100, at: 1000 }, { step: 200, at: 5000 }, {
+      step: 250,
+      at: 9000,
+    }]),
+    JSON.stringify(timeAnchors(job)),
+  );
+  check(
+    "a running run's anchors end at its last checkpoint: its last step has no known time",
+    same(timeAnchors({ ...job, endedAt: null }).at(-1), { step: 200, at: 5000 }),
+  );
+
+  // The engine's schedule, built with pretrain's own options. The source check
+  // keeps this copy honest: if pretrain changes them, this fails.
+  const ENGINE_OPTIONS = [
+    "warmupSteps: Math.max(1, Math.round(steps * 0.1)),",
+    "stableSteps: Math.max(0, steps - Math.round(steps * 0.1) - Math.round(steps * 0.2)),",
+    "cooldownSteps: Math.max(1, Math.round(steps * 0.2)),",
+    "minScale: 0.1,",
+  ];
+  const pretrainSource = readFileSync(
+    new URL("../src/commands/pretrain.ts", import.meta.url),
+    "utf8",
+  );
+  check(
+    "pretrain still builds its schedule with the options mirrored here",
+    pretrainSource.includes(
+      `wsdSchedule({\n${ENGINE_OPTIONS.map((o) => `    ${o}\n`).join("")}  });`,
+    ),
+  );
+  for (const steps of [1, 2, 3, 4, 10, 30, 999, 20000]) {
+    const lr = wsdSchedule({
+      warmupSteps: Math.max(1, Math.round(steps * 0.1)),
+      stableSteps: Math.max(0, steps - Math.round(steps * 0.1) - Math.round(steps * 0.2)),
+      cooldownSteps: Math.max(1, Math.round(steps * 0.2)),
+      minScale: 0.1,
+    });
+    const { warmupEnd, cooldownStart } = wsdPhases(steps);
+    check(
+      `phase markers at ${steps} steps: warmup ends where the lr first holds, cooldown starts where it first drops`,
+      lr(warmupEnd - 1) === 1 && (warmupEnd < 2 || lr(warmupEnd - 2) < 1) &&
+        lr(cooldownStart - 1) === 1 && lr(cooldownStart) < 1,
+      `${warmupEnd} ${cooldownStart}`,
+    );
+  }
+  check(
+    "x labels read in each unit",
+    same(
+      [
+        xLabel("steps", 950),
+        xLabel("steps", 20000),
+        xLabel("tokens", 2.5e6),
+        xLabel("tokens", 1.5e9),
+        xLabel("epochs", 0.25),
+        xLabel("time", 45),
+        xLabel("time", 90),
+        xLabel("time", 4800),
+        xLabel("time", 7200),
+      ],
+      ["950", "20k", "2.5M", "1.5B", "0.25", "45s", "1m 30s", "1h 20m", "2h"],
+    ),
+  );
+  check(
+    "the markers sit at 10% and 80% of --steps",
+    same(wsdPhases(20000), { warmupEnd: 2000, cooldownStart: 16000 }),
+  );
+}
 {
   const mem = { pool: 1e6, state: 1e6, total: 2e6 };
   const lines = [
@@ -684,6 +862,45 @@ console.log("\n=== the chart and the checkpoints ===");
       [30, true, true],
     ]),
     JSON.stringify(donePlain),
+  );
+}
+
+console.log("\n=== the run page's step stats ===");
+{
+  const mem = { pool: 6_000_000, state: 2_400_000, total: 8_400_000 };
+  const old = parseStepLine(formatStepLine(120, 3.25, 0.25, 480, 3600))!;
+  const now = parseStepLine(
+    formatStepLine(120, 3.25, 0.25, 480, 3600, { tokPerSec: 4096, gradNorm: 0.8123, mem }),
+  )!;
+  const off = parseStepLine(
+    formatStepLine(120, 3.25, 0.25, 480, 3600, { tokPerSec: 4096, gradNorm: null, mem }),
+  )!;
+  check(
+    "a line from before #147 shows step, loss, rate and time left only",
+    same(stepStats(old, 1000), [
+      ["step", "120 of 1000"],
+      ["loss", "3.2500"],
+      ["rate", "0.250 steps/s"],
+      ["time left", "0:01:00:00"],
+    ]),
+    JSON.stringify(stepStats(old, 1000)),
+  );
+  check(
+    "a line with the run fields adds tokens/s, the aux grad norm and GPU memory",
+    same(stepStats(now, null).slice(3), [
+      ["time left", "0:01:00:00"],
+      ["tokens/s", "4,096"],
+      ["aux grad norm", "0.8123"],
+      ["GPU memory", "8 MB"],
+    ]) && same(stepStats(now, null)[0], ["step", "120"]),
+    JSON.stringify(stepStats(now, null)),
+  );
+  check(
+    "with the clip off the grad norm says so instead of a number",
+    same(stepStats(off, null).find(([k]) => k === "aux grad norm"), [
+      "aux grad norm",
+      "not computed (clip off)",
+    ]),
   );
 }
 
