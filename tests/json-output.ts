@@ -86,6 +86,7 @@ const TOKENIZE_SHAPE = {
 
 const EVAL_LOSS_SHAPE = {
   model: "string",
+  step: "number",
   data: "string",
   windows: "number",
   seqLen: "number",
@@ -101,6 +102,7 @@ const EVAL_LOSS_SHAPE = {
 
 const EVAL_CHOICE_SHAPE = {
   model: "string",
+  step: "number",
   task: "string",
   shots: "number",
   limit: "number",
@@ -194,6 +196,7 @@ try {
   const { evalChoiceResult } = await import("../src/commands/eval-choice.ts");
   const choice = evalChoiceResult({
     model: "m.gguf",
+    step: 40,
     task: "piqa",
     shots: 0,
     limit: 4,
@@ -279,6 +282,11 @@ try {
             ) < 1e-9,
       );
       check("eval-loss --json: progress moved to stderr", ejson.err.includes("fit vocab"));
+      check(
+        "eval-loss --json: step is the checkpoint's recorded step",
+        edoc.step === 2,
+        String(edoc.step),
+      );
     }
   }
 } finally {

@@ -806,6 +806,10 @@ details.more > .fields {
   border-top: 2px dashed var(--ok);
 }
 
+.link.best {
+  font-weight: 600;
+}
+
 .table {
   width: 100%;
   border-collapse: collapse;

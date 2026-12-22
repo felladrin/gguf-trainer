@@ -166,6 +166,54 @@ try {
     runner.shutdown();
   }
 
+  console.log("an eval run's recorded --json result is read back for the comparison");
+  {
+    const { runner, spawned, job } = fakeRunner("scores");
+    const doc = {
+      model: "m.gguf",
+      step: 20,
+      data: "h.tokens",
+      windows: 4,
+      seqLen: 32,
+      holdout: 1,
+      seed: 1234,
+      lossChunk: 0,
+      region: "file",
+      scoredTokens: 900,
+      losses: [3, 3],
+      loss: 3,
+      perplexity: Math.exp(3),
+    };
+    const a = await runner.start("eval-loss", [
+      "--model",
+      "m.gguf",
+      "--data",
+      "h.tokens",
+      "--json",
+    ]);
+    spawned[0].printErr("model: m.gguf (prose, on stderr under --json)");
+    for (const line of JSON.stringify(doc, null, 2).split("\n")) spawned[0].print(line);
+    spawned[0].exit(0);
+    await settle(() => job(a.id).status === "succeeded");
+    const b = await runner.start("eval-loss", ["--model", "m.gguf", "--data", "h.tokens"]);
+    await settle(() => spawned.length === 2);
+    spawned[1].print("mean loss 3.0000");
+    spawned[1].exit(0);
+    await settle(() => job(b.id).status === "succeeded");
+    const scores = runner.scores();
+    const read = scores.find((s) => s.ok);
+    check(
+      "the --json run reads, from stdout only",
+      scores.length === 2 && read?.ok === true && read.score.value === 3 && read.score.step === 20,
+      JSON.stringify(scores),
+    );
+    check(
+      "the run without --json is listed with its reason",
+      scores.some((s) => !s.ok && s.jobId === b.id && /--json/.test(s.reason)),
+    );
+    runner.shutdown();
+  }
+
   console.log("cancel: the stop file, then SIGTERM after the grace period, then SIGKILL");
   {
     const { runner, runsDir, spawned, advance, job } = fakeRunner("cancel");

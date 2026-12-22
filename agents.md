@@ -287,12 +287,15 @@ number.
 With `--json`, each prints one document. `tests/json-output.ts` snapshots the shapes, so a change
 to a field fails there first:
 
-- `eval-loss`: `model`, `data`, `windows`, `seqLen`, `holdout`, `seed`, `lossChunk`, `region`
-  (`file` for `--holdout 1`, `tail` otherwise), `scoredTokens`, `losses` (one per window), `loss`
-  (their mean) and `perplexity`.
-- `eval-choice`: `model`, `task`, `shots`, `limit`, `chance`, `items`, `correct`, `correctNorm`,
-  `acc`, `accNorm` and `seconds`. `chance`, `acc` and `accNorm` are fractions; the text prints
-  percent.
+- `eval-loss`: `model`, `step`, `data`, `windows`, `seqLen`, `holdout`, `seed`, `lossChunk`,
+  `region` (`file` for `--holdout 1`, `tail` otherwise), `scoredTokens`, `losses` (one per window),
+  `loss` (their mean) and `perplexity`.
+- `eval-choice`: `model`, `step`, `task`, `shots`, `limit`, `chance`, `items`, `correct`,
+  `correctNorm`, `acc`, `accNorm` and `seconds`. `chance`, `acc` and `accNorm` are fractions; the
+  text prints percent.
+- `step` in both is the step the checkpoint recorded (`gguf_trainer.run.step`), or `null` for a
+  file without a run record. `--out` is overwritten at every checkpoint, so the path alone does not
+  say which one was scored.
 - `tokenize`: `tokensPath`, `tokenizerPath`, `tokenizerSource`, `bytesPerToken`, `parts` (each with
   `path`, `chars`, `docs` and `tokens`), `tokenCount`, `chars`, `docs` and `seconds`.
 
@@ -370,6 +373,12 @@ Its Chat page keeps the conversation per model session and sends the full turn l
 conversation to a run input file and passes its path, so a long session does not exceed argv limits.
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
+
+Its Compare evals page reads the `--json` result every finished `eval-loss` and `eval-choice` run
+recorded (`app/src/shared/compare.ts`); it never runs an eval. One row per checkpoint file and step,
+one column per eval set: the same data, holdout, windows, length, seed and scored tokens, or the
+same task, shots, limit and items. A score from other settings gets its own column, never a shared
+one. A run without `--json` is listed with that reason, and the Evaluate guide passes `--json`.
 
 ## Architectures
 

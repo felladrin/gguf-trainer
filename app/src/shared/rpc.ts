@@ -4,6 +4,7 @@
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
 import type { RecipeState } from "./recipes.ts";
+import type { ScoreRead } from "./compare.ts";
 import type { Checkpoint, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
 
@@ -54,6 +55,8 @@ export type AppRPC = {
         params: { id: string };
         response: { series: Series; checkpoints: (Checkpoint & { at: number | null })[] };
       };
+      /** Every eval run's recorded result, for the comparison. */
+      listScores: { params: {}; response: ScoreRead[] };
       /** Delete a checkpoint GGUF and its .optstate sidecar. */
       deleteCheckpoint: {
         params: { id: string; path: string };

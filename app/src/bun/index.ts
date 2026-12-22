@@ -126,6 +126,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       listRuns: async () => (await runner).list(),
       getRunLog: async ({ id, tail }) => (await runner).log(id, tail),
       getRunSeries: async ({ id }) => (await runner).series(id),
+      listScores: async () => (await runner).scores(),
       deleteCheckpoint: async ({ id, path }) => (await runner).deleteCheckpoint(id, path),
       runQuick: async ({ args }) => {
         const s = await schema;

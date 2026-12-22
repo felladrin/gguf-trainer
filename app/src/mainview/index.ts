@@ -16,6 +16,7 @@ import {
 import { $, badge, button, el } from "./dom.ts";
 import { renderChat } from "./views/chat.ts";
 import { renderCommand } from "./views/command.ts";
+import { renderCompare } from "./views/compare.ts";
 import { openModelPicker, renderHome } from "./views/home.ts";
 import { renderModel } from "./views/model.ts";
 import { renderNewRecipe, renderRecipe } from "./views/recipe.ts";
@@ -31,6 +32,8 @@ setRenderer((v: View, main) => {
       return renderRecipe(v.id, main);
     case "run":
       return renderRun(v.id, main);
+    case "compare":
+      return renderCompare(main);
     case "command":
       return renderCommand(v.name, v.values, main);
     case "model":
@@ -71,6 +74,7 @@ function renderSidebar() {
   $("top-nav").replaceChildren(
     navItem("Home", v.kind === "home", () => go({ kind: "home" })),
     navItem("Open a model…", v.kind === "model", () => void openModelPicker()),
+    navItem("Compare evals", v.kind === "compare", () => go({ kind: "compare" })),
   );
 
   $("running").replaceChildren(
