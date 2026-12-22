@@ -41,11 +41,16 @@ import {
   srcAttnOut,
   srcAttnProbs,
   srcCeBwd,
+  srcCeBwdWeighted,
   srcCeChunkGrad,
+  srcCeChunkGradWeighted,
   srcCeChunkStats,
   srcCeFwd,
+  srcCeLogProbs,
+  srcCeLogProbsFromStats,
   srcCeLossFromStats,
   srcCeReduce,
+  srcCeReduceWeighted,
   srcElementwise,
   srcEmbeddingBwd,
   srcEmbeddingFwd,
@@ -148,10 +153,15 @@ check(
 );
 check("srcCeFwd", srcCeFwd(2048, 32768));
 check("srcCeBwd", srcCeBwd(2048, 32768));
+check("srcCeBwdWeighted", srcCeBwdWeighted(2048, 32768));
 check("srcCeReduce", srcCeReduce(2048));
+check("srcCeReduceWeighted", srcCeReduceWeighted(2048));
 check("srcCeChunkStats", srcCeChunkStats(2048, 8192, 8192));
 check("srcCeLossFromStats", srcCeLossFromStats(2048));
+check("srcCeLogProbs", srcCeLogProbs(2048, 32768));
+check("srcCeLogProbsFromStats", srcCeLogProbsFromStats(2048));
 check("srcCeChunkGrad", srcCeChunkGrad(2048, 8192, 8192));
+check("srcCeChunkGradWeighted", srcCeChunkGradWeighted(2048, 8192, 8192));
 check("srcSoftCeFwd", srcSoftCeFwd(2048, 32768, 16));
 check("srcSoftCeBwdP", srcSoftCeBwdP(2048, 32768, 16));
 check("srcSoftCeBwdQ", srcSoftCeBwdQ(2048, 32768, 16));

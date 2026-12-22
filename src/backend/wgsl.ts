@@ -1022,6 +1022,21 @@ fn main() {
 }`;
 }
 
+/** Sum of weight_t * nll_t for the policy loss, without a mean denominator. */
+export function srcCeReduceWeighted(T: number): string {
+  return `
+${bindF32(0, "LT", "read")}
+${bindF32(1, "W", "read")}
+${bindF32(2, "LOSS", "read_write")}
+const T: u32 = ${T}u;
+@compute @workgroup_size(1)
+fn main() {
+  var a = 0.0;
+  for (var t = 0u; t < T; t++) { a = a + LT[t] * W[t]; }
+  LOSS[0] = a;
+}`;
+}
+
 /**
  * Soft-target (sparse teacher) forward: per-row softmax, then the k-term
  * cross-entropy -Σ_j q·log p. Also stashes each row's teacher mass S = Σ_j q,
@@ -1159,6 +1174,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }`;
 }
 
+/** Weighted dense backward: dL/dlogit_t = loss_seed * W_t * (p_t - onehot_t). */
+export function srcCeBwdWeighted(T: number, V: number): string {
+  return `
+${bindF32(0, "PROBS", "read")}
+${bindU32(1, "TGT")}
+${bindF32(2, "LG", "read")}
+${bindF32(3, "W", "read")}
+${bindF32(4, "DLOG", "read_write")}
+${bindF32(5, "INV", "read")}
+const N: u32 = ${T * V}u; const T: u32 = ${T}u; const V: u32 = ${V}u;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.y * ${grid2D(T * V).roww}u + gid.x;
+  if (i >= N) { return; }
+  let t = i / V;
+  let tgt = TGT[t];
+  if (tgt == 0xffffffffu) { return; }                  // ignore-index: no gradient
+  let v = i % V;
+  var ind = 0.0;
+  if (v == tgt) { ind = 1.0; }
+  DLOG[i] = DLOG[i] + LG[0] * W[t] * (PROBS[i] * INV[t] - ind);
+}`;
+}
+
 // ---------------------------------------------------------------------------
 // Chunked fused cross-entropy. The dense path materializes three [T, vocab]
 // buffers (the readout's data and grad, plus `probs`), which is what caps
@@ -1239,6 +1278,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }`;
 }
 
+/** Per-row log p_t from the streamed softmax statistics; ignored rows are zero. */
+export function srcCeLogProbsFromStats(T: number): string {
+  return `
+${bindF32(0, "MX", "read")}
+${bindF32(1, "SUM", "read")}
+${bindF32(2, "TL", "read")}
+${bindU32(3, "TGT")}
+${bindF32(4, "LP", "read_write")}
+const T: u32 = ${T}u;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let t = gid.x;
+  if (t >= T) { return; }
+  if (TGT[t] == 0xffffffffu) { LP[t] = 0.0; return; }
+  LP[t] = -(log(SUM[t]) + MX[t] - TL[t]);
+}`;
+}
+
 /**
  * dLogits for one chunk, written OVER the recomputed chunk in place: the chunk
  * buffer is scratch that the caller re-fills from the readout matmul on the way
@@ -1270,5 +1327,70 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var ind = 0.0;
   if (VOFF + (i % VC) == tgt) { ind = 1.0; }
   CH[i] = (LG[0] / DIV[0]) * (exp(CH[i] - MX[t]) / SUM[t] - ind);
+}`;
+}
+
+/** Weighted chunk backward, writing the scaled gradient over the chunk scratch. */
+export function srcCeChunkGradWeighted(T: number, Vc: number, voff: number): string {
+  const n = T * Vc;
+  const g = grid2D(n);
+  return `
+${bindF32(0, "CH", "read_write")}
+${bindU32(1, "TGT")}
+${bindF32(2, "MX", "read")}
+${bindF32(3, "SUM", "read")}
+${bindF32(4, "LG", "read")}
+${bindF32(5, "W", "read")}
+const N: u32 = ${n}u; const VC: u32 = ${Vc}u; const VOFF: u32 = ${voff}u;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.y * ${g.roww}u + gid.x;
+  if (i >= N) { return; }
+  let t = i / VC;
+  let tgt = TGT[t];
+  if (tgt == 0xffffffffu) { CH[i] = 0.0; return; }
+  var ind = 0.0;
+  if (VOFF + (i % VC) == tgt) { ind = 1.0; }
+  CH[i] = LG[0] * W[t] * (exp(CH[i] - MX[t]) / SUM[t] - ind);
+}`;
+}
+
+/** Dense per-row log probabilities, one workgroup per row, no backward scratch. */
+export function srcCeLogProbs(T: number, V: number): string {
+  const g = gridRows(T);
+  return `
+${bindF32(0, "LOG", "read")}
+${bindU32(1, "TGT")}
+${bindF32(2, "LP", "read_write")}
+const T: u32 = ${T}u; const V: u32 = ${V}u; const GX: u32 = ${g.x}u;
+var<workgroup> red: array<f32, ${CE_WG}>;
+@compute @workgroup_size(${CE_WG})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let t = wg.y * GX + wg.x;
+  if (t >= T) { return; }
+  let base = t * V;
+  var mx = -3.0e38;
+  for (var v = li; v < V; v += ${CE_WG}u) { mx = max(mx, LOG[base + v]); }
+  red[li] = mx;
+  workgroupBarrier();
+  for (var stride = ${CE_WG / 2}u; stride > 0u; stride = stride >> 1u) {
+    if (li < stride) { red[li] = max(red[li], red[li + stride]); }
+    workgroupBarrier();
+  }
+  let m = red[0];
+  workgroupBarrier();
+  var sum = 0.0;
+  for (var v = li; v < V; v += ${CE_WG}u) { sum = sum + exp(LOG[base + v] - m); }
+  red[li] = sum;
+  workgroupBarrier();
+  for (var stride = ${CE_WG / 2}u; stride > 0u; stride = stride >> 1u) {
+    if (li < stride) { red[li] = red[li] + red[li + stride]; }
+    workgroupBarrier();
+  }
+  if (li == 0u) {
+    let tgt = TGT[t];
+    if (tgt == 0xffffffffu) { LP[t] = 0.0; }
+    else { LP[t] = -(log(red[0]) - (LOG[base + tgt] - m)); }
+  }
 }`;
 }
