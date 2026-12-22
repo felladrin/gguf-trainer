@@ -17,7 +17,7 @@
 
 import { readGGUFFile, writeGGUFFile } from "../gguf/gguf.ts";
 import { copyFileSync, existsSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { withTrailingSep } from "../io.ts";
 import { modelFromGGUF } from "../export/load-gguf.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
@@ -33,6 +33,11 @@ async function run(v: Values) {
   const inPath = v.str("model");
   const name = v.str("name");
   const outDir = withTrailingSep(v.opt("out-dir") ?? dirname(inPath));
+  // Only a folder the user named: the default is the model's own folder, and a
+  // missing one there is a wrong --model, which the read below reports as such.
+  if (v.has("out-dir") && !existsSync(outDir)) {
+    throw new UsageError(`the folder of --out-dir does not exist: ${resolve(outDir)}`);
+  }
   const quants = parseQuantList(v.str("quants"));
   // Checked before any export work, so a release that cannot be made resumable
   // stops here rather than after minutes of quantizing.

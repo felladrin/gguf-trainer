@@ -25,9 +25,9 @@
 
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
-import { renameSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, renameSync } from "node:fs";
 import { access, constants } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { fileSize, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import { sharedPath } from "../train/manifest.ts";
 import {
@@ -106,6 +106,8 @@ async function tokenize(v: Values) {
   for (const p of inPaths) {
     await access(p, constants.R_OK).catch(unreadable(`cannot read --text ${p}`));
   }
+  const outDir = dirname(resolve(outPrefix));
+  if (!existsSync(outDir)) fail(`the folder of --out does not exist: ${outDir}`);
   // Read the parts' cards and hash the parts first, so a broken card, or one
   // describing a part that has since changed, stops the run before any encoding.
   const inputs: { path: string; bytes: number; sha256: string; card: TextCard | null }[] = [];

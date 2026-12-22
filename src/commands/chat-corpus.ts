@@ -39,7 +39,8 @@ import {
 import { renderTranscript, transcriptLossMask } from "../data/transcript.ts";
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
-import { renameSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import {
   diskTokenSource,
   openTokenFile,
@@ -96,6 +97,10 @@ async function run(v: Values) {
   const outPrefix = v.str("out");
   const dataset = v.str("data");
   const tokenizerPath = v.str("tokenizer");
+  // Before the dataset is read: a download can take minutes, and the first write
+  // would only then fail with a raw ENOENT.
+  const outDir = dirname(resolve(outPrefix));
+  if (!existsSync(outDir)) die(`the folder of --out does not exist: ${outDir}`);
 
   // --- 1. The base model's vocab, reused verbatim -----------------------------
 
