@@ -518,6 +518,11 @@ export class MuonGpu {
     this.aux.recordStep();
   }
 
+  /** The aux group's pre-clip grad norm at the last step: see AdamWGpu.gradNorm. */
+  auxGradNorm(): Promise<number | null> {
+    return this.aux.gradNorm();
+  }
+
   /** Copy device-resident Muon + aux weights back to host (sampling/export). */
   async syncWeightsToHost(): Promise<void> {
     await this.gpu.sync([...this.muonParams, ...this.auxParams]);
