@@ -298,6 +298,15 @@ that trained for different numbers of epochs: whatever you hold out from the sho
 training data for the longer one. `eval-loss --holdout 1` wants a separate `.tokens` file;
 its default 1% tail is corpus the run has already seen.
 
+To choose between two candidate corpora before a long run, `compare-corpora --a a.tokens --b
+b.tokens --eval held.tokens --tokens 2000000 --out-dir ab` trains the Tiny shape on each through
+`pretrain` with the same flags except `--data` and `--out`, then scores every kept checkpoint of
+both on the same windows of `--eval`, exactly as `eval-loss --holdout 1` would. All three files need
+`.id` stamps from one tokenizer, checked before the first run. `--tokens` is capped at 10M per
+candidate: about 6 minutes each at 27.6k tok/s on an AMD rdna-3 adapter (radv) with a 298-token vocab (a large
+vocab is slower, unmeasured). It prints both curves and which is lower at the cap, and writes
+`compare.json`. `--out-dir` must not hold an earlier comparison.
+
 Never pick between checkpoints on the training loss. A longer SFT run reached a lower training loss
 and was the worse model on every other axis, benchmarks included (`docs/evaluation.md`,
 "Picking a checkpoint").
