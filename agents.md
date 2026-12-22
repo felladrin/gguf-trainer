@@ -60,7 +60,11 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   `{"type":"ckpt",...}` object per progress line (the fields `parseStepLine` and `parseCkptLine`
   return), then one `{"type":"result",...}` with `mode`, `out`, `step`, `bytes`, `optstateBytes`
   (null for LoRA and `--grad-rank`), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
-  lines included, goes to stderr. A stop request writes no result.
+  lines included, goes to stderr. A stop request writes no result. A run
+  with `--resume` first prints `[eval @ N, baseline]`: the resumed file's held-out loss on
+  `eval-loss`'s windows (64, seed 1234, last 1% of `--data`) at the run's `--seq-len`, so
+  `eval-loss --seq-len <same>` on the output is its "after". When the file cannot be scored, the
+  run prints `Baseline: cannot score` and trains anyway. With `--json` the baseline is a `{"type":"eval",...}` object with the fields `parseEvalLine` returns.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the

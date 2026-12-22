@@ -31,6 +31,14 @@ import {
   writeGGUFFile,
 } from "../gguf/gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
+import {
+  HELD_OUT_DEFAULTS,
+  heldOutFrom,
+  heldOutStarts,
+  holdoutKind,
+  mean,
+  scoreWindows,
+} from "../eval/held-out.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
@@ -39,6 +47,7 @@ import { GradRankGpu } from "../backend/gradrank-gpu.ts";
 import { acquireRunLock, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
   formatCkptLine,
+  formatEvalLine,
   formatMem,
   formatStepLine,
   progressObject,
@@ -189,6 +198,52 @@ export async function probeGpuLosses(
     return { gpuLoss: l.data[0], fusedLoss: f ? f.data[0] : null };
   } finally {
     gpu.uninstall();
+  }
+}
+
+/**
+ * Issue #146: score the checkpoint a resumed run starts from before step 1, on
+ * eval-loss's fixed windows from the tail of the run's data, at the run's
+ * seq-len, so `eval-loss --seq-len <same>` on the run's output is its "after".
+ * A baseline is an anchor, not a gate: when it cannot be scored the run says
+ * why and trains anyway. After the trust gate, so the gradients are already
+ * kept on the device and a forward-only sync stages none of them back.
+ */
+async function printBaseline(
+  gpu: WebGPUBackend,
+  model: LanguageModel,
+  src: TokenSource,
+  data: string,
+  file: string,
+  step: number,
+  seqLen: number,
+  lossChunk: number,
+): Promise<void> {
+  const w = { ...HELD_OUT_DEFAULTS, seqLen };
+  const starts = heldOutStarts(src.length, w);
+  try {
+    if (typeof starts === "string") throw new Error(starts);
+    gpu.install();
+    let loss: number;
+    try {
+      loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
+    } finally {
+      gpu.uninstall();
+    }
+    console.log(formatEvalLine({
+      step,
+      baseline: true,
+      loss,
+      ...w,
+      kind: holdoutKind(w.holdout),
+      file,
+      data,
+      regionTokens: src.length - heldOutFrom(src.length, w.holdout),
+    }));
+  } catch (e) {
+    console.log(
+      `Baseline: cannot score ${basename(file)} (${(e as Error).message}); training goes on`,
+    );
   }
 }
 
@@ -797,6 +852,13 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       })`,
     );
     if (fdrift > 1e-3 + 1e-3 * Math.abs(gpuLoss)) die("chunked/dense loss probe failed");
+  }
+
+  if (resumePath) {
+    // The file's own step, as eval-loss --json reports it, so a later eval of
+    // the same file lands beside this score; --start-step without a record.
+    const fileStep = recorded?.step ?? startStep;
+    await printBaseline(gpu, model, src, srcPath, resumePath, fileStep, seqLen, lossChunk);
   }
 
   const groups = lora ? lora.groups : model.paramGroups();
