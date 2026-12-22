@@ -32,11 +32,12 @@ import { renameSync } from "node:fs";
 import { access, constants } from "node:fs/promises";
 import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
+  cutHoldout,
   diskTokenSource,
   dropHoldout,
   holdoutPath,
+  type HoldoutSplit,
   openTokenFile,
-  splitHoldout,
   stampTokenFile,
   tokenBytes,
   tokenIdPath,
@@ -148,11 +149,15 @@ async function tokenize(v: Values) {
   //    chat-corpus: a run that fails leaves the previous outputs as they were.
   const tokensPath = `${outPrefix}.tokens`;
   const partPath = `${tokensPath}.part`;
+  // The held-out tail is cut from the .part file into its own .part, so both
+  // files arrive together after the checks, or neither does.
+  const heldPartPath = `${holdoutPath(tokensPath)}.part`;
   const out = await openTokenFile(partPath, bpt);
   let totalTokens = 0, totalChars = 0, totalDocs = 0;
   const parts: { path: string; chars: number; docs: number; tokens: number }[] = [];
   const probes: { offset: number; ids: number[] }[] = [];
   let verified = false;
+  let split: HoldoutSplit | null = null;
   try {
     try {
       for (let p = 0; p < inPaths.length; p++) {
@@ -202,15 +207,22 @@ async function tokenize(v: Values) {
     if (tokenizerSource !== tokenizerPath) {
       await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
     }
+    if (holdout > 0) {
+      split = await cutHoldout(partPath, heldPartPath, holdout, tok.vocabSize, tok.eosId);
+    }
     verified = true;
   } finally {
-    if (!verified) await removeIfPresent(partPath);
+    if (!verified) {
+      await removeIfPresent(partPath);
+      await removeIfPresent(heldPartPath);
+    }
   }
   // The old stamp goes before the new file arrives: a stamp never describes a
-  // file it did not see. So does a held-out file from an earlier split, which
-  // would overlap the new stream; a split below writes a fresh one.
+  // file it did not see. An earlier held-out file goes too: unsplit, the new
+  // stream would overlap it, and a split brings its own.
   await removeIfPresent(tokenIdPath(tokensPath));
   await dropHoldout(tokensPath);
+  if (split) renameSync(heldPartPath, holdoutPath(tokensPath));
   renameSync(partPath, tokensPath);
   console.log(
     `\nWrote ${tokensPath} (${bpt} B/token, ${((totalTokens * bpt) / 1e6).toFixed(1)} MB, ` +
@@ -218,11 +230,9 @@ async function tokenize(v: Values) {
   );
   // After the self-check, not before it. A file that fails the round trip must
   // not ship with a valid identity beside it, or the next `pretrain` accepts it.
-  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
-  const split = holdout > 0
-    ? await splitHoldout(tokensPath, holdout, tok.export(), tok.vocabSize, tok.eosId)
-    : null;
+  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt, split ? "train" : undefined);
   if (split) {
+    await stampTokenFile(holdoutPath(tokensPath), tok.export(), tok.vocabSize, bpt, "holdout");
     console.log(
       `Split: train part ${split.train} tokens -> ${tokensPath}\n` +
         `Split: held-out tail ${split.holdout} tokens ` +

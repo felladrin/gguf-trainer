@@ -489,11 +489,32 @@ export async function splitHoldout(
   eosId: number,
   chunk: number = SCAN_CHUNK,
 ): Promise<HoldoutSplit> {
+  const bpt = tokenBytes(vocabSize);
+  const heldPath = holdoutPath(tokensPath);
+  await removeIfPresent(tokenIdPath(tokensPath));
+  const split = await cutHoldout(tokensPath, heldPath, percent, vocabSize, eosId, chunk);
+  await stampTokenFile(tokensPath, tokenizerData, vocabSize, bpt, "train");
+  await stampTokenFile(heldPath, tokenizerData, vocabSize, bpt, "holdout");
+  return split;
+}
+
+/**
+ * The cut of `splitHoldout` without the stamps: the tail of `tokensPath` goes to
+ * `heldPath` and `tokensPath` is truncated at the cut. `tokenize` runs it on its
+ * .part file, so the held-out file arrives with the token file or not at all.
+ */
+export async function cutHoldout(
+  tokensPath: string,
+  heldPath: string,
+  percent: number,
+  vocabSize: number,
+  eosId: number,
+  chunk: number = SCAN_CHUNK,
+): Promise<HoldoutSplit> {
   if (!(percent > 0 && percent < 100)) {
     throw new Error(`holdout percent must be in (0, 100), got ${percent}`);
   }
   const bpt = tokenBytes(vocabSize);
-  const heldPath = holdoutPath(tokensPath);
   const src = await diskTokenSource(tokensPath, bpt);
   const total = src.length;
   const held = Math.max(1, Math.round(total * percent / 100));
@@ -518,7 +539,6 @@ export async function splitHoldout(
         }
       }
     }
-    await removeIfPresent(tokenIdPath(tokensPath));
     const out = await openTokenFile(heldPath, bpt);
     try {
       for (const { off, len } of chunkSpans(total - cut, chunk)) {
@@ -531,7 +551,5 @@ export async function splitHoldout(
     src.close();
   }
   await truncateFile(tokensPath, cut * bpt);
-  await stampTokenFile(tokensPath, tokenizerData, vocabSize, bpt, "train");
-  await stampTokenFile(heldPath, tokenizerData, vocabSize, bpt, "holdout");
   return { train: cut, holdout: total - cut, atBoundary };
 }
