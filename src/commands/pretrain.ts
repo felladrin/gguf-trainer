@@ -874,7 +874,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     reclaimTransients: flags.has("reclaim"),
     lossChunk,
     logEvery: Math.max(1, Math.round(steps / 100)),
-    rng: mulberry32(7 + startStep), // vary batches across resume segments
+    // Each step draws its windows from (7, global step), so a resumed run sees
+    // the data the uninterrupted run would have.
+    seed: 7,
+    startStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     shouldStop: () => stop.requested,
