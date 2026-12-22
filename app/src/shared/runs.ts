@@ -495,3 +495,21 @@ export function xAxis(
   if (!(run.epochs > 0)) return "This run is under a twentieth of an epoch, too little to plot.";
   return (step) => (step * run.epochs) / run.steps;
 }
+
+/** A tick or readout label for an x value in the chosen unit. */
+export function xLabel(unit: ChartX, v: number): string {
+  const short = (n: number) => String(Number(n.toPrecision(3)));
+  if (unit === "steps") return v >= 1e4 ? `${short(v / 1e3)}k` : String(Math.round(v));
+  if (unit === "epochs") return short(v);
+  if (unit === "tokens") {
+    if (v >= 1e9) return `${short(v / 1e9)}B`;
+    if (v >= 1e6) return `${short(v / 1e6)}M`;
+    if (v >= 1e3) return `${short(v / 1e3)}K`;
+    return String(Math.round(v));
+  }
+  const sec = Math.round(v);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  return `${s}s`;
+}

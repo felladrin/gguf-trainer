@@ -45,6 +45,7 @@ import {
   timeAnchors,
   wsdPhases,
   xAxis,
+  xLabel,
 } from "../app/src/shared/runs.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema as cliSchema } from "../src/cli/args.ts";
@@ -510,6 +511,23 @@ console.log("\n=== loss chart controls ===");
       `${warmupEnd} ${cooldownStart}`,
     );
   }
+  check(
+    "x labels read in each unit",
+    same(
+      [
+        xLabel("steps", 950),
+        xLabel("steps", 20000),
+        xLabel("tokens", 2.5e6),
+        xLabel("tokens", 1.5e9),
+        xLabel("epochs", 0.25),
+        xLabel("time", 45),
+        xLabel("time", 90),
+        xLabel("time", 4800),
+        xLabel("time", 7200),
+      ],
+      ["950", "20k", "2.5M", "1.5B", "0.25", "45s", "1m 30s", "1h 20m", "2h"],
+    ),
+  );
   check(
     "the markers sit at 10% and 80% of --steps",
     same(wsdPhases(20000), { warmupEnd: 2000, cooldownStart: 16000 }),
