@@ -401,5 +401,7 @@ export function noteAdapter(description: string, vendor: string, architecture: s
     vendor,
     architecture,
   };
+  // A manifest whose folder the run has not made yet is written when it ends.
+  if (!existsSync(dirname(active.path))) return;
   writeFileSync(active.path, JSON.stringify(active.manifest, null, 2) + "\n");
 }

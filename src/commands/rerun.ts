@@ -106,7 +106,8 @@ export const rerunCommand: Command = {
   group: "train",
   gpu: false,
   summary: "Run a job again from its run manifest, or export the manifest to share.",
-  details: `Every command that writes --out or --out-dir also writes <out>.run.json when it starts:
+  details: `Every command that writes --out or --out-dir also writes <out>.run.json when it starts
+(when it succeeds, if the folder of --out does not exist yet):
 the argv with paths relative to that file, the CLI, Bun and webgpu versions, each .tokens
 input's .id stamp, the seed, and the machine (platform, OS release, and the GPU adapter once
 one opens). It holds no absolute path, home path, environment, token or user name: paths are

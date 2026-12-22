@@ -104,6 +104,7 @@ try {
   writeFileSync(join(home, "raw.txt"), "the cat sat<|endoftext|>on the mat");
   writeFileSync(join(home, "base.tokenizer.json"), JSON.stringify(tok.export()));
   const privOut = join(dir, "priv", "t");
+  mkdirSync(dirname(privOut));
   const priv = await cli([
     "tokenize",
     "--text",
@@ -440,6 +441,7 @@ try {
   // 3. runWithManifest: a fresh run writes one entry, a resume appends, a
   //    usage error puts the previous file back.
   let failNext = false, adapterNext = false;
+  let sawOutFolder: boolean | null = null, makeNext = false, crashNext = false;
   const fake: Command = {
     name: "fake",
     summary: "",
@@ -451,8 +453,12 @@ try {
       { name: "resume", type: "string", describe: "", path: "file-in" },
       { name: "seed", type: "number", describe: "", default: 3 },
     ],
-    run: () => {
+    run: (v) => {
+      sawOutFolder = existsSync(dirname(resolve(v.str("out"))));
+      // The adapter opens before the run makes its folder, as a GPU run's does.
       if (adapterNext) noteAdapter("Test GPU", "vendor", "arch");
+      if (makeNext) mkdirSync(dirname(resolve(v.str("out"))), { recursive: true });
+      if (crashNext) throw new Error("crashed");
       if (failNext) throw new UsageError("refused");
     },
   };
@@ -499,11 +505,32 @@ try {
   const fresh = join(dir, "new", "deeper", "x.gguf");
   await runWithManifest(fake, ["--out", fresh], work).catch(() => {});
   ok(!existsSync(manifestPath(fresh)), "a usage error with no previous manifest leaves none");
+  // run-lock (#186): pretrain refuses an --out whose folder is missing, so the
+  // manifest must not make that folder before the command looks.
   ok(
-    !existsSync(join(dir, "new", "deeper")) && !existsSync(join(dir, "new")),
-    "a usage error removes the folders made for its manifest, both levels",
+    sawOutFolder === false && !existsSync(join(dir, "new")),
+    "the command sees a missing --out folder as missing, and none is left behind",
   );
   failNext = false;
+  crashNext = true;
+  await runWithManifest(fake, ["--out", fresh], work).catch(() => {});
+  crashNext = false;
+  ok(
+    !existsSync(manifestPath(fresh)) && !existsSync(join(dir, "new")),
+    "a run that crashes before making its folder leaves no manifest and no folder",
+  );
+  makeNext = true;
+  adapterNext = true;
+  await runWithManifest(fake, ["--out", fresh], work);
+  makeNext = false;
+  adapterNext = false;
+  const late = existsSync(manifestPath(fresh)) ? readJSON<RunManifest>(manifestPath(fresh)) : null;
+  ok(
+    late?.runs.length === 1 && late.runs[0].machine.adapter?.description === "Test GPU",
+    `a run that makes its own folder gets its manifest when it ends, adapter included: ${
+      JSON.stringify(late)
+    }`,
+  );
   await runWithManifest(fake, ["--out", fakeOut], work);
   ok(readJSON<RunManifest>(fakeManifest).runs.length === 1, "a fresh run replaces the file");
   // --resume from another file (a base model, as grpo always takes) starts a new

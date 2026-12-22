@@ -395,6 +395,15 @@ through llama.cpp with a repetition penalty. `generate` is greedy by default, bu
 greedy decoding and read worse than it is; keep the battery and preset fixed so checkpoints stay
 comparable.
 
+`battery --models a.gguf,b.gguf` runs a fixed prompt list over checkpoints without llama.cpp and
+prints each prompt with every checkpoint's completion under it (`--json` for one document). It
+refuses checkpoints that do not share a tokenizer, checked from their headers before any weights
+load, and stops with exit 1 when a file's step or tokenizer differs at its turn (a training run
+saved over it meanwhile). It records the sampler: greedy by default, with `--repeat-penalty 1.15`, or seeded with
+`--temperature`. The default list, `src/eval/battery-rp.txt`, is the PROMPTS array of
+`scripts/eval-rp-completions.sh`, and `tests/battery.ts` fails when the two differ. In the app,
+tick checkpoints on a training run's page to run it; a finished battery shows as a table.
+
 With `--chat`, `--messages` takes a JSON array of `{role, content}` turns or a path to one and must
 end with a user turn; `--prompt` is a single-user-turn shorthand. The conversation renders through
 the checkpoint's `tokenizer.chat_template` metadata, the `.template.txt` from `chat-corpus` passed
@@ -421,7 +430,7 @@ recorded" or "unknown", never a default.
 
 ### Share or re-run a run
 
-Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts: the argv, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). A run whose `--resume` names its own `--out` appends an entry; a fresh run, or a `--resume` from another file (a base model, as `grpo` always takes), replaces the file; a `--dry-run` writes none; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
+Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts, or, when the folder of `--out` does not exist yet, when it succeeds (the command's own check for a missing folder must see it missing): the argv, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). A run whose `--resume` names its own `--out` appends an entry; a fresh run, or a `--resume` from another file (a base model, as `grpo` always takes), replaces the file; a `--dry-run` writes none; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
 
 It holds no absolute path, home path, environment, token, hostname or user name. Paths are relative to the run's tree root, the nearest folder holding the manifest and the run's files (`rootUp` folders above the manifest), and never contain `..`. A file that would put that root at the filesystem root or above the home folder, such as data in the home folder with the output under `/tmp`, is stored as its file name alone and listed in `external`.
 
