@@ -465,6 +465,36 @@ try {
     readFileSync(join(outDir, "t.tokens")).equals(firstTokens),
     "the re-run writes the same tokens",
   );
+  // A --json run keeps its one JSON document on stdout when re-run: rerun's
+  // own line goes to stderr with the rest of the progress.
+  const tj = await cli([
+    "tokenize",
+    "--text",
+    "../corpus/t.txt",
+    "--out",
+    "../out/tj",
+    "--tokenizer",
+    "../corpus/base.tokenizer.json",
+    "--json",
+  ], work);
+  ok(tj.code === 0 && JSON.parse(tj.out).tokenCount > 0, `tokenize --json: ${tj.err}`);
+  const rj = await cli(
+    ["rerun", "--manifest", manifestPath(join(outDir, "tj")), "--root", dir],
+    work,
+  );
+  let rjDoc: { tokenCount?: number } | null = null;
+  try {
+    rjDoc = JSON.parse(rj.out);
+  } catch {
+    rjDoc = null;
+  }
+  ok(
+    rj.code === 0 && rjDoc?.tokenCount === JSON.parse(tj.out).tokenCount &&
+      rj.err.includes("Re-running entry 1 of 1"),
+    `a re-run of a --json run prints one JSON document on stdout: ${rj.code} ${
+      rj.out.slice(0, 200)
+    }`,
+  );
 
   // Export inside the tree: the same paths, the tree root now two folders up.
   const docs = join(dir, "docs", "measurements");

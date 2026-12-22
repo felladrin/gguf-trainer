@@ -93,7 +93,8 @@ async function run(v: Values) {
   const mismatch = stampMismatch(entry, root);
   if (mismatch !== null) fail(mismatch);
   const argv = resolveArgv(cmd, entry, root);
-  console.log(
+  // stderr: a --json entry's stdout carries only its own JSON.
+  console.error(
     `Re-running entry ${n} of ${manifest.runs.length}: ${entry.command} ${argv.join(" ")}`,
   );
   const { runWithManifest } = await import("../cli/run-manifest.ts");
