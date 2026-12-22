@@ -21,8 +21,8 @@
 // projection, so pretraining spends every step pushing them down as never-correct
 // softmax competitors. A fine-tune inherits suppressed rows, not fresh ones.
 
-import { renameSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, renameSync, statSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import {
   type GGUFHeader,
   type GGUFWriter,
@@ -34,7 +34,7 @@ import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
 import { lossTrend } from "../loss-trend.ts";
 import { lossChunkModelError, lossChunkValueError, sequenceLoss } from "../train/loss.ts";
 import { applyLora } from "../train/lora.ts";
-import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
+import { acquireRunLock, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import {
   formatCkptLine,
   formatMem,
@@ -319,6 +319,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   // From the start, so a request while the run still loads its data or its
   // model ends it at once (nothing to save yet) rather than going unseen.
+  // Before any data is read: two runs on one --out would rename their
+  // checkpoints over each other. The exit handler removes it on every exit.
+  // A dry run writes nothing, so it neither takes the lock nor waits for one, and
+  // its disk check reports a missing --out folder with the other checks.
+  if (!v.bool("dry-run")) {
+    const outDir = dirname(resolve(v.str("out")));
+    if (!existsSync(outDir)) die(`the folder of --out does not exist: ${outDir}`);
+    const lock = await acquireRunLock(v.str("out"));
+    if (lock.kind === "held") die(lock.message);
+    if (lock.line) console.log(lock.line);
+  }
   const stop = watchStopRequests(process.env[STOP_FILE_ENV] || undefined);
   const resumeFlag = v.opt("resume");
   let resumeRecordRead: ReturnType<typeof readRunRecord> | undefined;
