@@ -24,6 +24,15 @@ import { groupCommands, parseSchema } from "../app/src/shared/schema.ts";
 import { formatCkptLine, formatStepLine } from "../src/train/progress.ts";
 import { schema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  failurePatterns,
+  type FailureRow,
+  matchFailure,
+  parseFailureTable,
+} from "../app/src/shared/failures.ts";
+import { decideRunVerdict } from "../src/train/run-record.ts";
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -290,6 +299,255 @@ console.log("\n=== the schema ===");
       "ship a model",
       "check the install",
     ]),
+  );
+}
+
+console.log("\n=== the failure table, matched against a failed run's log ===");
+{
+  const repo = fileURLToPath(new URL("..", import.meta.url));
+  const manual = readFileSync(`${repo}agents.md`, "utf8");
+  const rows = parseFailureTable(manual);
+  const section = manual.slice(manual.indexOf("## When something fails"));
+  const tableLines = section.slice(0, section.indexOf("\n## ", 4)).split("\n")
+    .filter((l) => l.startsWith("| "));
+  check(
+    "every body row of the agents.md table is parsed",
+    rows.length === tableLines.length - 2 && rows.length > 0,
+    `${rows.length} rows, ${tableLines.length} table lines`,
+  );
+
+  // Rows whose Message is a symptom, not a printed message: nothing to match.
+  const SYMPTOMS = [
+    "NaN loss partway into a run",
+    "a loss far worse than the checkpoint deserves",
+    "OOM at long context",
+    "an export that never finishes",
+  ];
+  // One real message per printed form, in the shape its raise site prints it.
+  // Keyed by the row's first message span, so a new row needs a fixture here.
+  const FIXTURES: Record<string, string[]> = {
+    "--resume config mismatch (hidden: built 512 vs checkpoint 640)": [
+      "--resume config mismatch (layers: built 4 vs checkpoint 6); build the same shape as the ckpt",
+    ],
+    "--resume schedule mismatch (steps: given 6000 vs checkpoint 5000)": [
+      "--resume schedule mismatch (steps: given 6000 vs checkpoint 5000; lr: given 0.02 vs checkpoint 0.01)",
+    ],
+    "--resume <file> is an unfinished run at step N of M. Continue it with: --steps ... --start-step ...":
+      [
+        "--resume out/m.gguf is an unfinished run at step 2500 of 5000. Continue it with: --steps 5000 --start-step 2500 --lr 0.01 --aux-lr 0.003",
+      ],
+    "--resume mode mismatch (checkpoint pretrain vs current finetune)": [
+      "--resume mode mismatch (checkpoint finetune vs current pretrain); a finetune checkpoint cannot continue as a pretrain run",
+    ],
+    "--resume tokenizer mismatch (checkpoint ... vs current ...)": [
+      `--resume tokenizer mismatch (checkpoint ${"a".repeat(64)} vs current ${
+        "b".repeat(64)
+      }); reuse the tokenizer`,
+    ],
+    "<file>.optstate is from step 4500 and <file> is from step 5000": [
+      "out/base.gguf.optstate is from step 4500 and out/base.gguf is from step 5000: " +
+      "restore the matching pair, or pass --cold-optimizer to continue with fresh momentum",
+    ],
+    "no sibling tokenizer <prefix>.tokenizer.json": [
+      "no sibling tokenizer data/c.tokenizer.json for data/c.tokens (run `tokenize` first)",
+    ],
+    "does not encode [...] atomically": [
+      "base.tokenizer.json does not encode [<|im_start|>, <|im_end|>] atomically, which the ChatML template needs",
+    ],
+    "mask <path> has N tokens, corpus has M": [
+      "mask data/chat.mask has 1200 tokens, corpus has 1300",
+    ],
+    "mask supervises nothing": [
+      "mask supervises nothing: check the ChatML specials and the template",
+    ],
+    "no GPU adapter found, and <command> needs one": [
+      "no GPU adapter found, and training needs one",
+    ],
+    "parity probe failed": ["parity probe failed"],
+    "error: could not load the WebGPU runtime (dawn.node): <reason>": [
+      "could not load the WebGPU runtime (dawn.node): libvulkan.so.1: cannot open shared object file",
+    ],
+    "bindings I and J are the same buffer and K is read_write": [
+      "matmul: bindings 0 and 2 are the same buffer and 2 is read_write, which WebGPU forbids (section 14.1)",
+      "softmax: binding 3 is bound but no `@binding(3) var<...>` declaration was parsed from its WGSL, so its access mode is unknown",
+    ],
+    "GPU storage buffer of N MiB exceeds this device's limit": [
+      "GPU storage buffer of 4096.5 MiB exceeds this device's limit of 2048 MiB",
+    ],
+    "an item's stem rendered to nothing": [
+      "hellaswag: an item's stem rendered to nothing, so it cannot be scored.",
+      "hellaswag: an item's choice rendered to nothing, so it cannot be scored.",
+    ],
+    "a choice takes N tokens and needs one more of context": [
+      "a choice takes 2048 tokens and needs one more of context, but this model's context is 2048",
+      "a choice rendered to 0 tokens, so there is nothing to score",
+      "the stem rendered to 0 tokens, so nothing predicts the first choice token",
+    ],
+    'GGUF tensor "X" has dims [...], but this model wants [...]': [
+      'GGUF tensor "blk.0.attn_q.weight" has dims [512, 512], but this model wants [512, 640]',
+    ],
+    "dequantize: N elements of ggml type T need B bytes, got C": [
+      "dequantize: 4096 elements of ggml type 2 need 2304 bytes, got 2000",
+    ],
+    "<file>: token N at position M is outside [0,V)": [
+      "data/c.tokens: token 70000 at position 12 is outside [0,32000). Retokenize",
+    ],
+    "<file> was tokenized with a different tokenizer: vocab A against the current B": [
+      "data/c.tokens was tokenized with a different tokenizer: vocab 32000 against the current 16384. Delete it",
+    ],
+    "<file> was tokenized with a different tokenizer: the same V tokens but different merges or specials":
+      [
+        "data/c.tokens was tokenized with a different tokenizer: the same 16384 tokens but different merges or specials. Delete it",
+      ],
+    "<file> was written A bytes per token and is about to be read as B": [
+      "data/c.tokens was written 2 bytes per token and is about to be read as 4",
+    ],
+    "<file>.id is not readable JSON": [
+      "data/c.tokens.id is not readable JSON; delete it and rebuild data/c.tokens",
+    ],
+    "Tokenizer match: <file> predates the .id stamp, so it cannot be checked": [
+      "Tokenizer match: data/c.tokens predates the .id stamp, so it cannot be checked",
+    ],
+    "Token file: <file> predates the .id stamp, so its id width cannot be checked against this checkpoint":
+      [
+        "Token file: data/c.tokens predates the .id stamp, so its id width cannot be checked against this checkpoint",
+      ],
+    "<file> is N bytes and its stamp was written for M": [
+      "data/c.tokens is 4000 bytes and its stamp was written for 8000. Something rewrote it",
+    ],
+    "id N at position M is not an integer in [0,V)": [
+      "embedding: id 70000 at position 3 is not an integer in [0,32000). Retokenize",
+    ],
+    "teacher id N at slot J of row T is not an integer in [0,V)": [
+      "softCrossEntropy: teacher id 70000 at slot 2 of row 5 is not an integer in [0,32000)",
+    ],
+    "target N at position M is not -1 (ignore) or an integer in [0,V)": [
+      "crossEntropy: target 70000 at position 3 is not -1 (ignore) or an integer in [0,32000)",
+    ],
+  };
+  const notice = (r: FailureRow) => r.fix.startsWith("not an error");
+  const key = (r: FailureRow) => failurePatterns(r)[0]?.source ?? "";
+  const firstSpan = (r: FailureRow) => /`([^`]* [^`]*)`/.exec(r.message)?.[1] ?? "";
+  // Rows are named by their agents.md line, never by their text: CI greps the
+  // whole test log for the WebGPU load error, and that row's message is it.
+  const manualLines = manual.split("\n");
+  const at = (r: FailureRow) =>
+    `agents.md:${manualLines.indexOf(tableLines[rows.indexOf(r) + 2]) + 1}`;
+  for (const r of rows) {
+    const symptom = SYMPTOMS.some((s) => r.message.startsWith(s));
+    if (symptom) {
+      check(`symptom row ${at(r)} has no message to match`, key(r) === "");
+      continue;
+    }
+    const lines = FIXTURES[firstSpan(r)];
+    if (!lines) {
+      check(`row ${at(r)} has a fixture`, false);
+      continue;
+    }
+    lines.forEach((line, i) => {
+      const hit = matchFailure(rows, [`error: ${line}`]);
+      check(
+        notice(r)
+          ? `notice row ${at(r)} matches its line but is never a failure`
+          : `row ${at(r)}, fixture ${i + 1}: the line shows this row's fix`,
+        notice(r) ? failurePatterns(r).some((p) => p.test(line)) && hit === null : hit === r,
+        hit ? `matched ${at(hit)}` : "no match",
+      );
+    });
+  }
+  const orphans = Object.keys(FIXTURES).filter((k) => !rows.some((r) => firstSpan(r) === k));
+  check(
+    "every fixture belongs to a row still in the table",
+    orphans.length === 0,
+    orphans.map((k) => `${k.slice(0, 24)}...`).join(" | "),
+  );
+
+  const runRecord = { mode: "pretrain" as const, step: 2500, steps: 5000, lr: 0.01, auxLr: 0.003 };
+  const record = {
+    ...runRecord,
+    batch: 8,
+    seqLen: 512,
+    loraRank: 0,
+    data: "c.tokens",
+    dataBytes: 4,
+    tokenizer: "a".repeat(64),
+  };
+  const verdict = (o: Partial<Parameters<typeof decideRunVerdict>[0]>) => {
+    const v = decideRunVerdict({
+      file: "out/m.gguf",
+      mode: "pretrain",
+      record,
+      startStepGiven: true,
+      startStep: 2500,
+      steps: 5000,
+      lr: 0.01,
+      auxLr: 0.003,
+      ...o,
+    });
+    return v.kind === "refuse" ? v.message : "";
+  };
+  const rowFor = (message: string) => matchFailure(rows, [`error: ${message}`])?.message ?? "";
+  check(
+    "the run-record refusals the CLI really prints match their rows",
+    rowFor(verdict({ steps: 6000 })).includes("schedule mismatch") &&
+      rowFor(verdict({ startStepGiven: false, startStep: 0 })).includes("unfinished run") &&
+      rowFor(verdict({ mode: "finetune" })).includes("mode mismatch"),
+    [verdict({ steps: 6000 }), verdict({ mode: "finetune" })].join(" | "),
+  );
+
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(`${tmpdir()}/app-shared-failures-`);
+  writeFileSync(`${dir}/a.tokens`, "abcd");
+  const real = Bun.spawnSync(
+    [
+      process.execPath,
+      "--no-install",
+      `${repo}cli.ts`,
+      "pretrain",
+      "--data",
+      `${dir}/a.tokens`,
+      "--out",
+      `${dir}/m.gguf`,
+      "--steps",
+      "1",
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  rmSync(dir, { recursive: true, force: true });
+  const realLines = `${real.stdout}${real.stderr}`.split("\n");
+  check(
+    "a real failed pretrain's output shows the no-sibling-tokenizer row",
+    real.exitCode === 1 &&
+      matchFailure(rows, realLines)?.message.includes("no sibling tokenizer") === true,
+    `exit ${real.exitCode}: ${realLines.filter((l) => l.startsWith("error:")).join(" ")}`,
+  );
+
+  check(
+    "a runtime failure, which cli.ts prints as `error: <command> failed: ...`, matches its row",
+    matchFailure(rows, [
+      "error: pretrain failed: GPU storage buffer of 4096.5 MiB exceeds this device's limit of 2048 MiB",
+    ])?.message.includes("GPU storage buffer") === true,
+  );
+  check(
+    "an unmatched failure shows nothing",
+    matchFailure(rows, ["error: something nobody wrote down"]) === null,
+  );
+  check(
+    "only error lines count, and the last error wins",
+    matchFailure(rows, [
+          "error: mask supervises nothing",
+          "mask supervises nothing",
+          "error: parity probe failed",
+        ])?.message ===
+        rows.find((r) => r.message.includes("parity probe failed"))?.message &&
+      matchFailure(rows, ["mask supervises nothing"]) === null,
+  );
+  check(
+    "the fix shown is the manual's own cell",
+    rows.some((r) =>
+      r.fix === "rebuild both together" && r.message.includes("mask <path> has N tokens")
+    ),
   );
 }
 

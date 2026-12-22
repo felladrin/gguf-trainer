@@ -10,9 +10,18 @@
 // macOS and Windows. On Windows the build folder also holds the installer as a
 // .tar.zst; the app's own archive is the one under a Resources folder.
 
-import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { parseFailureTable } from "../src/shared/failures.ts";
 
 const appDir = resolve(import.meta.dir, "..");
 
@@ -109,9 +118,12 @@ async function check(files: string[]) {
   }
   const archs = await run(["archs"]);
   if (!/gemma3/.test(archs)) throw new Error(`archs does not list gemma3:\n${archs}`);
+  // The run page reads the failure table from the engine's agents.md; it throws if absent.
+  const failureRows = parseFailureTable(readFileSync(join(dirname(cli[0]), "agents.md"), "utf8"));
   console.log(
     `bundled bun ${version} ran the bundled cli.ts: help --json lists ${names.length} commands, ` +
-      `archs lists ${archs.match(/^\s*(gemma3|llama|qwen3)\b/gm)?.length ?? 0} architectures ✓`,
+      `archs lists ${archs.match(/^\s*(gemma3|llama|qwen3)\b/gm)?.length ?? 0} architectures, ` +
+      `agents.md has ${failureRows.length} failure rows ✓`,
   );
 }
 
