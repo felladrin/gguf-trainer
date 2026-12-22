@@ -160,6 +160,19 @@ try {
     ab("--eval", `${dir}/./b.tokens`),
     "is also --b",
   );
+  // A link has another path and is the same file: compared by device and inode.
+  // With its stamp and tokenizer beside it, so only the link itself is under test.
+  const linked = (to: string, name: string, how: (from: string, at: string) => void) => {
+    const at = path.join(dir, `${name}.tokens`);
+    for (const ext of ["", ".id"]) how(`${to}${ext}`, `${at}${ext}`);
+    how(to.replace(/\.tokens$/, ".tokenizer.json"), at.replace(/\.tokens$/, ".tokenizer.json"));
+    return at;
+  };
+  const linkA = linked(a, "link-a", fs.symlinkSync);
+  const hardB = linked(b, "hard-b", fs.linkSync);
+  refused("--eval that is a symlink to candidate a", ab("--eval", linkA), "is also --a");
+  refused("--eval that is a hard link to candidate b", ab("--eval", hardB), "is also --b");
+  refused("--b that is a symlink to --a", ab("--b", linkA), "are the same file");
   refused("a token count over the cap", ab("--tokens", String(AB_MAX_TOKENS + 1)), "over the cap");
   fs.mkdirSync(out);
   fs.writeFileSync(path.join(out, "a-step10.gguf"), "");

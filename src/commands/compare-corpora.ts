@@ -5,7 +5,7 @@
 // cap.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { requireGPU } from "../backend/webgpu.ts";
@@ -190,9 +190,15 @@ async function run(v: Values) {
   const windows = v.num("windows");
   const seed = v.num("seed");
   const steps = abSteps(tokens, points);
-  if (a === b) throw new UsageError(`--a and --b are the same file, ${a}`);
+  // By device and inode, not by path: a symlink or a hard link is the same file under another name.
+  const file = (p: string) => {
+    const st = statSync(p, { throwIfNoEntry: false });
+    if (!st) throw new UsageError(`cannot read ${p}`);
+    return `${st.dev}:${st.ino}`;
+  };
+  if (file(a) === file(b)) throw new UsageError(`--a and --b are the same file, ${a}`);
   for (const [flag, path] of [["--a", a], ["--b", b]]) {
-    if (evalPath === path) {
+    if (file(evalPath) === file(path)) {
       throw new UsageError(
         `--eval ${evalPath} is also ${flag}: that candidate would be scored on its own training ` +
           `data. Pass a separate held-out .tokens file.`,
