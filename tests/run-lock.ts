@@ -365,6 +365,22 @@ try {
       `code=${r.exitCode} ${err.trim()}`,
     );
   }
+  // Through the run manifest (#192): the folder of --out stays the user's, so a
+  // refused run leaves neither a folder nor a lock nor a manifest behind.
+  for (
+    const [name, args] of [
+      ["pretrain", ["--data", "missing.tokens", "--steps", "1"]],
+      ["grpo", ["--resume", "missing.gguf", "--data", "missing.jsonl", "--updates", "1"]],
+    ] as const
+  ) {
+    const r = cli(name, ...args, "--out", `new-${name}/x.gguf`);
+    check(
+      `a refused ${name} on a new --out folder leaves no folder, lock or manifest`,
+      r.exitCode === 1 && r.stderr.toString().includes("the folder of --out does not exist") &&
+        !fs.existsSync(path.join(dir, `new-${name}`)),
+      `code=${r.exitCode} ${r.stderr.toString().trim()}`,
+    );
+  }
   {
     const r = cli("pretrain", "--data", "missing.tokens", "--out", "die.gguf", "--steps", "1");
     check(
