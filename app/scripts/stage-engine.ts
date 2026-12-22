@@ -3,7 +3,7 @@
 //
 // build.copy only accepts paths inside the app folder, and the engine is the
 // repository one level up, so it is staged here first. Only what `bun cli.ts`
-// needs at runtime goes in: the CLI, src/, and the runtime npm packages, with
+// needs at runtime goes in: the CLI, src/, agents.md and the runtime npm packages, with
 // webgpu cut down to this machine's dawn.node (21 MB on macOS) instead of all
 // five platforms. Electrobun builds for the host OS only.
 //
@@ -57,7 +57,8 @@ export default function stageEngine() {
   mkdirSync(stage);
 
   const copy = (rel: string) => cpSync(join(repo, rel), join(stage, rel), { recursive: true });
-  for (const rel of ["cli.ts", "package.json", "bunfig.toml", "src"]) copy(rel);
+  // agents.md too: the run page shows its failure table's fix for a failed run.
+  for (const rel of ["cli.ts", "package.json", "bunfig.toml", "src", "agents.md"]) copy(rel);
 
   const platform = `${process.platform}-${
     process.platform === "darwin" ? "universal" : process.arch
