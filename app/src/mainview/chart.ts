@@ -333,21 +333,29 @@ export class LossChart {
       g.stroke();
     };
 
-    // Schedule phases, from the run's --steps: warmup, stable, cooldown.
+    // Schedule phases, from the run's --steps: a line where each phase starts,
+    // and its name centered over the part of it on screen, when the name fits.
     if (this.run) {
       const { warmupEnd, cooldownStart } = wsdPhases(this.run.steps);
       g.strokeStyle = g.fillStyle = color("--warn");
       g.lineWidth = 2;
       g.setLineDash([2, 3]);
-      g.textAlign = "left";
-      if (x0 < at(warmupEnd)) g.fillText("warmup", PAD.left + 4, PAD.top + 2);
-      for (const [step, label] of [[warmupEnd, "stable"], [cooldownStart, "cooldown"]] as const) {
-        const x = at(step);
-        if (x < x0 || x > x1) continue;
-        vertical(Math.round(sx(x)));
-        g.fillText(label, Math.round(sx(x)) + 4, PAD.top + 2);
+      g.textAlign = "center";
+      for (const x of [at(warmupEnd), at(cooldownStart)]) {
+        if (x >= x0 && x <= x1) vertical(Math.round(sx(x)));
       }
       g.setLineDash([]);
+      const phases = [
+        ["warmup", at(0), at(warmupEnd)],
+        ["stable", at(warmupEnd), at(cooldownStart)],
+        ["cooldown", at(cooldownStart), at(this.run.steps)],
+      ] as const;
+      for (const [label, from, to] of phases) {
+        const left = sx(Math.max(from, x0)), right = sx(Math.min(to, x1));
+        if (right - left > g.measureText(label).width + 8) {
+          g.fillText(label, (left + right) / 2, PAD.top + 2);
+        }
+      }
     }
 
     // Checkpoints. Two pixels wide on a whole pixel, like the legend's key: a
