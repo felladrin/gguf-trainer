@@ -154,7 +154,11 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    both values. A mode change on a continuation or unfinished resume is also refused; an explicit
    new run uses `--start-step 0` (or a finished run without `--start-step`). Keep the flags constant
    across resumes and move `--start-step` only. Differences in `--batch`, `--seq-len`, `--lora-rank`,
-   data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1.
+   data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1. Each
+   step's windows are drawn from the global step, so with the same flags a resumed run trains on
+   the batches the uninterrupted run would have, and their loss curves compare step by step. A
+   checkpoint from before this rule resumes on different (still random) batches than its own run
+   drew, so that comparison holds only for runs started after it.
 7. **`--seq-len` must fit `--max-seq`,** checked before the GPU is requested, and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.
@@ -440,6 +444,18 @@ Adding an architecture is one file plus one registry line, and it inherits the g
 the round-trip test automatically: docs/adding-an-architecture.md.
 
 ## When something fails
+
+Add `--dry-run` to a `pretrain` or `finetune` command to hit these before any compute. It runs
+the flag, data, tokenizer-stamp, mask and resume-gate checks the run starts with. Then it adds what
+a run finds only after the GPU is requested, or hours in. Those are the corpus id scan, the resume
+shape match, the buffers of invariant 7 and the resident total against the adapter's limits
+(`src/train/memory-budget.ts`, the budget `bench --suite shapes` reports), and free disk for two
+checkpoint pairs. It prints one `preflight <check>: PASS|WARN|FAIL|INFO` line each, with the fix
+on a FAIL, and the plan: tokens, epochs, and an ETA when `--bench-report` gives a measured rate.
+It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
+`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
+`--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
+line, failing or not, each check as `{name, status, detail, fix?}`.
 
 | Message                                                                                                                   | Meaning                                                                                                                                                             | Fix                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
