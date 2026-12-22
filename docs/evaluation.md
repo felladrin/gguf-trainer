@@ -111,7 +111,8 @@ to confirm the one it picks.** Both need setting up before the run, not after:
 
 - **Carve the held-out slice before training starts**, or it does not exist. A split of a corpus the
   run has already consumed is rigged. `tokenize --holdout P` and raw-text `pretrain --holdout P`
-  carve it from the token stream (agents.md, "Evaluate").
+  carve it from the token stream by position (agents.md, "Evaluate"); they do not dedup, so the
+  next point still applies.
 - **Dedup across the split, not just at document boundaries.** One LittleLamb holdout document
   appeared in the training half because the source carried that conversation twice. One hash set
   over both sides is the whole check.
