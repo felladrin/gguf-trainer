@@ -23,6 +23,7 @@
     "tests",
     "scripts",
     "app/src/shared/argv.ts",
+    "app/src/shared/battery.ts",
     "app/src/shared/form.ts",
     "app/src/shared/jobs.ts",
     "app/src/shared/recipes.ts",

@@ -11,6 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { batteryHeadings, parseBatteryReport } from "../app/src/shared/battery.ts";
 import { gemma3 } from "../src/arch/gemma3.ts";
 import {
   type BatteryResult,
@@ -219,6 +220,11 @@ try {
       "the two checkpoints differ (different weights)",
       r.checkpoints[0].completions.join() !== r.checkpoints[1].completions.join(),
     );
+    // The app's run view reads this exact output.
+    const headings = thrown(() => {
+      throw new Error(batteryHeadings(parseBatteryReport(first.out)).join("|"));
+    });
+    check("the app reads the output", headings === "a.gguf (step 1234)|b.gguf", headings);
     check("greedy reproduces exactly", run().out === first.out);
     const s1 = run("--temperature", "0.8", "--seed", "7");
     const s2 = run("--temperature", "0.8", "--seed", "7");
