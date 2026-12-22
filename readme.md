@@ -105,7 +105,7 @@ That prints the architecture, the exact `--resume` flags the checkpoint needs, a
 | `inspect`                     | a GGUF's metadata, shape, and the flags needed to resume it                                                      |
 | `export`                      | re-export under a release name, with quants                                                                      |
 | `archs`                       | list the architectures this build can train                                                                      |
-| `bench`                       | time the WebGPU kernels at fixed shapes, before and after a change                                               |
+| `bench`                       | time kernels before and after a change; `--suite shapes` reports what this machine can train                     |
 | `demo`                        | the install check                                                                                                |
 | `style-seed`, `style-restyle` | optional: build a chat corpus rewritten in one author's voice (needs the [pi](https://pi.dev/) coding agent CLI) |
 
