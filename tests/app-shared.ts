@@ -424,32 +424,38 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
   const notice = (r: FailureRow) => r.fix.startsWith("not an error");
   const key = (r: FailureRow) => failurePatterns(r)[0]?.source ?? "";
   const firstSpan = (r: FailureRow) => /`([^`]* [^`]*)`/.exec(r.message)?.[1] ?? "";
+  // Rows are named by their agents.md line, never by their text: CI greps the
+  // whole test log for the WebGPU load error, and that row's message is it.
+  const manualLines = manual.split("\n");
+  const at = (r: FailureRow) =>
+    `agents.md:${manualLines.indexOf(tableLines[rows.indexOf(r) + 2]) + 1}`;
   for (const r of rows) {
     const symptom = SYMPTOMS.some((s) => r.message.startsWith(s));
     if (symptom) {
-      check(`symptom row "${r.message.slice(0, 40)}" has no message to match`, key(r) === "");
+      check(`symptom row ${at(r)} has no message to match`, key(r) === "");
       continue;
     }
     const lines = FIXTURES[firstSpan(r)];
     if (!lines) {
-      check(`row ${firstSpan(r)} has a fixture`, false);
+      check(`row ${at(r)} has a fixture`, false);
       continue;
     }
-    for (const line of lines) {
+    lines.forEach((line, i) => {
       const hit = matchFailure(rows, [`error: ${line}`]);
       check(
         notice(r)
-          ? `notice "${firstSpan(r).slice(0, 50)}" matches its line but is never a failure`
-          : `"${line.slice(0, 60)}" shows its own row's fix`,
+          ? `notice row ${at(r)} matches its line but is never a failure`
+          : `row ${at(r)}, fixture ${i + 1}: the line shows this row's fix`,
         notice(r) ? failurePatterns(r).some((p) => p.test(line)) && hit === null : hit === r,
-        hit ? hit.message.slice(0, 80) : "no match",
+        hit ? `matched ${at(hit)}` : "no match",
       );
-    }
+    });
   }
+  const orphans = Object.keys(FIXTURES).filter((k) => !rows.some((r) => firstSpan(r) === k));
   check(
     "every fixture belongs to a row still in the table",
-    Object.keys(FIXTURES).every((k) => rows.some((r) => firstSpan(r) === k)),
-    Object.keys(FIXTURES).filter((k) => !rows.some((r) => firstSpan(r) === k)).join(" | "),
+    orphans.length === 0,
+    orphans.map((k) => `${k.slice(0, 24)}...`).join(" | "),
   );
 
   const runRecord = { mode: "pretrain" as const, step: 2500, steps: 5000, lr: 0.01, auxLr: 0.003 };
