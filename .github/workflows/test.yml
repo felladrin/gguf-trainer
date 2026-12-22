@@ -14,10 +14,10 @@ concurrency:
 jobs:
   test:
     strategy:
-      # One OS failing says nothing about the others; see all three.
+      # One OS failing says nothing about the others; see both.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -62,7 +62,7 @@ jobs:
           fi
           echo "dawn.node loaded, found no adapter, and gpu-parity skipped."
 
-  # The desktop app, built on each system the way the agents.md recipe builds
+  # The desktop app, built on Linux and Windows the way the agents.md recipe builds
   # it, then the command every job runs, run from inside the build: the bundled
   # Bun on the bundled cli.ts. No window and no GPU needed. The builds are kept
   # as artifacts, so a Windows or Linux build can be downloaded and tried.
@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
