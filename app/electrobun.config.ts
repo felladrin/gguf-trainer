@@ -4,7 +4,7 @@ export default {
   app: {
     name: "GGUF Trainer",
     identifier: "dev.felladrin.gguf-trainer",
-    version: "0.1.0",
+    version: "3.0.0",
   },
   build: {
     mainProcess: "bun",
