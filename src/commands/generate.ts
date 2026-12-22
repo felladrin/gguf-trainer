@@ -15,7 +15,7 @@ import { requireGPU } from "../backend/webgpu.ts";
 import { type ChatMessage, DEFAULT_CHAT_TEMPLATE } from "../data/chat.ts";
 import { readGGUFFileHeader } from "../gguf/gguf.ts";
 import { readFileText } from "../io.ts";
-import type { Command, Values } from "../cli/args.ts";
+import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 
 export type ChatTemplateSource = "flag" | "checkpoint" | "default";
@@ -100,13 +100,55 @@ async function loadChatMessages(arg: string): Promise<ChatMessage[]> {
   return parseChatMessages(text);
 }
 
-async function run(v: Values) {
-  const path = v.str("model");
-  const chat = v.bool("chat");
-  const prompt = v.opt("prompt");
-  const messagesArg = v.opt("messages");
-  const templatePath = v.opt("template");
-  const maxNew = v.num("max-tokens");
+/** The sampler flags, shared with `battery` so both read a sample the same way. */
+export const SAMPLER_FLAGS: Flag[] = [
+  {
+    name: "temperature",
+    type: "number",
+    default: 0,
+    describe: "sampling temperature; 0 keeps greedy decoding",
+  },
+  {
+    name: "top-p",
+    type: "number",
+    default: 1,
+    describe:
+      "nucleus probability mass to sample from, taken after the temperature; 1 disables top-p; needs --temperature above 0",
+  },
+  {
+    name: "top-k",
+    type: "number",
+    default: 0,
+    describe:
+      "number of highest-logit tokens to sample from; 0 disables top-k; needs --temperature above 0",
+  },
+  {
+    name: "repeat-penalty",
+    type: "number",
+    default: 1,
+    describe:
+      "repetition penalty over the last 128 tokens; 1.15 matches SAMPLE_PRESET (1 = disabled)",
+  },
+  {
+    name: "seed",
+    type: "number",
+    default: 42,
+    describe:
+      "host-side sampling seed; the same model, prompt and flags reproduce output; needs --temperature above 0",
+  },
+];
+
+export interface Sampler {
+  temperature: number;
+  topP: number;
+  topK: number;
+  repeatPenalty: number;
+  repeatLastN: number;
+  seed: number;
+}
+
+/** Read and check the sampler flags. */
+export function samplerFromFlags(v: Values): Sampler {
   const temperature = v.num("temperature");
   const topP = v.num("top-p");
   const topK = v.num("top-k");
@@ -129,6 +171,18 @@ async function run(v: Values) {
       throw new UsageError(`--${name} only applies when sampling: pass --temperature above 0`);
     }
   }
+  return { temperature, topP, topK, repeatPenalty, repeatLastN: SAMPLE_PRESET.repeatLastN, seed };
+}
+
+async function run(v: Values) {
+  const path = v.str("model");
+  const chat = v.bool("chat");
+  const prompt = v.opt("prompt");
+  const messagesArg = v.opt("messages");
+  const templatePath = v.opt("template");
+  const maxNew = v.num("max-tokens");
+  const sampler = samplerFromFlags(v);
+  const { temperature, topP, topK, repeatPenalty, seed } = sampler;
   if (!chat) {
     if (messagesArg !== undefined) throw new UsageError("--messages only applies with --chat");
     if (templatePath !== undefined) throw new UsageError("--template only applies with --chat");
@@ -198,14 +252,7 @@ async function run(v: Values) {
           `repeat-last-n=${SAMPLE_PRESET.repeatLastN}`,
       );
     }
-    const ids = await greedyComplete(model, gpu, promptIds, maxNew, stop, {
-      repeatPenalty,
-      repeatLastN: SAMPLE_PRESET.repeatLastN,
-      temperature,
-      topP,
-      topK,
-      seed,
-    });
+    const ids = await greedyComplete(model, gpu, promptIds, maxNew, stop, sampler);
     const completion = tokenizer.decode(ids.slice(promptIds.length));
     console.log(v.bool("completion-only") ? completion : sourceText + completion);
   } finally {
@@ -284,40 +331,7 @@ There is no KV cache: every token re-forwards the trailing window.`,
       default: 60,
       describe: "how many tokens to generate before stopping",
     },
-    {
-      name: "temperature",
-      type: "number",
-      default: 0,
-      describe: "sampling temperature; 0 keeps greedy decoding",
-    },
-    {
-      name: "top-p",
-      type: "number",
-      default: 1,
-      describe:
-        "nucleus probability mass to sample from, taken after the temperature; 1 disables top-p; needs --temperature above 0",
-    },
-    {
-      name: "top-k",
-      type: "number",
-      default: 0,
-      describe:
-        "number of highest-logit tokens to sample from; 0 disables top-k; needs --temperature above 0",
-    },
-    {
-      name: "repeat-penalty",
-      type: "number",
-      default: 1,
-      describe:
-        "repetition penalty over the last 128 tokens; 1.15 matches SAMPLE_PRESET (1 = disabled)",
-    },
-    {
-      name: "seed",
-      type: "number",
-      default: 42,
-      describe:
-        "host-side sampling seed; the same model, prompt and flags reproduce output; needs --temperature above 0",
-    },
+    ...SAMPLER_FLAGS,
     {
       name: "completion-only",
       type: "boolean",
