@@ -2,7 +2,7 @@
 // output prefix) and must refuse to train a fresh vocab when neither exists.
 // Run: bun --no-install tests/tokenize-tokenizer.ts
 
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -153,6 +153,28 @@ try {
     "a failed run must leave the previous stamp as it was",
   );
   ok(!existsSync(`${outPrefix}.tokens.part`), "a failed run must not leave its .part file");
+
+  // 7. The tokenizer copy is written before the token file takes its final name,
+  //    so new tokens never sit beside an older tokenizer.json. Here the copy
+  //    cannot be written (a directory holds its name): the run fails and leaves
+  //    no token file under that prefix.
+  const blocked = join(dir, "blocked");
+  await mkdir(`${blocked}.tokenizer.json`);
+  const blockedRun = await run([
+    "tokenize",
+    "--text",
+    textPath,
+    "--out",
+    blocked,
+    "--tokenizer",
+    basePath,
+  ]);
+  ok(blockedRun.code !== 0, "a run that cannot write its tokenizer copy must fail");
+  ok(
+    !existsSync(`${blocked}.tokens`),
+    "a token file must not take its final name before the tokenizer copy is written",
+  );
+  ok(!existsSync(`${blocked}.tokens.part`), "the failed run must not leave its .part file");
 
   console.log("tokenize-tokenizer: all assertions passed");
 } finally {
