@@ -1,7 +1,7 @@
 // Run a parsed command with its run manifest written first (src/train/manifest.ts).
 //
 // Every command that writes an --out or --out-dir gets `<out>.run.json` before
-// it starts; a resume appends to it. A run refused with a usage error (exit 1)
+// it starts, except a --dry-run; a resume appends to it. A run refused with a usage error (exit 1)
 // never ran, so the previous manifest goes back as it was, and any folder made
 // for it is removed again.
 
@@ -81,7 +81,9 @@ export async function runWithManifest(
 ): Promise<void> {
   const v = parse(cmd, argv);
   const out = outputOf(cmd, (name) => v.opt(name));
-  if (out === null) return await cmd.run(v);
+  // A dry run checks the run and starts nothing, so there is nothing to record.
+  const dry = cmd.flags.some((f) => f.name === "dry-run") && v.bool("dry-run");
+  if (out === null || dry) return await cmd.run(v);
 
   const path = resolve(cwd, manifestPath(out));
   const previous = existsSync(path) ? readFileSync(path, "utf8") : null;

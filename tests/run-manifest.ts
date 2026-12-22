@@ -561,6 +561,32 @@ try {
   );
   await stampTokenFile(tokens, tok.export(), tok.vocabSize, bpt);
 
+  // A --dry-run checks a run and starts nothing, so it records nothing.
+  const dry = await cli([
+    "pretrain",
+    "--data",
+    tokens,
+    "--out",
+    join(outDir, "dry.gguf"),
+    "--steps",
+    "10",
+    "--hidden",
+    "64",
+    "--layers",
+    "1",
+    "--head-dim",
+    "16",
+    "--seq-len",
+    "8",
+    "--batch",
+    "1",
+    "--dry-run",
+  ], work);
+  ok(
+    !existsSync(manifestPath(join(outDir, "dry.gguf"))),
+    `pretrain --dry-run must write no run manifest (exit ${dry.code}): ${dry.err}`,
+  );
+
   // 6. GPU, when there is one: a tiny pretrain records its seeds and adapter, and re-runs.
   const tiny = [
     "pretrain",
