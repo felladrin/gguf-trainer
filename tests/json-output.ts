@@ -143,6 +143,20 @@ const CKPT_SHAPE = {
   poolMB: "number",
   stateMB: "number",
 };
+const EVAL_SHAPE = {
+  type: "string",
+  step: "number",
+  baseline: "boolean",
+  loss: "number",
+  windows: "number",
+  seqLen: "number",
+  kind: "string",
+  seed: "number",
+  file: "string",
+  data: "string",
+  holdout: "number",
+  regionTokens: "number",
+};
 const RESULT_SHAPE = {
   type: "string",
   mode: "string",
@@ -289,17 +303,28 @@ try {
     check("eval-loss setup: pretrain exit 0", pre.code === 0, pre.err.slice(-300));
 
     // --- pretrain --json, end to end on the same tiny shape ---
+    // Its own, larger corpus: --eval-every scores 32-token windows from the
+    // last 1%, which the shared one is too small to hold.
+    const runText = join(dir, "run.txt");
+    await writeFile(
+      runText,
+      "hello world, this is a tiny corpus\n<|endoftext|>\nanother small document here\n".repeat(
+        600,
+      ),
+    );
     const runJson = await cli([
       "pretrain",
       "--arch",
       "qwen3",
       "--data",
-      textPath,
+      runText,
       "--out",
       join(dir, "j.gguf"),
       "--steps",
       "4",
       "--checkpoint-every",
+      "2",
+      "--eval-every",
       "2",
       "--hidden",
       "64",
@@ -311,7 +336,12 @@ try {
       "1",
       "--json",
     ]);
-    check("pretrain --json: exit 0", runJson.code === 0, runJson.err.slice(-300));
+    check(
+      "pretrain --json: exit 0",
+      runJson.code === 0,
+      runJson.err.split("\n").filter((l) => l.startsWith("error")).join(" | ") ||
+        runJson.err.slice(-300),
+    );
     const objects: Record<string, unknown>[] = [];
     const notJson: string[] = [];
     for (const line of runJson.out.split("\n").filter((l) => l !== "")) {
@@ -335,6 +365,12 @@ try {
     );
     if (byType("step").length) snapshot("pretrain --json step", byType("step")[0], STEP_SHAPE);
     if (byType("ckpt").length) snapshot("pretrain --json ckpt", byType("ckpt")[0], CKPT_SHAPE);
+    check(
+      "pretrain --json --eval-every 2: eval objects at steps 2 and 4",
+      JSON.stringify(byType("eval").map((o) => o.step)) === "[2,4]",
+      JSON.stringify(byType("eval").map((o) => o.step)),
+    );
+    if (byType("eval").length) snapshot("pretrain --json eval", byType("eval")[0], EVAL_SHAPE);
     const result = byType("result")[0];
     if (result) {
       snapshot("pretrain --json result", result, RESULT_SHAPE);

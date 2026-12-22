@@ -47,6 +47,7 @@ import { STOP_FILE_ENV } from "../../../src/train/progress.ts";
 import {
   checkpointsFromFiles,
   flagValue,
+  heldOutFromLines,
   optimizerSidecarPath,
   parseRunLine,
   seriesFromLines,
@@ -643,6 +644,7 @@ export class JobRunner {
     const files = out ? this.scanCheckpointFiles(out) : [];
     return {
       series: seriesFromLines(lines),
+      heldOut: heldOutFromLines(lines),
       run: lines.map(parseRunLine).find((r) => r !== null) ?? null,
       checkpoints: checkpointsFromFiles(s.argv, lines, files).map((c) => ({
         ...c,

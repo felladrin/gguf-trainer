@@ -25,7 +25,12 @@ import {
   stepStats,
   timeAnchors,
 } from "../../shared/runs.ts";
-import { parseCkptLine, parseStepLine } from "../../../../src/train/progress.ts";
+import {
+  type EvalLine,
+  parseCkptLine,
+  parseEvalLine,
+  parseStepLine,
+} from "../../../../src/train/progress.ts";
 import { go, listen, rpc, state } from "../app.ts";
 import { LossChart } from "../chart.ts";
 import { badge, basename, button, el, kids, note, when } from "../dom.ts";
@@ -87,7 +92,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   /** The CLI's Run line, for the chart's units and phase markers: from the whole log, or live. */
   let runShape: RunShape | null = null;
   // Points that arrive while the whole-log series loads; replayed after it, past its last step.
-  let early: { step: number; loss: number; ckpt: boolean }[] | null = [];
+  let early: ({ step: number; loss: number; ckpt: boolean } | EvalLine)[] | null = [];
   let checkpoints: (Checkpoint & { at: number | null })[] = [];
   /** Checkpoint paths picked for the prompt battery; kept across redraws of the table. */
   const picked = new Set<string>();
@@ -330,7 +335,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   const refreshSeries = async () => {
     const s = await rpc.request.getRunSeries({ id });
     checkpoints = s.checkpoints;
-    chart?.set(s.series, s.checkpoints.map((c) => c.step));
+    chart?.set(s.series, s.checkpoints.map((c) => c.step), s.heldOut);
     renderCheckpoints();
   };
 
@@ -524,12 +529,15 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       checkpoints = s.checkpoints;
       runShape ??= s.run;
       chart!.setRun(runShape, timeAnchors(state.runs.get(id) ?? r0));
-      chart!.set(s.series, s.checkpoints.map((c) => c.step));
+      chart!.set(s.series, s.checkpoints.map((c) => c.step), s.heldOut);
       const last = s.series.steps.at(-1) ?? -Infinity;
       const lastCkpt = s.checkpoints.at(-1)?.step ?? -Infinity;
+      const lastEval = s.heldOut.steps.at(-1) ?? -Infinity;
       for (const p of early ?? []) {
-        if (p.ckpt && p.step > lastCkpt) chart!.addCheckpoint(p.step);
-        if (!p.ckpt && p.step > last) chart!.add(p.step, p.loss);
+        if ("baseline" in p) {
+          if (p.step > lastEval) chart!.addHeldOut(p);
+        } else if (p.ckpt && p.step > lastCkpt) chart!.addCheckpoint(p.step);
+        else if (!p.ckpt && p.step > last) chart!.add(p.step, p.loss);
       }
       early = null;
       renderCheckpoints();
@@ -563,10 +571,13 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       for (const l of fresh) {
         const s = parseStepLine(l.text);
         const c = parseCkptLine(l.text);
+        const e = parseEvalLine(l.text);
         if (early && s) early.push({ step: s.step, loss: s.loss, ckpt: false });
         else if (early && c) early.push({ step: c.step, loss: c.loss, ckpt: true });
+        else if (early && e) early.push(e);
         else if (s) chart?.add(s.step, s.loss);
         else if (c) chart?.addCheckpoint(c.step);
+        else if (e) chart?.addHeldOut(e);
         else if (!runShape) {
           runShape = parseRunLine(l.text);
           if (runShape) chart?.setRun(runShape, timeAnchors(state.runs.get(id) ?? r0));

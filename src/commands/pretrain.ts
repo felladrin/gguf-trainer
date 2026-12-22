@@ -35,6 +35,7 @@ import {
   HELD_OUT_DEFAULTS,
   heldOutFrom,
   heldOutStarts,
+  type HeldOutWindows,
   holdoutKind,
   mean,
   scoreWindows,
@@ -221,17 +222,16 @@ async function printBaseline(
   data: string,
   file: string,
   step: number,
-  seqLen: number,
+  w: HeldOutWindows,
   lossChunk: number,
 ): Promise<void> {
-  const w = { ...HELD_OUT_DEFAULTS, seqLen };
   const starts = heldOutStarts(src.length, w);
   try {
     if (typeof starts === "string") throw new Error(starts);
     gpu.install();
     let loss: number;
     try {
-      loss = mean(await scoreWindows(gpu, model, src, starts, seqLen, lossChunk));
+      loss = mean(await scoreWindows(gpu, model, src, starts, w.seqLen, lossChunk));
     } finally {
       gpu.uninstall();
     }
@@ -480,6 +480,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // a shader-compile error rather than a usage error.
   const badChunk = lossChunkValueError(lossChunk);
   if (badChunk) die(badChunk);
+  const evalEvery = v.has("eval-every") ? v.num("eval-every") : 0;
+  if (v.has("eval-every") && !(Number.isInteger(evalEvery) && evalEvery > 0)) {
+    die(`--eval-every must be a whole number of steps above 0, got ${evalEvery}`);
+  }
   const resumePath = v.opt("resume");
   const outPath = v.str("out");
   const name = v.opt("name") ?? (mode === "finetune" ? "finetune" : "pretrain-base");
@@ -889,11 +893,65 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     if (fdrift > 1e-3 + 1e-3 * Math.abs(gpuLoss)) die("chunked/dense loss probe failed");
   }
 
-  if (resumePath) {
+  // Issue #145: eval-loss's fixed windows, scored on the live weights every
+  // --eval-every steps, so `[eval @ N]` equals eval-loss on the checkpoint of
+  // step N. The held-out file a split wrote (tokenize/pretrain --holdout) when
+  // there is one, else the tail of the training stream, as eval-loss's default.
+  // A resumed run's baseline (#146) scores the same windows, so the baseline and
+  // these scores read as one series.
+  const split = holdoutPath(srcPath);
+  const heldOutData = existsSync(split) ? split : srcPath;
+  const heldOutWindows: HeldOutWindows = {
+    ...HELD_OUT_DEFAULTS,
+    seqLen,
+    holdout: heldOutData === split ? 1 : HELD_OUT_DEFAULTS.holdout,
+  };
+  let heldOut: TokenSource | null = null;
+  if (evalEvery > 0 || resumePath) {
+    heldOut = heldOutData === split ? await diskTokenSource(split, tokenBytes(cfg.vocabSize)) : src;
+  }
+  let scoreHeldOut: ((step: number) => Promise<void>) | undefined;
+  if (evalEvery > 0 && heldOut) {
+    const data = heldOutData;
+    const w = heldOutWindows;
+    const starts = heldOutStarts(heldOut.length, w);
+    if (typeof starts === "string") die(`--eval-every: ${data}: ${starts}`);
+    const lo = heldOutFrom(heldOut.length, w.holdout);
+    assertCorpusFitsVocab(heldOut, cfg.vocabSize, data, { from: lo });
+    const scored = heldOut;
+    console.log(
+      `Held-out eval every ${evalEvery} steps: ${w.windows} x ${seqLen} tok of ${data} ` +
+        `(${holdoutKind(w.holdout)}, seed ${w.seed})`,
+    );
+    scoreHeldOut = async (step) => {
+      // The backend is installed by the training loop, and stays so.
+      const loss = mean(await scoreWindows(gpu, model, scored, starts, seqLen, lossChunk));
+      console.log(formatEvalLine({
+        step,
+        baseline: false,
+        loss,
+        ...w,
+        kind: holdoutKind(w.holdout),
+        file: outPath,
+        data,
+        regionTokens: scored.length - lo,
+      }));
+    };
+  }
+  if (resumePath && heldOut) {
     // The file's own step, as eval-loss --json reports it, so a later eval of
     // the same file lands beside this score; --start-step without a record.
     const fileStep = recorded?.step ?? startStep;
-    await printBaseline(gpu, model, src, srcPath, resumePath, fileStep, seqLen, lossChunk);
+    await printBaseline(
+      gpu,
+      model,
+      heldOut,
+      heldOutData,
+      resumePath,
+      fileStep,
+      heldOutWindows,
+      lossChunk,
+    );
   }
 
   const groups = lora ? lora.groups : model.paramGroups();
@@ -1085,6 +1143,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     startStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
+    evalEvery,
+    // A score carries the step of the file that holds its weights: a periodic
+    // checkpoint records its own step, and --out records the step count.
+    onEval: scoreHeldOut &&
+      ((localStep) =>
+        scoreHeldOut(startStep + localStep === steps - 1 ? steps : startStep + localStep)),
     shouldStop: () => stop.requested,
     onCheckpoint: async (localStep, stopping) => {
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_STOP=1 so
@@ -1149,6 +1213,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     },
   });
   src.close();
+  if (heldOut !== src) heldOut?.close();
   injectSource?.close();
   if (stop.savedAt !== null) {
     stop.dispose();
@@ -1363,6 +1428,13 @@ const SHARED_FLAGS: Flag[] = [
     type: "number",
     placeholder: "MIN",
     describe: "also write it whenever this many minutes have passed since the last one",
+  },
+  {
+    name: "eval-every",
+    type: "number",
+    placeholder: "N",
+    describe:
+      "score eval-loss's fixed held-out windows every N steps (and on the last); the <data>.holdout.tokens split when present, else the data's last 1%",
   },
   {
     name: "keep-checkpoints",

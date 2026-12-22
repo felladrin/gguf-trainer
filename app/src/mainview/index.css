@@ -23,6 +23,8 @@
   --warn: #8f5d00;
   --code-bg: #f0f0ec;
   --chart-raw: color-mix(in srgb, var(--muted) 45%, transparent);
+  /* Checked with the dataviz palette validator against --accent, --ok and --warn. */
+  --chart-heldout: #c2407a;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: 14px;
   line-height: 1.5;
@@ -42,6 +44,7 @@
     --bad: #f08a80;
     --warn: #e0b35c;
     --code-bg: #18191b;
+    --chart-heldout: #e8669b;
   }
 }
 
@@ -843,6 +846,10 @@ details.more > .fields {
 
 .key.ckpt {
   border-top: 2px dashed var(--ok);
+}
+
+.key.heldout {
+  border-color: var(--chart-heldout);
 }
 
 .link.best {

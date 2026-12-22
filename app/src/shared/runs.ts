@@ -3,7 +3,13 @@
 
 import type { FormValues } from "./argv.ts";
 import type { CliCommand } from "./schema.ts";
-import { parseCkptLine, parseStepLine, type StepLine } from "../../../src/train/progress.ts";
+import {
+  type EvalLine,
+  parseCkptLine,
+  parseEvalLine,
+  parseStepLine,
+  type StepLine,
+} from "../../../src/train/progress.ts";
 
 /** The value after `--name` in an argv, or null when the flag is absent. */
 export function flagValue(argv: string[], name: string): string | null {
@@ -384,6 +390,34 @@ export function seriesFromLines(lines: string[], into: Series = { steps: [], los
     }
   }
   return into;
+}
+
+/** The held-out scores (`[eval @ N]` lines) of one eval set, by step. */
+export interface HeldOutSeries extends Series {
+  /** The eval set every point shares, or null before the first. */
+  set: string | null;
+}
+
+/**
+ * `series` with one more held-out score. Points share a line only when they
+ * measure the same thing (data, holdout, windows, seqLen and seed); a score of
+ * another set starts the line over, so the latest set is the one drawn.
+ */
+export function addHeldOut(series: HeldOutSeries, e: EvalLine): HeldOutSeries {
+  const set = JSON.stringify([e.data, e.holdout, e.windows, e.seqLen, e.seed]);
+  if (set !== series.set) return { set, steps: [e.step], losses: [e.loss] };
+  series.steps.push(e.step);
+  series.losses.push(e.loss);
+  return series;
+}
+
+export function heldOutFromLines(lines: string[]): HeldOutSeries {
+  let series: HeldOutSeries = { set: null, steps: [], losses: [] };
+  for (const line of lines) {
+    const e = parseEvalLine(line);
+    if (e) series = addHeldOut(series, e);
+  }
+  return series;
 }
 
 /**

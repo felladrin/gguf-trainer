@@ -6,7 +6,7 @@ import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
 import type { RecipeState } from "./recipes.ts";
 import type { ScoreRead } from "./compare.ts";
-import type { Checkpoint, RunAgainPlan, RunShape, Series } from "./runs.ts";
+import type { Checkpoint, HeldOutSeries, RunAgainPlan, RunShape, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
 
 export type { LogLine };
@@ -57,6 +57,8 @@ export type AppRPC = {
         params: { id: string };
         response: {
           series: Series;
+          /** The `[eval @ N]` scores (--eval-every), of the latest eval set. */
+          heldOut: HeldOutSeries;
           /** The CLI's startup Run line, or null before it is printed. */
           run: RunShape | null;
           checkpoints: (Checkpoint & { at: number | null })[];

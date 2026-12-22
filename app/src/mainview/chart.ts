@@ -2,11 +2,14 @@
 // is drawn is decimated to the canvas width (shared/runs.ts), so a 100k-step run
 // costs the same to draw as a short one.
 
+import type { EvalLine } from "../../../src/train/progress.ts";
 import type { TrendLine } from "../shared/compare.ts";
 import {
+  addHeldOut,
   type ChartX,
   decimate,
   defaultSmoothing,
+  type HeldOutSeries,
   leastSquares,
   lossAxisValue,
   type RunShape,
@@ -58,6 +61,10 @@ export class LossChart {
   /** Each point's x in the chosen unit, recomputed every frame. */
   private xs: number[] = [];
   private ckpts: number[] = [];
+  private heldOut: HeldOutSeries = { set: null, steps: [], losses: [] };
+  /** Each held-out score's x in the chosen unit, recomputed every frame. */
+  private heldXs: number[] = [];
+  private heldOutKey = el("span", { className: "chart-heldout-key" });
   private run: RunShape | null = null;
   private anchors: TimeAnchor[] = [];
   private unit: ChartX = "steps";
@@ -123,8 +130,11 @@ export class LossChart {
         "checkpoint  ",
         el("span", { className: "key phase" }),
         "schedule phase",
+        this.heldOutKey,
       ),
     );
+    this.heldOutKey.append("  ", el("span", { className: "key heldout" }), "held-out loss");
+    this.heldOutKey.hidden = true;
     this.canvas.onmousemove = (e) => {
       this.hover = this.nearest(e.offsetX);
       this.schedule();
@@ -140,9 +150,16 @@ export class LossChart {
     this.resize.disconnect();
   }
 
-  set(series: Series, checkpoints: number[]) {
+  set(series: Series, checkpoints: number[], heldOut?: HeldOutSeries) {
     this.series = series;
     this.ckpts = checkpoints;
+    if (heldOut) this.heldOut = heldOut;
+    this.changed();
+  }
+
+  /** One `[eval @ N]` score: drawn as a second line, on the same axes. */
+  addHeldOut(e: EvalLine) {
+    this.heldOut = addHeldOut(this.heldOut, e);
     this.changed();
   }
 
@@ -179,6 +196,11 @@ export class LossChart {
   private changed() {
     const { steps, losses } = this.series;
     const n = steps.length;
+    const h = this.heldOut;
+    this.heldOutKey.hidden = h.steps.length === 0;
+    const heldOutText = h.steps.length
+      ? `, held-out loss ${h.losses.at(-1)!.toFixed(4)} at step ${h.steps.at(-1)}`
+      : "";
     this.canvas.setAttribute(
       "aria-label",
       n === 0
@@ -187,7 +209,7 @@ export class LossChart {
           steps[n - 1]
         }, last loss ${losses[n - 1].toFixed(4)}, ${this.ckpts.length} checkpoint${
           this.ckpts.length === 1 ? "" : "s"
-        }`,
+        }${heldOutText}`,
     );
     for (const o of this.unitSelect.options) {
       const at = xAxis(o.value as ChartX, this.run, this.anchors);
@@ -213,8 +235,10 @@ export class LossChart {
 
   private geometry() {
     const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
-    const x0 = this.xs[0] ?? 0;
-    const last = this.xs.at(-1) ?? x0;
+    // A held-out score can fall outside the step lines: a resumed run's baseline
+    // before the first, and the last score, labelled with the step --out records.
+    const x0 = Math.min(this.xs[0] ?? 0, this.heldXs[0] ?? Infinity);
+    const last = Math.max(this.xs.at(-1) ?? x0, this.heldXs.at(-1) ?? -Infinity);
     const x1 = last > x0 ? last : x0 + 1;
     return {
       w,
@@ -244,6 +268,7 @@ export class LossChart {
     const { unit, at } = this.axis();
     // Once per frame, not per point: O(n), and well under a millisecond at 100k.
     this.xs = steps.map(at);
+    this.heldXs = this.heldOut.steps.map(at);
     const position = this.smoothAt ?? smoothingPosition(defaultSmoothing(losses.length));
     const alpha = smoothingAlpha(position);
     this.slider.value = String(position);
@@ -272,6 +297,7 @@ export class LossChart {
     const log = this.logScale;
     const ys = losses.map((l) => lossAxisValue(l, log));
     const sm = this.smoothed?.map((l) => lossAxisValue(l, log)) ?? null;
+    const hys = this.heldOut.losses.map((l) => lossAxisValue(l, log));
     const picked = decimate(
       this.series,
       0,
@@ -285,6 +311,11 @@ export class LossChart {
         lo = Math.min(lo, v);
         hi = Math.max(hi, v);
       }
+    }
+    for (const v of hys) {
+      if (!Number.isFinite(v)) continue;
+      lo = Math.min(lo, v);
+      hi = Math.max(hi, v);
     }
     if (!Number.isFinite(lo)) return message("No loss above 0 to draw on a log scale.");
     if (hi - lo < 1e-6) {
@@ -409,6 +440,30 @@ export class LossChart {
       g.stroke();
       g.setLineDash([]);
     }
+    // Held-out scores: few points (one per --eval-every), each with a dot, so the
+    // line is told from the others by shape as well as color.
+    if (hys.length) {
+      g.strokeStyle = g.fillStyle = color("--chart-heldout");
+      g.lineWidth = 2;
+      g.beginPath();
+      let open = false;
+      for (const [k, v] of hys.entries()) {
+        if (!Number.isFinite(v)) {
+          open = false;
+          continue;
+        }
+        if (open) g.lineTo(sx(this.heldXs[k]), sy(v));
+        else g.moveTo(sx(this.heldXs[k]), sy(v));
+        open = true;
+      }
+      g.stroke();
+      for (const [k, v] of hys.entries()) {
+        if (!Number.isFinite(v)) continue;
+        g.beginPath();
+        g.arc(sx(this.heldXs[k]), sy(v), 3, 0, Math.PI * 2);
+        g.fill();
+      }
+    }
     g.restore();
 
     // Hover.
@@ -434,9 +489,14 @@ export class LossChart {
       this.readout.textContent = `${where(i)}   loss ${losses[i].toFixed(4)}${smoothedText(i)}`;
     } else {
       const last = steps.length - 1;
+      const ho = this.heldOut;
       this.readout.textContent = `${steps.length} steps, at ${where(last)}   latest loss ${
         losses[last].toFixed(4)
-      }${smoothedText(last)}`;
+      }${smoothedText(last)}${
+        ho.steps.length
+          ? `   held-out ${ho.losses.at(-1)!.toFixed(4)} (step ${ho.steps.at(-1)})`
+          : ""
+      }`;
     }
   }
 }

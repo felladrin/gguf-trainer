@@ -147,6 +147,15 @@ export interface TrainGpuResidentOpts {
    */
   onCheckpoint?: (step: number, stopping: boolean) => void | Promise<void>;
   /**
+   * Held-out scoring: every `evalEvery` steps, and on the last step, `onEval`
+   * scores the weights as that step's optimizer update left them, on the device,
+   * before the checkpoint of the same step. Forward only, so the weights,
+   * optimizer state and rng stream are as they were. Not on a stop request's
+   * step, which saves and returns as quickly as it can.
+   */
+  evalEvery?: number;
+  onEval?: (step: number) => Promise<void>;
+  /**
    * Polled once per step, after the optimizer step is flushed. When it returns
    * true the loop logs that step, writes a checkpoint through `onCheckpoint`
    * (whether or not one was due) and returns, leaving the remaining steps
@@ -319,6 +328,13 @@ export async function trainLMGpuResident(
       if (step % logEvery === 0 || step === opts.steps - 1 || stop) {
         history.push({ step, loss: avg });
         if (opts.onLog) opts.onLog(step, avg, { auxGradNorm: await opt.auxGradNorm() });
+      }
+
+      if (
+        opts.onEval && opts.evalEvery && !stop &&
+        ((step > 0 && step % opts.evalEvery === 0) || step === opts.steps - 1)
+      ) {
+        await opts.onEval(step);
       }
 
       const dueByStep = !!opts.checkpointEvery && step % opts.checkpointEvery === 0;
