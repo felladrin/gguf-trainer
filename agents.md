@@ -154,7 +154,11 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    both values. A mode change on a continuation or unfinished resume is also refused; an explicit
    new run uses `--start-step 0` (or a finished run without `--start-step`). Keep the flags constant
    across resumes and move `--start-step` only. Differences in `--batch`, `--seq-len`, `--lora-rank`,
-   data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1.
+   data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1. Each
+   step's windows are drawn from the global step, so with the same flags a resumed run trains on
+   the batches the uninterrupted run would have, and their loss curves compare step by step. A
+   checkpoint from before this rule resumes on different (still random) batches than its own run
+   drew, so that comparison holds only for runs started after it.
 7. **`--seq-len` must fit `--max-seq`,** checked before the GPU is requested, and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.

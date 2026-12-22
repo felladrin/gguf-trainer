@@ -2,7 +2,7 @@
 // stream, compute next-token cross-entropy, backprop, optimizer step.
 // Optimizer-agnostic: pass an AdamW or Muon instance.
 
-import { backward } from "../model/autograd.ts";
+import { backward, mulberry32 } from "../model/autograd.ts";
 import { sequenceLoss } from "./loss.ts";
 import type { LanguageModel } from "../model/arch.ts";
 import type { Optimizer } from "./optimizer.ts";
@@ -17,7 +17,10 @@ export interface TrainOpts {
   batchPerStep: number; // sequences accumulated per optimizer step
   optimizer: Optimizer;
   logEvery?: number;
-  rng?: () => number;
+  /** Window seed: each step's windows come from stepWindows(seed, startStep + step). */
+  seed: number;
+  /** The global step this call's step 0 is: a resumed run passes the step it resumes at. */
+  startStep?: number;
   onLog?: (step: number, loss: number) => void;
   /** WSD (or any) lr-multiplier by step; applied before each optimizer step. */
   schedule?: (step: number) => number;
@@ -65,9 +68,53 @@ export function sampleWindowStart(length: number, seqLen: number, rng: () => num
   return Math.floor(rng() * (maxStart + 1));
 }
 
+/**
+ * One 32-bit seed from a seed and a step: two rounds of the murmur3/splitmix32
+ * finalizer. Neighboring steps must not get correlated generators, which
+ * `seed + step` into mulberry32 would give.
+ */
+export function hash32(seed: number, step: number): number {
+  const fmix = (h: number) => {
+    h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+    return (h ^ (h >>> 16)) >>> 0;
+  };
+  return fmix(fmix((seed + 0x9e3779b9) | 0) ^ step);
+}
+
+export interface StepWindowOpts {
+  seed: number;
+  /** The global step: the same windows whether or not the run was resumed before it. */
+  step: number;
+  batch: number;
+  seqLen: number;
+  /** Length of the main token stream. */
+  length: number;
+  /** Decay-phase injection: from global step `fromStep`, each window comes from the inject stream with probability `frac`. */
+  inject?: { length: number; frac: number; fromStep: number };
+}
+
+/**
+ * The windows of one step, one per micro-batch: a pure function of the seed and
+ * the global step, so a run resumed at step K draws for every later step the
+ * windows the uninterrupted run would have. Both training paths call it, which
+ * keeps them on the same batches.
+ */
+export function stepWindows(o: StepWindowOpts): { start: number; inject: boolean }[] {
+  const rng = mulberry32(hash32(o.seed, o.step));
+  const inj = o.inject;
+  const injectOn = inj !== undefined && o.step >= inj.fromStep && inj.frac > 0 &&
+    windowMaxStart(inj.length, o.seqLen) >= 0;
+  return Array.from({ length: o.batch }, () => {
+    // The decision is drawn only while injection is on, so turning it on for
+    // later steps does not move the windows of earlier ones.
+    const inject = injectOn && rng() < inj!.frac;
+    return { start: sampleWindowStart(inject ? inj!.length : o.length, o.seqLen, rng), inject };
+  });
+}
+
 export function trainLM(model: LanguageModel, opts: TrainOpts): { step: number; loss: number }[] {
   const opt = opts.optimizer;
-  const rng = opts.rng ?? Math.random;
   const logEvery = opts.logEvery ?? 20;
   const tokens = toTokenSource(opts.tokens);
   if (windowMaxStart(tokens.length, opts.seqLen) < 0) {
@@ -81,8 +128,14 @@ export function trainLM(model: LanguageModel, opts: TrainOpts): { step: number; 
     opt.zeroGrad();
     let lossSum = 0;
 
-    for (let b = 0; b < opts.batchPerStep; b++) {
-      const start = sampleWindowStart(tokens.length, opts.seqLen, rng);
+    const draws = stepWindows({
+      seed: opts.seed,
+      step: (opts.startStep ?? 0) + step,
+      batch: opts.batchPerStep,
+      seqLen: opts.seqLen,
+      length: tokens.length,
+    });
+    for (const { start } of draws) {
       const inputIds = tokens.window(start, opts.seqLen);
       const targetIds = tokens.window(start + 1, opts.seqLen);
       if (opts.supervised) maskWindow(targetIds, opts.supervised, start + 1);
