@@ -76,6 +76,17 @@ try {
     `exit ${r.code}: ${r.err.trim()}`,
   );
   check("export: the refusal makes no folder", !fs.existsSync(missing));
+
+  // Without --out-dir the folder is the model's own: a missing one means the
+  // --model path is wrong, so the message must be about --model.
+  const gone = path.join(dir, "gone", "m.gguf");
+  const noOutDir = cli("export", "--model", gone, "--name", "M", "--quants", "f32");
+  check(
+    "export: with no --out-dir, a --model in a missing folder blames --model",
+    noOutDir.code === 1 && noOutDir.err.includes(`cannot read ${gone}`) &&
+      !noOutDir.err.includes("--out-dir"),
+    `exit ${noOutDir.code}: ${noOutDir.err.trim()}`,
+  );
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

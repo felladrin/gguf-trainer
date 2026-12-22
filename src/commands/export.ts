@@ -33,7 +33,9 @@ async function run(v: Values) {
   const inPath = v.str("model");
   const name = v.str("name");
   const outDir = withTrailingSep(v.opt("out-dir") ?? dirname(inPath));
-  if (!existsSync(outDir)) {
+  // Only a folder the user named: the default is the model's own folder, and a
+  // missing one there is a wrong --model, which the read below reports as such.
+  if (v.has("out-dir") && !existsSync(outDir)) {
     throw new UsageError(`the folder of --out-dir does not exist: ${resolve(outDir)}`);
   }
   const quants = parseQuantList(v.str("quants"));
