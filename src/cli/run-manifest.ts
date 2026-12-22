@@ -60,9 +60,11 @@ export function buildEntry(cmd: Command, argv: string[], cwd: string, base: stri
     command: cmd.name,
     argv: rel.argv,
     pathFlags: rel.pathFlags,
+    rootUp: rel.rootUp,
+    external: rel.external,
     date: new Date().toISOString(),
     versions: { cli: cliVersion(), bun: Bun.version, webgpu: webgpuVersion() },
-    stamps: stampsOf(rel.files, base),
+    stamps: stampsOf(rel.files),
     seed: cmd.flags.some((f) => f.name === "seed")
       ? v.num("seed")
       : cmd.name === "pretrain" || cmd.name === "finetune"
@@ -88,7 +90,12 @@ export async function runWithManifest(
   const manifest: RunManifest = resuming && previous !== null
     ? { ...parseManifest(previous, path), runs: [...parseManifest(previous, path).runs, entry] }
     : { format: MANIFEST_FORMAT, runs: [entry] };
-  const made = mkdirSync(dirname(path), { recursive: true });
+  // The deepest folder that already exists, found before making any, so the
+  // cleanup below compares paths built from one source. It once used
+  // mkdirSync's return value, which did not match on Windows.
+  let existed = dirname(path);
+  while (!existsSync(existed)) existed = dirname(existed);
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
   setActiveManifest({ path, manifest });
   try {
@@ -98,7 +105,7 @@ export async function runWithManifest(
       if (previous === null) rmSync(path, { force: true });
       else writeFileSync(path, previous);
       // Folders made for this manifest, leaf first, while the run left them empty.
-      for (let d = dirname(path); made && d.startsWith(made); d = dirname(d)) {
+      for (let d = dirname(path); d !== existed && d !== dirname(d); d = dirname(d)) {
         if (!existsSync(d) || readdirSync(d).length > 0) break;
         rmdirSync(d);
       }

@@ -7,13 +7,19 @@
 // came from. A resume appends an entry, so the original argv and every resume's
 // argv are kept in order.
 //
-// Sharing is the point, so the file holds no absolute path: every path value is
-// stored relative to the manifest's own folder, with `/` separators, and the
-// flags holding one are listed in `pathFlags`. It holds no environment, no
-// token, no cwd and no user name. Hugging Face dataset ids and URLs stay as given.
+// Sharing is the point, so the file holds no absolute path, home path or user
+// name. Every path value is stored relative to the run's tree root, with `/`
+// separators and never a `..`: the nearest folder holding the manifest and the
+// run's files, `rootUp` folders above the manifest. A file that would put the
+// tree root at the filesystem root or above the home folder (data in the home
+// folder, output under the OS temp folder) is stored as its file name alone and
+// listed in `external`, so `rerun` asks for a --root holding it instead of
+// guessing. It holds no environment, no token, no cwd. Hugging Face dataset ids
+// and URLs stay as given.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { UsageError } from "../cli/args.ts";
 import type { TokenFileId } from "../data/tokens.ts";
 
@@ -21,13 +27,17 @@ export const MANIFEST_FORMAT = 1;
 
 export interface RunEntry {
   command: string;
-  /** The argv after the command name, with path values relative to the manifest's folder. */
+  /** The argv after the command name, with path values relative to the tree root. */
   argv: string[];
   /** Flags whose values in `argv` are paths (comma-separated where the flag takes several). */
   pathFlags: string[];
+  /** How many folders above the manifest the tree root is; null when it cannot be said safely. */
+  rootUp: number | null;
+  /** Path values stored as a file name alone, because their folder would leak a home path. */
+  external: string[];
   date: string;
   versions: { cli: string; bun: string; webgpu: string };
-  /** Each `.tokens` input, by its path in `argv`, with its `.id` stamp (null when unstamped). */
+  /** Each `.tokens` input, by its value in `argv`, with its `.id` stamp (null when unstamped). */
   stamps: Record<string, TokenFileId | null>;
   /** The command's --seed, or the fixed seeds a training run uses, or null when it has none. */
   seed: number | Record<string, number> | null;
@@ -103,50 +113,138 @@ const isOutput = (path?: string | null) =>
   path === "file-out" || path === "prefix-out" || path === "dir-out";
 
 /**
- * The argv with every path value made relative to `base` (the manifest's
- * folder), and which flags hold paths. An output path is always a path. An
- * input value is a path when it is absolute or names something on disk; a
- * relative value naming nothing (a Hugging Face id) or a URL stays as given.
+ * A folder paths may be written relative to without naming the machine: not
+ * the filesystem root, and not a folder above the home folder (the climb from
+ * there back down names the user).
+ */
+function shareable(dir: string): boolean {
+  const home = homedir();
+  return dirname(dir) !== dir &&
+    !(home !== dir && home.startsWith(dir.endsWith(sep) ? dir : dir + sep));
+}
+
+/** The nearest folder holding both, or null across drives. */
+function commonDir(a: string, b: string): string | null {
+  let d = a;
+  for (;;) {
+    const rel = relative(d, b);
+    if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep)) return d;
+    if (dirname(d) === d) return null;
+    d = dirname(d);
+  }
+}
+
+const depth = (from: string, to: string) => {
+  const rel = relative(from, to);
+  return rel === "" ? 0 : rel.split(sep).length;
+};
+
+/**
+ * The argv with every path value made relative to the tree root (see the file
+ * header), which flags hold paths, and each input file by its stored value. An
+ * output path is always a path. An input value is a path when it is absolute or
+ * names something on disk; a relative value naming nothing (a Hugging Face id)
+ * or a URL stays as given.
  */
 export function relativizeArgv(
   cmd: FlagSpec,
   argv: string[],
   cwd: string,
   base: string,
-): { argv: string[]; pathFlags: string[]; files: string[] } {
-  const pathFlags = new Set<string>();
-  const files: string[] = [];
-  const out = mapValues(cmd, argv, (f, value) => {
-    if (!f.path) return value;
-    const parts = value.split(",");
-    const isPath = (p: string) =>
-      isOutput(f.path) || isAbsolute(p) ||
-      (!/^[a-z]+:\/\//i.test(p) && p.length > 0 && existsSync(resolve(cwd, p)));
-    if (!parts.every(isPath)) return value;
-    pathFlags.add(f.name);
-    return parts.map((p) => {
-      const abs = resolve(cwd, p);
-      if (!isOutput(f.path)) files.push(abs);
-      return relativeTo(base, abs, f.name);
-    }).join(",");
+): {
+  argv: string[];
+  pathFlags: string[];
+  rootUp: number | null;
+  external: string[];
+  files: { abs: string; stored: string }[];
+} {
+  // First pass: which values are paths, and the tree root they share.
+  const found: { flag: string; abs: string; output: boolean }[] = [];
+  const isPath = (f: FlagSpec["flags"][number], p: string) =>
+    isOutput(f.path) || isAbsolute(p) ||
+    (!/^[a-z]+:\/\//i.test(p) && p.length > 0 && existsSync(resolve(cwd, p)));
+  mapValues(cmd, argv, (f, value) => {
+    if (f.path && value.split(",").every((p) => isPath(f, p))) {
+      for (const p of value.split(",")) {
+        found.push({ flag: f.name, abs: resolve(cwd, p), output: isOutput(f.path) });
+      }
+    }
+    return value;
   });
-  return { argv: out, pathFlags: [...pathFlags], files };
-}
-
-function relativeTo(base: string, abs: string, flag: string): string {
-  const rel = relative(base, abs);
-  if (isAbsolute(rel)) {
-    throw new UsageError(
-      `--${flag} ${abs} cannot be written relative to ${base} (another drive?), and the run ` +
-        `manifest holds no absolute path; keep the files on the same drive as the manifest`,
-    );
+  let root: string | null = shareable(base) ? base : null;
+  const externalAbs = new Set<string>();
+  for (const { abs } of found) {
+    const c = root === null ? null : commonDir(root, abs);
+    if (c !== null && shareable(c)) root = c;
+    else externalAbs.add(abs);
   }
-  return toSlash(rel);
+  const store = (abs: string) =>
+    externalAbs.has(abs) || root === null ? basename(abs) : toSlash(relative(root, abs));
+
+  const pathFlags = new Set(found.map((x) => x.flag));
+  const out = mapValues(
+    cmd,
+    argv,
+    (f, value) =>
+      pathFlags.has(f.name) ? value.split(",").map((p) => store(resolve(cwd, p))).join(",") : value,
+  );
+  return {
+    argv: out,
+    pathFlags: [...pathFlags],
+    rootUp: root === null ? null : depth(root, base),
+    external: [...new Set([...externalAbs].map((abs) => basename(abs)))],
+    files: found.filter((x) => !x.output).map((x) => ({ abs: x.abs, stored: store(x.abs) })),
+  };
 }
 
 const fromSlash = (root: string, rel: string) => join(root, ...rel.split("/"));
 
-/** The entry's argv with its path values resolved against `root`. */
+/**
+ * Why a stored path value cannot be trusted under a root: the manifest promises
+ * relative paths without `..`, so anything else came from somewhere else.
+ */
+function unsafeValue(value: string): string | null {
+  if (value === "") return "is empty";
+  if (isAbsolute(value) || /^[a-zA-Z]:/.test(value) || value.startsWith("~")) {
+    return "is absolute, and a run manifest holds only relative paths";
+  }
+  if (value.includes("\\")) return "uses a backslash; a run manifest separates with /";
+  if (value.split("/").includes("..")) return "climbs out of --root with ..";
+  return null;
+}
+
+/**
+ * Refuse an entry from a manifest someone else may have written before it runs:
+ * every value of a flag the CLI declares a path must be a relative path inside
+ * the root, an output path must be listed as one, and so must every stamp key.
+ * The CLI's own flag definitions decide which flags are paths, so a new path
+ * flag is covered without a list here.
+ */
+export function checkContained(cmd: FlagSpec, entry: RunEntry): void {
+  const listed = new Set(entry.pathFlags);
+  mapValues(cmd, entry.argv, (f, value) => {
+    if (!f.path) return value;
+    if (!listed.has(f.name) && isOutput(f.path)) {
+      throw new UsageError(
+        `--${f.name} ${value} is an output the manifest does not list in pathFlags; refusing to write it`,
+      );
+    }
+    // An unlisted input value is a Hugging Face id or a URL; it must not be a path either.
+    const parts = listed.has(f.name) ? value.split(",") : [value];
+    for (const p of parts) {
+      if (!listed.has(f.name) && /^[a-z]+:\/\//i.test(p)) continue;
+      const why = unsafeValue(p);
+      if (why) throw new UsageError(`--${f.name} ${p} ${why}; refusing to run this entry`);
+    }
+    return value;
+  });
+  for (const key of Object.keys(entry.stamps)) {
+    const why = unsafeValue(key);
+    if (why) throw new UsageError(`the stamp for ${key} ${why}; refusing to run this entry`);
+  }
+}
+
+/** The entry's argv with its path values resolved under the tree root `root`. */
 export function resolveArgv(cmd: FlagSpec, entry: RunEntry, root: string): string[] {
   const paths = new Set(entry.pathFlags);
   return mapValues(
@@ -156,32 +254,53 @@ export function resolveArgv(cmd: FlagSpec, entry: RunEntry, root: string): strin
   );
 }
 
-/** The entry with its paths, found under `root`, made relative to `base` instead. */
-export function rebaseEntry(cmd: FlagSpec, entry: RunEntry, root: string, base: string): RunEntry {
+/** The tree root of an entry the manifest at `manifestFile` holds, or null when it does not say. */
+export function treeRoot(entry: RunEntry, manifestFile: string): string | null {
+  if (entry.rootUp === null) return null;
+  let d = dirname(manifestFile);
+  for (let i = 0; i < entry.rootUp; i++) d = dirname(d);
+  return d;
+}
+
+/**
+ * The entry as a manifest at `exportFile` holds it, its files still under
+ * `root`. The tree root moves up to hold the export too, unless that would leak
+ * a home path; then `rootUp` is null and a rerun needs --root.
+ */
+export function rebaseEntry(
+  cmd: FlagSpec,
+  entry: RunEntry,
+  root: string,
+  exportFile: string,
+): RunEntry {
+  const exportDir = dirname(exportFile);
+  const next = commonDir(root, exportDir);
+  if (next === null || !shareable(next)) return { ...entry, rootUp: null };
+  const prefix = toSlash(relative(next, root));
+  const ext = new Set(entry.external);
+  const move = (p: string) => (prefix === "" || ext.has(p) ? p : `${prefix}/${p}`);
   const paths = new Set(entry.pathFlags);
-  const move = (p: string, flag: string) => relativeTo(base, fromSlash(root, p), flag);
   return {
     ...entry,
+    rootUp: depth(next, exportDir),
     argv: mapValues(
       cmd,
       entry.argv,
-      (f, v) => paths.has(f.name) ? v.split(",").map((p) => move(p, f.name)).join(",") : v,
+      (f, v) => paths.has(f.name) ? v.split(",").map(move).join(",") : v,
     ),
-    stamps: Object.fromEntries(
-      Object.entries(entry.stamps).map(([p, id]) => [move(p, "data"), id]),
-    ),
+    stamps: Object.fromEntries(Object.entries(entry.stamps).map(([p, id]) => [move(p), id])),
   };
 }
 
-/** The `.id` stamp of each `.tokens` file among `files`, keyed by its path relative to `base`. */
-export function stampsOf(files: string[], base: string): Record<string, TokenFileId | null> {
+/** The `.id` stamp of each `.tokens` input, keyed by its value in the argv. */
+export function stampsOf(
+  files: { abs: string; stored: string }[],
+): Record<string, TokenFileId | null> {
   const stamps: Record<string, TokenFileId | null> = {};
-  for (const abs of files) {
+  for (const { abs, stored } of files) {
     if (!abs.endsWith(".tokens")) continue;
     const id = `${abs}.id`;
-    stamps[toSlash(relative(base, abs))] = existsSync(id)
-      ? JSON.parse(readFileSync(id, "utf8")) as TokenFileId
-      : null;
+    stamps[stored] = existsSync(id) ? JSON.parse(readFileSync(id, "utf8")) as TokenFileId : null;
   }
   return stamps;
 }
@@ -214,7 +333,14 @@ export function parseManifest(text: string, path: string): RunManifest {
   } catch (e) {
     throw new UsageError(`cannot read run manifest ${path} (${e}); fix or remove it`);
   }
-  if (m?.format !== MANIFEST_FORMAT || !Array.isArray(m.runs) || m.runs.length === 0) {
+  const strings = (x: unknown) => Array.isArray(x) && x.every((t) => typeof t === "string");
+  const valid = m?.format === MANIFEST_FORMAT && Array.isArray(m.runs) && m.runs.length > 0 &&
+    m.runs.every((e) =>
+      typeof e?.command === "string" && strings(e.argv) && strings(e.pathFlags) &&
+      strings(e.external) && typeof e.stamps === "object" && e.stamps !== null &&
+      (e.rootUp === null || (Number.isInteger(e.rootUp) && e.rootUp >= 0))
+    );
+  if (!valid) {
     throw new UsageError(
       `${path} is not a format ${MANIFEST_FORMAT} run manifest; fix or remove it`,
     );

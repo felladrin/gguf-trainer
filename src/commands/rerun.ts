@@ -1,18 +1,52 @@
 // `rerun`: run a job again from its run manifest (`<out>.run.json`), on this
 // machine or another, or export the manifest for someone else to run.
 //
-// The manifest stores paths relative to its own folder, so the same data laid
-// out the same way under --root re-runs the same configuration. Bit-exactness is
-// not claimed: the seeds are the same, but kernels and data order may differ.
+// The manifest stores paths relative to the run's tree root, so the same data
+// laid out the same way under --root re-runs the same configuration. A manifest
+// may come from someone else, so nothing runs that reads or writes outside the
+// root: see checkContained. Bit-exactness is not claimed: the seeds are the
+// same, but kernels and data order may differ.
 
 import { dirname, resolve } from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { parseManifest, rebaseEntry, resolveArgv, stampMismatch } from "../train/manifest.ts";
+import {
+  checkContained,
+  parseManifest,
+  rebaseEntry,
+  resolveArgv,
+  type RunEntry,
+  stampMismatch,
+  treeRoot,
+} from "../train/manifest.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
 
 function fail(msg: string): never {
   throw new UsageError(msg);
+}
+
+/**
+ * The manifest's own folder, when every file of the entry is under it. Anything
+ * else needs --root: a manifest can come from anyone, so the folder a run reads
+ * and writes is one the person running it names.
+ */
+function defaultRoot(entry: RunEntry, manifestFile: string): string {
+  if (entry.external.length > 0) {
+    fail(
+      `the run read ${entry.external.join(", ")} from outside its folder, so the manifest holds ` +
+        `only the file name; put them in one folder with the run's other files and pass --root`,
+    );
+  }
+  const root = treeRoot(entry, manifestFile);
+  if (root === null) {
+    fail("the manifest does not say where its files are; pass --root, the folder holding them");
+  }
+  if (root !== dirname(manifestFile)) {
+    fail(
+      `the run's files start ${entry.rootUp} folder(s) above the manifest; pass --root ${root} to use them there`,
+    );
+  }
+  return root;
 }
 
 async function run(v: Values) {
@@ -23,7 +57,7 @@ async function run(v: Values) {
   if (!Number.isInteger(n) || n < 1 || n > manifest.runs.length) {
     fail(`--entry must be 1 to ${manifest.runs.length}, got ${n}`);
   }
-  const root = resolve(v.opt("root") ?? dirname(manifestFile));
+  const given = v.opt("root");
   // A dynamic import: the registry lists this command, so a static one would be a cycle.
   const { COMMANDS } = await import("../cli/registry.ts");
   const find = (name: string) => {
@@ -34,18 +68,28 @@ async function run(v: Values) {
 
   const exportTo = v.opt("export");
   if (exportTo !== undefined) {
-    const base = dirname(resolve(exportTo));
-    const runs = manifest.runs.map((e) => rebaseEntry(find(e.command), e, root, base));
-    writeFileSync(resolve(exportTo), JSON.stringify({ ...manifest, runs }, null, 2) + "\n");
+    const file = resolve(exportTo);
+    const runs = manifest.runs.map((e, i) => {
+      const root = given !== undefined ? resolve(given) : treeRoot(e, manifestFile);
+      if (root === null) {
+        fail(
+          `entry ${i + 1} does not say where its files are; pass --root, the folder holding them`,
+        );
+      }
+      return rebaseEntry(find(e.command), e, root, file);
+    });
+    writeFileSync(file, JSON.stringify({ ...manifest, runs }, null, 2) + "\n");
     console.log(
-      `Exported ${runs.length} run(s) to ${exportTo}, paths relative to ${base}. ` +
-        `Re-run it with: rerun --manifest ${exportTo} [--root DIR]`,
+      `Exported ${runs.length} run(s) to ${exportTo}. Re-run it with: rerun --manifest ${exportTo}` +
+        (runs.some((e) => e.rootUp !== 0 || e.external.length > 0) ? " --root DIR" : ""),
     );
     return;
   }
 
   const entry = manifest.runs[n - 1];
   const cmd = find(entry.command);
+  checkContained(cmd, entry);
+  const root = given !== undefined ? resolve(given) : defaultRoot(entry, manifestFile);
   const mismatch = stampMismatch(entry, root);
   if (mismatch !== null) fail(mismatch);
   const argv = resolveArgv(cmd, entry, root);
@@ -64,19 +108,25 @@ export const rerunCommand: Command = {
   details: `Every command that writes --out or --out-dir also writes <out>.run.json when it starts:
 the argv with paths relative to that file, the CLI, Bun and webgpu versions, each .tokens
 input's .id stamp, the seed, and the machine (platform, OS release, and the GPU adapter once
-one opens). It holds no absolute path, environment, token or user name. A resume appends an
+one opens). It holds no absolute path, home path, environment, token or user name: paths are
+relative to the nearest folder holding the run's files, and a file whose folder would name the
+home folder (data under it, output under the OS temp folder) is stored as its name alone. A resume appends an
 entry, so the original argv and each resume's are kept; the GGUF run record stays the only
 record of the schedule.
 
 rerun rebuilds entry --entry (1, the original run, by default) with its paths resolved under
---root (the manifest's folder by default), refuses when a recorded .tokens file's stamp does
-not match the file found there, and runs it. It needs a GPU when the recorded command does.
-The same configuration runs again; bit-exact results are not claimed.
+--root, refuses when a recorded .tokens file's stamp does not match the file found there, and
+runs it. --root may be left out only when every file is under the manifest's folder. A manifest
+can come from anyone, so rerun refuses a path value that is absolute or climbs out of --root
+with .., an output the manifest does not list as a path, and a command this CLI lacks. It
+needs a GPU when the recorded command does. The same configuration runs again; bit-exact
+results are not claimed.
 
---export writes a copy with paths relative to the export's own folder, for example under
-docs/measurements/, and runs nothing.`,
+--export writes a copy placed at the export, for example under docs/measurements/, and runs
+nothing. Its tree root moves up to hold the export as well, unless that would name the home
+folder; then the copy says nothing of where the files are, and running it needs --root.`,
   examples: [
-    "rerun --manifest out/base.gguf.run.json",
+    "rerun --manifest out/base.gguf.run.json --root .",
     "rerun --manifest out/base.gguf.run.json --export docs/measurements/base.run.json",
     "rerun --manifest docs/measurements/base.run.json --root ~/gguf-trainer",
   ],
@@ -101,14 +151,14 @@ docs/measurements/, and runs nothing.`,
       placeholder: "DIR",
       path: "dir-in",
       describe:
-        "the folder the manifest's relative paths start from; default: the manifest's folder",
+        "the folder the run's files are under, as the manifest lists them; default: the manifest's folder, when every file is under it",
     },
     {
       name: "export",
       type: "string",
       placeholder: "PATH",
       path: "file-out",
-      describe: "write a copy with paths relative to this file's folder instead of running",
+      describe: "write a copy to share at this path instead of running",
     },
   ],
   run: run,

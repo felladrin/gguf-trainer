@@ -1,6 +1,7 @@
 // The run manifest: <out>.run.json, written when a job with an --out starts,
 // re-run by `rerun`, and read by the app's Run again. Checks that re-running
 // reproduces the original flags exactly, that the file holds no absolute path,
+// home path or user name, that rerun refuses an entry reaching outside --root,
 // that stamps are copied and checked, and that a resume appends while a usage
 // error leaves the previous file as it was. All on CPU except the last section.
 //
@@ -8,8 +9,8 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { type Command, parse, UsageError } from "../src/cli/args.ts";
 import { runWithManifest } from "../src/cli/run-manifest.ts";
 import { chatCorpusCommand } from "../src/commands/chat-corpus.ts";
@@ -61,7 +62,24 @@ async function cli(
 }
 
 const dir = await mkdtemp(join(tmpdir(), "gguf-run-manifest-"));
+// Data kept in the home folder, while outputs go to the OS temp folder.
+const home = await mkdtemp(join(homedir(), ".gguf-run-manifest-"));
 const noAbsolute = (m: unknown) => !JSON.stringify(m).includes(dir);
+/** Why a manifest's text would identify the machine or its user, or null. */
+function leak(text: string): string | null {
+  // Also without the leading separator or drive: a tree root at the filesystem
+  // root stores "tmp/..." or "home/...".
+  const forms = (p: string) => {
+    const slash = p.split("\\").join("/");
+    return [p, slash, JSON.stringify(p).slice(1, -1), slash.replace(/^([a-zA-Z]:)?\/+/, "")];
+  };
+  for (const [what, p] of [["the home path", homedir()], ["the temp folder", dir]] as const) {
+    if (forms(p).some((f) => text.includes(f))) return `holds ${what}`;
+  }
+  const user = userInfo().username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`(^|[/"\\\\])${user}([/"\\\\]|$)`).test(text)) return "names the user";
+  return null;
+}
 try {
   const work = join(dir, "work"), outDir = join(dir, "out"), corpus = join(dir, "corpus");
   for (const d of [work, outDir, corpus]) mkdirSync(d);
@@ -75,7 +93,150 @@ try {
   await stampTokenFile(tokens, tok.export(), tok.vocabSize, bpt);
   writeFileSync(join(corpus, "a.tokenizer.json"), JSON.stringify(tok.export()));
 
-  // 1. Paths relative to the manifest's folder, back again exactly.
+  // 0. Privacy and containment. Every check here runs and reports, so a run on
+  //    code without them shows each one failing for its own reason.
+  const failures: string[] = [];
+  const check = (cond: boolean, msg: string) => {
+    if (!cond) failures.push(msg);
+    console.log(`  ${cond ? "ok  " : "FAIL"} ${msg.split(":")[0]}`);
+  };
+  writeFileSync(join(home, "raw.txt"), "the cat sat<|endoftext|>on the mat");
+  writeFileSync(join(home, "base.tokenizer.json"), JSON.stringify(tok.export()));
+  const privOut = join(dir, "priv", "t");
+  const priv = await cli([
+    "tokenize",
+    "--text",
+    join(home, "raw.txt"),
+    "--out",
+    privOut,
+    "--tokenizer",
+    join(home, "base.tokenizer.json"),
+  ], dir);
+  const privText = existsSync(manifestPath(privOut))
+    ? readFileSync(manifestPath(privOut), "utf8")
+    : "";
+  check(priv.code === 0 && privText !== "", `tokenize with home inputs ran: ${priv.err}`);
+  check(
+    leak(privText) === null,
+    `a manifest with home inputs and a temp output names no home, temp folder or user: ${
+      leak(privText)
+    } ${privText}`,
+  );
+  const privBare = await cli(["rerun", "--manifest", manifestPath(privOut)], dir);
+  check(
+    privBare.code === 1 && privBare.err.includes("--root"),
+    `rerun of it without --root asks for one: ${privBare.code} ${privBare.err}`,
+  );
+  const homeExport = join(home, "shared.run.json");
+  const tmpManifest = join(dir, "shared-src", "s.run.json");
+  mkdirSync(dirname(tmpManifest));
+  writeFileSync(join(dir, "shared-src", "raw.txt"), "the cat sat");
+  const src = await cli([
+    "tokenize",
+    "--text",
+    "raw.txt",
+    "--out",
+    "s",
+    "--tokenizer",
+    join(corpus, "a.tokenizer.json"),
+  ], join(dir, "shared-src"));
+  const ex0 = await cli(["rerun", "--manifest", tmpManifest, "--export", homeExport], dir);
+  const exText = existsSync(homeExport) ? readFileSync(homeExport, "utf8") : "";
+  check(src.code === 0 && ex0.code === 0 && exText !== "", `export ran: ${src.err} ${ex0.err}`);
+  check(
+    leak(exText) === null,
+    `an export from the temp folder into the home folder names none either: ${
+      leak(exText)
+    } ${exText}`,
+  );
+
+  // Crafted entries, run against a root the person chose.
+  const R = join(dir, "r");
+  mkdirSync(join(R, "in"), { recursive: true });
+  writeFileSync(join(R, "in", "raw.txt"), "the cat sat");
+  writeFileSync(join(R, "in", "base.tokenizer.json"), JSON.stringify(tok.export()));
+  const crafted = async (name: string, e: Partial<RunEntry>) => {
+    const entry = {
+      command: "tokenize",
+      argv: ["--text", "in/raw.txt", "--out", "o", "--tokenizer", "in/base.tokenizer.json"],
+      pathFlags: ["text", "out", "tokenizer"],
+      rootUp: 0,
+      external: [],
+      date: "",
+      versions: { cli: "", bun: "", webgpu: "" },
+      stamps: {},
+      seed: null,
+      machine: { platform: "", arch: "", release: "", adapter: null },
+      ...e,
+    };
+    writeFileSync(join(R, `${name}.run.json`), JSON.stringify({ format: 1, runs: [entry] }));
+    return await cli(["rerun", "--manifest", join(R, `${name}.run.json`), "--root", R], dir);
+  };
+  const fine = await crafted("fine", {});
+  check(fine.code === 0, `a contained entry runs: ${fine.err}`);
+  const escape = await crafted("escape", {
+    argv: [
+      "--text",
+      "in/raw.txt",
+      "--out",
+      "../outside/pwned",
+      "--tokenizer",
+      "in/base.tokenizer.json",
+    ],
+  });
+  check(
+    escape.code === 1 && escape.err.includes("--out") && !existsSync(join(dir, "outside")),
+    `a listed path climbing out with .. is refused, naming the flag: ${escape.code} ${escape.err}`,
+  );
+  const unlisted = await crafted("unlisted", {
+    argv: ["--text", "in/raw.txt", "--out", "o2", "--tokenizer", join(home, "base.tokenizer.json")],
+    pathFlags: ["text", "out"],
+  });
+  check(
+    unlisted.code === 1 && unlisted.err.includes("--tokenizer") &&
+      !existsSync(join(R, "o2.tokens")),
+    `an unlisted absolute input is refused, naming the flag: ${unlisted.code} ${unlisted.err}`,
+  );
+  const listedAbs = await crafted("listed-abs", {
+    argv: [
+      "--text",
+      join(R, "in", "raw.txt"),
+      "--out",
+      "o3",
+      "--tokenizer",
+      "in/base.tokenizer.json",
+    ],
+  });
+  check(
+    listedAbs.code === 1 && listedAbs.err.includes("--text") && listedAbs.err.includes("absolute"),
+    `a listed absolute path is refused, naming the flag: ${listedAbs.code} ${listedAbs.err}`,
+  );
+  const unlistedOut = await crafted("unlisted-out", { pathFlags: ["text", "tokenizer"] });
+  check(
+    unlistedOut.code === 1 && unlistedOut.err.includes("--out"),
+    `an output not listed in pathFlags is refused: ${unlistedOut.code} ${unlistedOut.err}`,
+  );
+  const stampOut = await crafted("stamp-out", { stamps: { "../x.tokens": null } });
+  check(
+    stampOut.code === 1 && stampOut.err.includes("../x.tokens"),
+    `a stamp key climbing out is refused: ${stampOut.code} ${stampOut.err}`,
+  );
+  const self = await crafted("self", {
+    command: "rerun",
+    argv: ["--manifest", "fine.run.json"],
+    pathFlags: ["manifest"],
+  });
+  check(
+    self.code === 1 && self.err.includes('"rerun"'),
+    `an entry for rerun itself is refused: ${self.err}`,
+  );
+  const up = await cli(["rerun", "--manifest", join(R, "fine.run.json")], dir);
+  check(up.code === 0, `an entry with every file under the manifest needs no --root: ${up.err}`);
+  if (failures.length > 0) {
+    throw new Error(`${failures.length} check(s) failed:\n${failures.join("\n")}`);
+  }
+
+  // 1. Paths relative to the tree root, back again exactly.
   const argv = [
     "--data",
     "../corpus/a.tokens",
@@ -89,11 +250,11 @@ try {
   ];
   const rel = relativizeArgv(pretrainCommand, argv, work, outDir);
   ok(
-    same(rel.argv, [
+    rel.rootUp === 1 && rel.external.length === 0 && same(rel.argv, [
       "--data",
-      "../corpus/a.tokens",
+      "corpus/a.tokens",
       "--out",
-      "m.gguf",
+      "out/m.gguf",
       "--steps",
       "5",
       "--resume=missing.gguf",
@@ -105,9 +266,11 @@ try {
   const entry = {
     argv: rel.argv,
     pathFlags: rel.pathFlags,
-    stamps: stampsOf(rel.files, outDir),
+    rootUp: rel.rootUp,
+    external: rel.external,
+    stamps: stampsOf(rel.files),
   } as RunEntry;
-  const back = resolveArgv(pretrainCommand, entry, outDir);
+  const back = resolveArgv(pretrainCommand, entry, dir);
   const absolute = argv.map((t, i) => argv[i - 1] === "--data" ? resolve(work, t) : t);
   ok(same(back, absolute), `resolved argv:\n${back.join(" ")}\nwant\n${absolute.join(" ")}`);
   ok(
@@ -125,20 +288,20 @@ try {
   );
   ok(
     hf.argv[1] === "HuggingFaceTB/smol-smoltalk" && !hf.pathFlags.includes("data") &&
-      hf.argv[3] === "../work/data/chat",
+      hf.argv[3] === "work/data/chat",
     `an HF id must stay raw: ${JSON.stringify(hf)}`,
   );
 
   // 2. Stamps are copied, and checked against the file found later.
   ok(
-    same(entry.stamps["../corpus/a.tokens"], readJSON(`${tokens}.id`)),
+    same(entry.stamps["corpus/a.tokens"], readJSON(`${tokens}.id`)),
     `the .id stamp must be copied: ${JSON.stringify(entry.stamps)}`,
   );
-  ok(stampMismatch(entry, outDir) === null, "a matching file is no mismatch");
+  ok(stampMismatch(entry, dir) === null, "a matching file is no mismatch");
   const changed = readJSON<{ bytes: number }>(`${tokens}.id`);
   writeFileSync(`${tokens}.id`, JSON.stringify({ ...changed, bytes: changed.bytes + 2 }));
   ok(
-    (stampMismatch(entry, outDir) ?? "").includes(tokens),
+    (stampMismatch(entry, dir) ?? "").includes(tokens),
     "a changed stamp must be named as a mismatch",
   );
   await stampTokenFile(tokens, tok.export(), tok.vocabSize, bpt);
@@ -181,7 +344,8 @@ try {
   m = readJSON<RunManifest>(fakeManifest);
   ok(
     m.runs.length === 2 &&
-      same(m.runs[0].argv, ["--out", "f.gguf", "--data", "../corpus/a.tokens"]) &&
+      same(m.runs[0].argv, ["--out", "out/f.gguf", "--data", "corpus/a.tokens"]) &&
+      m.runs[0].rootUp === 1 && m.runs[1].rootUp === 0 &&
       same(m.runs[1].argv, ["--out", "f.gguf", "--resume", "f.gguf", "--seed", "9"]) &&
       m.runs[1].seed === 9 && m.runs[0].machine.adapter === null &&
       same(m.runs[1].machine.adapter, {
@@ -203,9 +367,10 @@ try {
   );
   const fresh = join(dir, "new", "deeper", "x.gguf");
   await runWithManifest(fake, ["--out", fresh], work).catch(() => {});
+  ok(!existsSync(manifestPath(fresh)), "a usage error with no previous manifest leaves none");
   ok(
-    !existsSync(manifestPath(fresh)) && !existsSync(join(dir, "new")),
-    "a usage error with no previous manifest leaves neither it nor the folders made for it",
+    !existsSync(join(dir, "new", "deeper")) && !existsSync(join(dir, "new")),
+    "a usage error removes the folders made for its manifest, both levels",
   );
   failNext = false;
   await runWithManifest(fake, ["--out", fakeOut], work);
@@ -229,16 +394,21 @@ try {
   ok(
     same(first.runs[0].argv, [
       "--text",
-      "../corpus/t.txt",
+      "corpus/t.txt",
       "--out",
-      "t",
+      "out/t",
       "--tokenizer",
-      "../corpus/base.tokenizer.json",
-    ]) && first.runs[0].seed === null && noAbsolute(first),
+      "corpus/base.tokenizer.json",
+    ]) && first.runs[0].rootUp === 1 && first.runs[0].seed === null && noAbsolute(first),
     `tokenize's manifest: ${JSON.stringify(first.runs[0])}`,
   );
   const firstTokens = readFileSync(join(outDir, "t.tokens"));
-  const again = await cli(["rerun", "--manifest", tm], tmpdir());
+  const bare = await cli(["rerun", "--manifest", tm], tmpdir());
+  ok(
+    bare.code === 1 && bare.err.includes(`--root ${dir}`),
+    `files above the manifest need --root, and the message names it: ${bare.err}`,
+  );
+  const again = await cli(["rerun", "--manifest", tm, "--root", dir], tmpdir());
   ok(again.code === 0, `rerun failed: ${again.err || again.out}`);
   const second = readJSON<RunManifest>(tm);
   ok(
@@ -250,7 +420,7 @@ try {
     "the re-run writes the same tokens",
   );
 
-  // Export: paths relative to the export's folder, and it re-runs from there.
+  // Export inside the tree: the same paths, the tree root now two folders up.
   const docs = join(dir, "docs", "measurements");
   mkdirSync(docs, { recursive: true });
   const exported = join(docs, "t.run.json");
@@ -258,11 +428,11 @@ try {
   ok(ex.code === 0, `export failed: ${ex.err || ex.out}`);
   const em = readJSON<RunManifest>(exported);
   ok(
-    em.runs[0].argv[1] === "../../corpus/t.txt" && em.runs[0].argv[3] === "../../out/t" &&
-      noAbsolute(em),
-    `exported paths must be relative to the export: ${JSON.stringify(em.runs[0].argv)}`,
+    em.runs[0].argv[1] === "corpus/t.txt" && em.runs[0].argv[3] === "out/t" &&
+      em.runs[0].rootUp === 2 && noAbsolute(em),
+    `an export keeps the tree's paths: ${JSON.stringify(em.runs[0])}`,
   );
-  const fromExport = await cli(["rerun", "--manifest", exported], tmpdir());
+  const fromExport = await cli(["rerun", "--manifest", exported, "--root", dir], tmpdir());
   ok(fromExport.code === 0, `rerun from the export failed: ${fromExport.err || fromExport.out}`);
   ok(
     same(readJSON<RunManifest>(tm).runs[0].argv, first.runs[0].argv),
@@ -272,10 +442,13 @@ try {
   // A recorded .tokens input that is gone is refused before anything runs.
   const stamped: RunManifest = {
     ...first,
-    runs: [{ ...first.runs[0], stamps: { "../corpus/gone.tokens": readJSON(`${tokens}.id`) } }],
+    runs: [{ ...first.runs[0], stamps: { "corpus/gone.tokens": readJSON(`${tokens}.id`) } }],
   };
   writeFileSync(join(outDir, "stamped.run.json"), JSON.stringify(stamped));
-  const gone = await cli(["rerun", "--manifest", join(outDir, "stamped.run.json")], work);
+  const gone = await cli(
+    ["rerun", "--manifest", join(outDir, "stamped.run.json"), "--root", dir],
+    work,
+  );
   ok(
     gone.code === 1 && gone.err.includes("gone.tokens"),
     `a missing stamped input must exit 1: ${gone.err}`,
@@ -285,7 +458,7 @@ try {
   const jobArgv = resolveArgv(
     (await import("../src/commands/tokenize.ts")).tokenizeCommand,
     readJSON<RunManifest>(tm).runs[0],
-    outDir,
+    dir,
   );
   const tokenizeSpec = (await import("../src/commands/tokenize.ts")).tokenizeCommand;
   const plan = runAgainPlan({ command: "tokenize", argv: jobArgv }, tokenizeSpec);
@@ -298,7 +471,7 @@ try {
     tokenizeSpec,
   );
   ok(
-    other.ok && other.from === "argv.json" && (other.note ?? "").includes("later run"),
+    other.ok && other.from === "argv.json" && (other.note ?? "").includes("no entry"),
     `a job the manifest no longer records: ${JSON.stringify(other)}`,
   );
   const noOut = runAgainPlan({ command: "archs", argv: [] }, { flags: [] });
@@ -340,14 +513,18 @@ try {
     const pm = readJSON<RunManifest>(manifestPath(join(outDir, "p.gguf")));
     ok(
       same(pm.runs[0].seed, TRAIN_SEEDS) && pm.runs[0].machine.adapter !== null &&
-        pm.runs[0].stamps["../corpus/a.tokens"] !== undefined,
+        pm.runs[0].stamps["corpus/a.tokens"] !== undefined,
       `pretrain's manifest: ${JSON.stringify(pm.runs[0])}`,
     );
-    const pr = await cli(["rerun", "--manifest", manifestPath(join(outDir, "p.gguf"))], tmpdir());
+    const pr = await cli(
+      ["rerun", "--manifest", manifestPath(join(outDir, "p.gguf")), "--root", dir],
+      tmpdir(),
+    );
     ok(pr.code === 0, `pretrain rerun failed: ${pr.err || pr.out}`);
   }
 
   console.log("run-manifest: all assertions passed");
 } finally {
   await rm(dir, { recursive: true, force: true });
+  await rm(home, { recursive: true, force: true });
 }

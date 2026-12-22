@@ -342,15 +342,17 @@ recorded" or "unknown", never a default.
 
 ### Share or re-run a run
 
-Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts: the argv, with each path relative to that file, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). It holds no absolute path, environment, token, hostname or user name. A `--resume` run appends an entry; a fresh run replaces the file; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
+Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts: the argv, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). A `--resume` run appends an entry; a fresh run replaces the file; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
+
+It holds no absolute path, home path, environment, token, hostname or user name. Paths are relative to the run's tree root, the nearest folder holding the manifest and the run's files (`rootUp` folders above the manifest), and never contain `..`. A file that would put that root at the filesystem root or above the home folder, such as data in the home folder with the output under `/tmp`, is stored as its file name alone and listed in `external`.
 
 ```
-bun cli.ts rerun --manifest out/base.gguf.run.json                       # the same flags again
+bun cli.ts rerun --manifest out/base.gguf.run.json --root .              # the same flags again
 bun cli.ts rerun --manifest out/base.gguf.run.json --export docs/measurements/base.run.json
 bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on another machine
 ```
 
-`rerun` refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. It re-runs the configuration; bit-exact results are not claimed. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it.
+`--root` names the folder the run reads and writes under; it may be left out only when every file is under the manifest's folder. A manifest can come from anyone, so `rerun` refuses, with exit 1 and the flag named: a path value that is absolute or climbs out with `..`, a path-kind flag (from the command's own flag definitions) whose output the manifest does not list in `pathFlags`, a stamp key outside the root, and a command this CLI lacks. It also refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. It re-runs the configuration; bit-exact results are not claimed. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it or read a file from outside their folder.
 
 ### Run the desktop app
 

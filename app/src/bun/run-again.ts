@@ -1,14 +1,14 @@
 // "Run again" from the run manifest beside a job's --out (src/train/manifest.ts).
 //
-// The entry for this job is the one whose argv, resolved against the
-// manifest's folder, is the argv the job ran: a resumed job re-runs its resume,
-// not the original. Through it, Run again refuses when a recorded .tokens input
-// no longer matches its stamp. A job with no such entry (it predates the
-// manifest, writes no --out, or a later run has replaced the file) re-queues the
-// argv.json the app saved, and says so.
+// The entry for this job is the one whose argv, resolved under its tree root,
+// is the argv the job ran: a resumed job re-runs its resume, not the original.
+// Through it, Run again refuses when a recorded .tokens input no longer matches
+// its stamp. A job with no such entry (it predates the manifest, writes no
+// --out, a later run has replaced the file, or it read a file from outside its
+// folder, which the manifest records by name only) re-queues the argv.json the
+// app saved, and says so.
 
 import { existsSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
 import {
   type FlagSpec,
   manifestPath,
@@ -16,6 +16,7 @@ import {
   parseManifest,
   resolveArgv,
   stampMismatch,
+  treeRoot,
 } from "../../../src/train/manifest.ts";
 import { flagValue } from "../shared/runs.ts";
 import type { RunAgainPlan } from "../shared/runs.ts";
@@ -51,15 +52,19 @@ export function runAgainPlan(
   }
   const same = (a: string[]) =>
     a.length === job.argv.length && a.every((t, i) => t === job.argv[i]);
-  const entry = manifest.runs.find((e) =>
-    e.command === job.command && same(resolveArgv(cmd, e, dirname(path)))
-  );
+  const rootOf = (e: (typeof manifest.runs)[number]) =>
+    e.external.length === 0 ? treeRoot(e, path) : null;
+  const entry = manifest.runs.find((e) => {
+    const root = rootOf(e);
+    return e.command === job.command && root !== null && same(resolveArgv(cmd, e, root));
+  });
   if (!entry) {
     return saved(
-      `${path} records a later run, not this one, so Run again uses the argv the app saved.`,
+      `${path} has no entry that resolves to this run (a later run replaced it, or the run read a ` +
+        `file from outside its folder), so Run again uses the argv the app saved.`,
     );
   }
-  const mismatch = stampMismatch(entry, dirname(path));
+  const mismatch = stampMismatch(entry, rootOf(entry)!);
   if (mismatch !== null) return { ok: false, reason: mismatch };
   return { ok: true, from: "manifest", command: job.command, argv: job.argv, note: null };
 }
