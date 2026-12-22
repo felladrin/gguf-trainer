@@ -1,10 +1,26 @@
-// `pretrain --dry-run` / `finetune --dry-run`: the checks that would otherwise fail a run
-// hours in, as one line each, before the model is built or any step runs.
+// `pretrain --dry-run` and `finetune --dry-run`: the checks that would otherwise stop a
+// run hours in, run before the model is built or any step runs.
 //
 // Every line reads `preflight <check>: <PASS|WARN|FAIL|INFO> <detail>`, and a FAIL adds
-// `; fix: <what to change>`. Any FAIL makes the pass exit non-zero; a WARN does not.
+// `; fix: <what to change>`. A FAIL makes the pass exit 1; a WARN does not. A flag or
+// input error found earlier, before the pass starts, stops it with its usual one-line
+// error and exit 1, as it would stop the run.
 
-import type { Budget } from "./memory-budget.ts";
+import { readFileSync, statfsSync } from "node:fs";
+import { totalmem } from "node:os";
+import { dirname, resolve } from "node:path";
+import { requireGPU } from "../backend/webgpu.ts";
+import { UsageError } from "../cli/args.ts";
+import { assertCorpusFitsVocab, type TokenSource } from "../data/tokens.ts";
+import type { GGUFHeader } from "../gguf/gguf.ts";
+import type { Architecture, ModelConfig } from "../model/arch.ts";
+import {
+  type Budget,
+  type BudgetLimits,
+  type BudgetMeasured,
+  type BudgetShape,
+  memoryBudget,
+} from "./memory-budget.ts";
 
 export type CheckStatus = "PASS" | "WARN" | "FAIL" | "INFO";
 
@@ -19,125 +35,109 @@ export function formatCheck(c: Check): string {
   return `preflight ${c.name}: ${c.status} ${c.detail}${c.fix ? `; fix: ${c.fix}` : ""}`;
 }
 
-export const preflightFailed = (checks: Check[]) => checks.some((c) => c.status === "FAIL");
+/** GiB from 1 GiB up, MiB below it, so a small shape does not print as 0.0. */
+export const formatBytes = (n: number) =>
+  n >= 2 ** 30 ? `${(n / 2 ** 30).toFixed(1)} GiB` : `${(n / 2 ** 20).toFixed(1)} MiB`;
+const gib = formatBytes;
 
-const gib = (n: number) => `${(n / 2 ** 30).toFixed(1)} GiB`;
-
-/** The buffer and pool checks, from the shared budget the hardware report uses. */
+/**
+ * The buffer and memory lines. `budget` is the verdict `bench --suite shapes` reports for
+ * the same shape; `pool` is the same budget with the buffer limits lifted, so the memory
+ * line still says something when a buffer already fails.
+ */
 export function memoryChecks(
-  b: Budget,
-  o: { measured: boolean; lossChunk: number; recompute: boolean },
+  budget: Budget,
+  pool: Budget,
+  o: { measured: boolean; uncounted: string[] },
 ): Check[] {
-  const source = o.measured ? "from the bench report's measured numbers" : "estimate";
   const out: Check[] = [];
-  const over = b.binding && b.binding.limitName !== "memory" ? b.binding : null;
+  const over = budget.binding && budget.binding.limitName !== "memory" ? budget.binding : null;
   if (over) {
-    const fix = over.name.startsWith("logits [")
-      ? "pass --loss-chunk 8192, or lower --seq-len"
-      : over.name.startsWith("readout")
-      ? "a smaller --hidden or vocab: --loss-chunk does not shrink the readout weight"
-      : over.name.startsWith("attention")
-      ? "lower --seq-len"
-      : "lower --seq-len";
     out.push({
       name: "buffers",
       status: "FAIL",
       detail: `${over.name} needs ${gib(over.bytes)}, over this adapter's ${over.limitName} of ${
         gib(over.limit)
       }`,
-      fix,
+      fix: over.name.startsWith("logits chunk")
+        ? "a smaller --loss-chunk"
+        : over.name.startsWith("logits")
+        ? "pass --loss-chunk 8192, or lower --seq-len"
+        : over.name.startsWith("readout")
+        ? "a smaller --hidden or vocab (--loss-chunk does not shrink the readout weight)"
+        : "lower --seq-len",
     });
   } else {
-    const largest = b.buffers[0];
+    const largest = budget.buffers[0];
     out.push({
       name: "buffers",
       status: "PASS",
-      detail: `largest single buffer ${largest.name}, ${gib(largest.bytes)}` +
-        (o.lossChunk > 0 ? ` (--loss-chunk ${o.lossChunk})` : ""),
+      detail: `the largest single buffer is ${largest.name}, ${gib(largest.bytes)}`,
     });
   }
-  const pool = b.binding?.limitName === "memory" ? b.binding : null;
-  // --recompute is not in the budget: it lowers activations (agents.md OOM row), so
-  // with it on the estimate is high, and saying so is better than guessing a factor.
-  const note = o.recompute ? "; --recompute is not counted, so this is high" : "";
-  const peak = `estimated peak ${gib(b.totalBytes)} (${source}: state ${gib(b.stateBytes)}, ` +
-    `activations ${gib(b.activationBytes)})${note}`;
-  if (pool && b.verdict === "does not fit") {
+  // A flag the budget does not model only lowers the real peak, so with one on, an
+  // estimate over the pool cannot say the run will fail: it warns instead.
+  const high = o.uncounted.length > 0
+    ? `; ${o.uncounted.join(" and ")} ${
+      o.uncounted.length > 1 ? "are" : "is"
+    } not counted, so this is high`
+    : "";
+  const source = o.measured ? "from the bench report's measured state and activations" : "estimate";
+  const peak = `estimated peak ${gib(pool.totalBytes)} (${source}: state ${
+    gib(pool.stateBytes)
+  }, activations ${gib(pool.activationBytes)})${high}`;
+  const limit = pool.binding?.limit ?? 0;
+  if (pool.verdict === "does not fit" && !high) {
     out.push({
       name: "memory",
       status: "FAIL",
-      detail: `${peak}, over ${gib(pool.limit)} of memory`,
-      fix: "add --recompute, then --reclaim, then lower --batch or --seq-len",
+      detail: `${peak}, over ${gib(limit)} of memory`,
+      fix: "add --reclaim or --recompute, or lower --batch or --seq-len",
     });
-  } else if (pool) {
-    out.push({ name: "memory", status: "WARN", detail: `${peak}, tight in ${gib(pool.limit)}` });
-  } else if (!over) {
+  } else if (pool.verdict !== "fits") {
+    out.push({ name: "memory", status: "WARN", detail: `${peak}, near or over ${gib(limit)}` });
+  } else {
     out.push({ name: "memory", status: "PASS", detail: peak });
   }
   return out;
 }
 
 /**
- * Disk a checkpoint pair takes, at most: the GGUF at its precision, and the optimizer
+ * The most disk one checkpoint pair takes: the GGUF at its precision, and the optimizer
  * sidecar, which holds one f32 moment per Muon parameter and two per AdamW parameter
- * (MuonGpu.exportState), so never more than 8 bytes per parameter. A LoRA run writes no
- * sidecar (agents.md, invariant 2b).
+ * (MuonGpu.exportState), so at most 8 bytes per parameter. A LoRA run writes no sidecar.
  */
-export function checkpointPairBytes(
-  params: number,
-  precision: "f32" | "f16",
-  lora: boolean,
-): number {
+export function checkpointPairBytes(params: number, precision: string, lora: boolean): number {
   return params * (precision === "f16" ? 2 : 4) + (lora ? 0 : params * 8);
 }
 
+/** How many step-cadence checkpoints fall in (startStep, steps]. */
+export function checkpointCount(startStep: number, steps: number, every: number): number {
+  return Math.floor(steps / every) - Math.floor(startStep / every);
+}
+
 /**
- * Each checkpoint writes the new pair to temp files beside the old pair before the
- * renames (agents.md, Contract), so two pairs exist at that moment.
+ * Each checkpoint writes the new pair to temp files beside the old pair, then renames
+ * (pretrain's writeCheckpointTmp and commitCheckpoint), so two pairs exist at that moment.
+ * --keep-checkpoints also copies the GGUF once per checkpoint.
  */
 export function diskCheck(o: {
   dir: string;
   freeBytes: number;
   pairBytes: number;
-  keepCheckpoints: boolean;
+  keptBytes: number;
 }): Check {
-  const need = 2 * o.pairBytes;
-  const kept = o.keepCheckpoints ? "; --keep-checkpoints adds one pair per checkpoint" : "";
-  if (o.freeBytes < need) {
-    return {
+  const need = 2 * o.pairBytes + o.keptBytes;
+  const kept = o.keptBytes > 0 ? `, ${gib(o.keptBytes)} of it kept checkpoints` : "";
+  const detail = `${gib(o.freeBytes)} free in ${o.dir}, checkpoints need up to ${gib(need)}${kept}`;
+  return o.freeBytes < need
+    ? {
       name: "disk",
       status: "FAIL",
-      detail: `${gib(o.freeBytes)} free in ${o.dir}, a checkpoint needs up to ${gib(need)}${kept}`,
+      detail,
       fix: "free space there, or point --out at another disk",
-    };
-  }
-  return {
-    name: "disk",
-    status: o.keepCheckpoints ? "WARN" : "PASS",
-    detail: `${gib(o.freeBytes)} free in ${o.dir}, a checkpoint needs up to ${gib(need)}${kept}`,
-  };
-}
-
-/** The run plan: tokens, epochs, and an ETA only when a measured rate exists. */
-export function planCheck(o: {
-  stepsLeft: number;
-  batch: number;
-  seqLen: number;
-  corpusTokens: number;
-  tokPerSec: number | null;
-}): Check {
-  const tokens = o.stepsLeft * o.batch * o.seqLen;
-  const eta = o.tokPerSec
-    ? `ETA ${formatDuration(tokens / o.tokPerSec)} (estimate, at the bench report's ${
-      o.tokPerSec.toFixed(0)
-    } tok/s)`
-    : "no ETA: no measured rate for this shape (pass --bench-report from bench --suite shapes)";
-  return {
-    name: "plan",
-    status: "INFO",
-    detail: `${o.stepsLeft} steps x ${o.batch} x ${o.seqLen} = ${tokens} tokens, ` +
-      `${(tokens / o.corpusTokens).toFixed(2)} epochs of ${o.corpusTokens}; ${eta}`,
-  };
+    }
+    : { name: "disk", status: "PASS", detail };
 }
 
 export function formatDuration(seconds: number): string {
@@ -149,7 +149,6 @@ export function formatDuration(seconds: number): string {
 
 /** The fields of a `bench --suite shapes --json` row this pass reads. */
 export interface BenchRow {
-  id: string;
   hidden: number;
   layers: number;
   headDim: number;
@@ -160,22 +159,211 @@ export interface BenchRow {
 }
 
 /**
- * The report row measured for exactly this shape. The parameter count stands in for the
- * fields bench does not vary (heads, KV heads, FFN width), so a run that changes one of
- * them does not borrow another shape's numbers.
+ * The measured report row for exactly this shape. The parameter count stands in for the
+ * fields bench does not vary (architecture, KV heads, FFN width), so a run that changes
+ * one of them does not borrow another shape's numbers.
  */
 export function findBenchRow(
   report: unknown,
-  shape: Pick<BenchRow, "hidden" | "layers" | "headDim" | "vocab" | "seqLen" | "params">,
+  shape: Omit<BenchRow, "measured">,
 ): BenchRow | null {
-  const rows = (report as { rows?: unknown })?.rows;
-  if (!Array.isArray(rows)) throw new Error("--bench-report has no rows: is it bench --suite shapes --json output?");
-  for (const r of rows as BenchRow[]) {
-    if (
-      r.measured && r.hidden === shape.hidden && r.layers === shape.layers &&
-      r.headDim === shape.headDim && r.vocab === shape.vocab && r.seqLen === shape.seqLen &&
-      r.params === shape.params
-    ) return r;
+  const rows = (report as { rows?: unknown } | null)?.rows;
+  if (!Array.isArray(rows)) {
+    throw new Error("it has no rows: is it `bench --suite shapes --json` output?");
   }
-  return null;
+  return (rows as BenchRow[]).find((r) =>
+    r.measured !== null && r.hidden === shape.hidden && r.layers === shape.layers &&
+    r.headDim === shape.headDim && r.vocab === shape.vocab && r.seqLen === shape.seqLen &&
+    r.params === shape.params
+  ) ?? null;
+}
+
+/** The corpus as the run will read it, or the raw text it would tokenize first. */
+export type PreflightData =
+  | { tokens: TokenSource; path: string; mask: string | undefined }
+  | { pending: string };
+
+export interface PreflightInput {
+  // oxlint-disable-next-line typescript/no-explicit-any
+  arch: Architecture<any>;
+  cfg: ModelConfig & { nHeads: number; headDim: number; hiddenSize: number; nLayers: number };
+  data: PreflightData;
+  seqLen: number;
+  batch: number;
+  steps: number;
+  startStep: number;
+  lossChunk: number;
+  reclaim: boolean;
+  recompute: boolean;
+  loraRank: number;
+  resume: { path: string; head: GGUFHeader; kind: "new" | "continue" } | null;
+  outPath: string;
+  precision: string;
+  keepCheckpoints: boolean;
+  checkpointEvery: number;
+  benchReport: string | undefined;
+}
+
+/** Run every check, print one line each, and throw a UsageError if any failed. */
+export async function preflight(p: PreflightInput): Promise<void> {
+  const checks: Check[] = [];
+  const add = (c: Check) => {
+    checks.push(c);
+    console.log(formatCheck(c));
+  };
+  const { arch, cfg } = p;
+  const params = arch.paramCount(cfg);
+
+  if ("pending" in p.data) {
+    add({ name: "data", status: "WARN", detail: p.data.pending });
+  } else {
+    // The stamp and mask checks ran on the way here; this adds the id scan the run
+    // does only after the GPU is requested.
+    try {
+      assertCorpusFitsVocab(p.data.tokens, cfg.vocabSize, p.data.path);
+      add({
+        name: "data",
+        status: "PASS",
+        detail: `${p.data.path}: ${p.data.tokens.length} tokens, every id under vocab ` +
+          `${cfg.vocabSize}, tokenizer stamp matches` +
+          (p.data.mask ? `, mask ${p.data.mask} has the same count` : ""),
+      });
+    } catch (e) {
+      add({
+        name: "data",
+        status: "FAIL",
+        detail: (e as Error).message,
+        fix: "rebuild the .tokens file with this tokenizer",
+      });
+    }
+  }
+
+  if (p.resume) {
+    const mismatch = arch.configMatches(cfg, arch.configFromGGUF(p.resume.head));
+    const kind = p.resume.kind === "continue"
+      ? "continues its recorded run"
+      : "starts a new schedule";
+    add(
+      mismatch
+        ? {
+          name: "resume",
+          status: "FAIL",
+          detail: `--resume config mismatch (${mismatch})`,
+          fix: "build the same shape as the checkpoint",
+        }
+        : { name: "resume", status: "PASS", detail: `${p.resume.path} has this shape; ${kind}` },
+    );
+  } else if (p.loraRank > 0) {
+    add({
+      name: "resume",
+      status: "FAIL",
+      detail: "--lora-rank needs --resume: adapters on a frozen random init learn against noise",
+      fix: "pass --resume <base.gguf>, or drop --lora-rank",
+    });
+  }
+
+  let row: BenchRow | null = null;
+  if (p.benchReport) {
+    try {
+      row = findBenchRow(JSON.parse(readFileSync(p.benchReport, "utf8")), {
+        hidden: cfg.hiddenSize,
+        layers: cfg.nLayers,
+        headDim: cfg.headDim,
+        vocab: cfg.vocabSize,
+        seqLen: p.seqLen,
+        params,
+      });
+    } catch (e) {
+      add({
+        name: "bench-report",
+        status: "FAIL",
+        detail: `cannot use ${p.benchReport}: ${(e as Error).message}`,
+        fix: "pass the JSON that `bench --suite shapes --json` prints",
+      });
+    }
+  }
+
+  let limits: BudgetLimits | null = null;
+  try {
+    const gpu = await requireGPU("the preflight");
+    limits = {
+      maxStorageBufferBindingSize: gpu.caps.maxStorageBufferBindingSize,
+      maxBufferSize: gpu.caps.maxBufferSize,
+      memoryBytes: totalmem(),
+    };
+    gpu.destroy();
+  } catch (e) {
+    add({ name: "adapter", status: "FAIL", detail: (e as Error).message });
+  }
+  if (limits) {
+    // The shape bench measures, so a report row for it gives the same verdict here.
+    const shape: BudgetShape = {
+      params,
+      vocab: cfg.vocabSize,
+      hidden: cfg.hiddenSize,
+      layers: cfg.nLayers,
+      heads: cfg.nHeads,
+      seqLen: p.seqLen,
+      batch: p.batch,
+      lossChunk: p.lossChunk,
+      reclaim: p.reclaim,
+    };
+    let measured: BudgetMeasured = {};
+    if (row?.measured) {
+      const { stateBytes, activationBytesPerToken } = row.measured;
+      measured = { stateBytes, activationBytesPerToken };
+    }
+    const budget = memoryBudget(shape, limits, measured);
+    const lifted = { ...limits, maxStorageBufferBindingSize: Infinity, maxBufferSize: Infinity };
+    const uncounted = [
+      ...(p.recompute ? ["--recompute"] : []),
+      ...(p.loraRank > 0 ? ["--lora-rank"] : []),
+    ];
+    const pool = memoryBudget(shape, lifted, measured);
+    for (const c of memoryChecks(budget, pool, { measured: !!row, uncounted })) add(c);
+  }
+
+  const dir = dirname(resolve(p.outPath));
+  try {
+    const fs = statfsSync(dir);
+    const lora = p.loraRank > 0;
+    const kept = p.keepCheckpoints
+      ? checkpointCount(p.startStep, p.steps, p.checkpointEvery) *
+        checkpointPairBytes(params, p.precision, true)
+      : 0;
+    add(diskCheck({
+      dir,
+      freeBytes: fs.bavail * fs.bsize,
+      pairBytes: checkpointPairBytes(params, p.precision, lora),
+      keptBytes: kept,
+    }));
+  } catch (e) {
+    add({
+      name: "disk",
+      status: "FAIL",
+      detail: `cannot read ${dir}: ${(e as Error).message}`,
+      fix: "create the --out directory first",
+    });
+  }
+
+  const tokens = (p.steps - p.startStep) * p.batch * p.seqLen;
+  const epochs = "tokens" in p.data
+    ? `, ${(tokens / p.data.tokens.length).toFixed(2)} epochs of ${p.data.tokens.length}`
+    : "";
+  const rate = row?.measured?.tokPerSec;
+  const eta = rate
+    ? `ETA ${formatDuration(tokens / rate)} (estimate, at the bench report's ` +
+      `${rate.toFixed(0)} tok/s, measured at batch 1)`
+    : p.benchReport
+    ? "no ETA: the bench report has no measured row for this shape"
+    : "no ETA: no measured rate (pass --bench-report with `bench --suite shapes --json` output)";
+  add({
+    name: "plan",
+    status: "INFO",
+    detail: `${p.steps - p.startStep} steps x ${p.batch} x ${p.seqLen} = ${tokens} tokens` +
+      `${epochs}; ${eta}`,
+  });
+
+  const failed = checks.filter((c) => c.status === "FAIL").length;
+  if (failed > 0) throw new UsageError(`preflight: ${failed} of ${checks.length} checks failed`);
 }
