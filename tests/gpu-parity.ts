@@ -59,7 +59,19 @@ import {
   WebGPUBackend,
   WritableBindingAliasError,
 } from "../src/backend/webgpu.ts";
-import { bindF32, MAX_WG, srcElementwise } from "../src/backend/wgsl.ts";
+import { bindF32, grid2D, MAX_WG, srcElementwise } from "../src/backend/wgsl.ts";
+import {
+  projectedGradientGpu,
+  sketchAccumulateGpu,
+  srcRowAdamState,
+} from "../src/backend/gradrank-gpu.ts";
+import {
+  fitBasisHost,
+  liftUpdateHost,
+  projectGradHost,
+  rowAdamStateHost,
+  sketchAccumulateHost,
+} from "../src/train/gradrank.ts";
 import { MuonGpu, newtonSchulzGpu } from "../src/backend/muon-gpu.ts";
 import { AdamWGpu } from "../src/backend/adamw-gpu.ts";
 import { trainLMGpuResident } from "../src/backend/train-gpu.ts";
@@ -1093,6 +1105,8 @@ async function main() {
   await newtonSchulzParity(gpu);
   await muonMomentumPersistence(gpu);
   await adamwGpuParity(gpu);
+  await gradRankSketchProjectedLiftParity(gpu);
+  await gradRankRowAdamParity(gpu);
   await muonTrajectoryParity(gpu);
   await wsdScheduleParity(gpu);
   await qkClipTrajectoryParity(gpu);
@@ -1253,6 +1267,121 @@ async function adamwGpuParity(gpu: WebGPUBackend) {
   }
   if (!ok) failures++;
   console.log(`  ${ok ? "ok " : "FAIL"} GPU AdamW vs reference (3 steps, grad-norm clip triggers)`);
+}
+
+/** Sketch, projected-gradient, and lift parity for the --grad-rank path. */
+async function gradRankSketchProjectedLiftParity(gpu: WebGPUBackend) {
+  const rng = mulberry32(0x58ae);
+  const mk = (a: Float32Array) => {
+    const b = gpu.createStateBuffer(Math.max(1, a.length) * 4);
+    gpu.writeStateBuffer(b, a);
+    return b;
+  };
+  let ok = true;
+
+  {
+    const tokens = 5, inDim = 7, rank = 3;
+    const omega = randTensor([rank, tokens], rng).data;
+    const x = randTensor([tokens, inDim], rng).data;
+    const initial = randTensor([rank, inDim], rng, 0.1).data;
+    const want = initial.slice();
+    sketchAccumulateHost(omega, x, want, rank, inDim, tokens);
+    const sBuf = mk(initial);
+    sketchAccumulateGpu(gpu, mk(omega), mk(x), sBuf, rank, inDim, tokens);
+    ok = compare("gradRankSketch", await gpu.readStateBuffer(sBuf, initial.length), want, FWD) &&
+      ok;
+  }
+
+  {
+    const tokens = 5, outDim = 4, inDim = 7, rank = 3;
+    const x = randTensor([tokens, inDim], rng).data;
+    const dy = randTensor([tokens, outDim], rng).data;
+    const S = randTensor([rank, inDim], rng).data;
+    const Q = fitBasisHost(S, rank, inDim, mulberry32(0x59));
+    const dense = new Float32Array(outDim * inDim);
+    for (let o = 0; o < outDim; o++) {
+      for (let i = 0; i < inDim; i++) {
+        let acc = 0;
+        for (let t = 0; t < tokens; t++) acc += dy[t * outDim + o] * x[t * inDim + i];
+        dense[o * inDim + i] = acc;
+      }
+    }
+    const projected = projectGradHost(dense, outDim, inDim, Q, rank);
+    const initial = randTensor([outDim, rank], rng, 0.1).data;
+    const want = initial.slice();
+    for (let i = 0; i < want.length; i++) want[i] += 2 * projected[i];
+    const gBuf = mk(initial), xqBuf = mk(new Float32Array(tokens * rank));
+    const xBuf = mk(x), dyBuf = mk(dy), qBuf = mk(Q);
+    projectedGradientGpu(gpu, xBuf, dyBuf, qBuf, gBuf, xqBuf, outDim, inDim, rank, tokens);
+    projectedGradientGpu(gpu, xBuf, dyBuf, qBuf, gBuf, xqBuf, outDim, inDim, rank, tokens);
+    ok = compare(
+      "gradRankProjectedGradient",
+      await gpu.readStateBuffer(gBuf, initial.length),
+      want,
+      BWD,
+    ) && ok;
+  }
+
+  {
+    const outDim = 3, inDim = 5, rank = 2;
+    const W = randTensor([outDim, inDim], rng).data;
+    const U = randTensor([outDim, rank], rng).data;
+    const Q = randTensor([rank, inDim], rng).data;
+    const want = W.slice();
+    liftUpdateHost(want, U, Q, outDim, inDim, rank);
+    const wBuf = mk(W);
+    gpu.prepareGemm("NN", true, outDim, inDim, rank, mk(U), mk(Q), wBuf)();
+    ok = compare("gradRankLift", await gpu.readStateBuffer(wBuf, W.length), want, FWD) && ok;
+  }
+
+  if (!ok) failures++;
+  console.log(`  ${ok ? "ok " : "FAIL"} grad-rank sketch, projected gradient, and lift GPU parity`);
+}
+
+/** The one new WGSL kernel in --grad-rank: row-wise Adam in the projected basis. */
+async function gradRankRowAdamParity(gpu: WebGPUBackend) {
+  const rng = mulberry32(0x57ad);
+  const outDim = 2, rank = 3, inDim = 5, t = 3;
+  const beta1 = 0.9, beta2 = 0.95, eps = 1e-8, lr = 0.01, clipScale = 0.7;
+  const G = randTensor([outDim, rank], rng).data;
+  const M = randTensor([outDim, rank], rng, 0.1).data;
+  const v = randTensor([outDim], rng, 0.1).data;
+  const U = new Float32Array(outDim * rank);
+  const hyp = Float32Array.of(lr, 1 - Math.pow(beta1, t), 1 - Math.pow(beta2, t));
+  const scale = Float32Array.of(clipScale);
+  const mk = (a: Float32Array) => {
+    const b = gpu.createStateBuffer(a.length * 4);
+    gpu.writeStateBuffer(b, a);
+    return b;
+  };
+  const gBuf = mk(G), mBuf = mk(M), vBuf = mk(v), uBuf = mk(U);
+  const hypBuf = mk(hyp), scaleBuf = mk(scale);
+  const grid = grid2D(outDim);
+  const dispatch = gpu.prepareDispatch(
+    srcRowAdamState(outDim, rank, inDim, beta1, beta2, eps),
+    [gBuf, mBuf, vBuf, uBuf, hypBuf, scaleBuf],
+    grid.x,
+    grid.y,
+    "gradrank-row-adam",
+  );
+  dispatch();
+  await gpu.sync();
+  const want = rowAdamStateHost(G, M, v, {
+    outDim,
+    inDim,
+    rank,
+    t,
+    lr,
+    clipScale,
+    beta1,
+    beta2,
+    eps,
+  });
+  const ok = compare("gradRankRowAdam.M", await gpu.readStateBuffer(mBuf, M.length), want.M, BWD) &&
+    compare("gradRankRowAdam.v", await gpu.readStateBuffer(vBuf, v.length), want.v, BWD) &&
+    compare("gradRankRowAdam.U", await gpu.readStateBuffer(uBuf, U.length), want.U, BWD);
+  if (!ok) failures++;
+  console.log(`  ${ok ? "ok " : "FAIL"} grad-rank row-wise Adam GPU parity`);
 }
 
 /**

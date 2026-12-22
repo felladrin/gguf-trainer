@@ -24,12 +24,12 @@ import type { GpuBuffer, WebGPUBackend } from "./webgpu.ts";
 import type { AdamOpts } from "../train/adam.ts";
 
 const RED_WG = 256;
-function reduceGroups(n: number): number {
+export function reduceGroups(n: number): number {
   return Math.min(RED_WG, ceilDiv(n, RED_WG));
 }
 
 /** Stage 1: per-workgroup grid-strided partial sum of grad². */
-function srcSsqPartial(n: number, groups: number): string {
+export function srcSsqPartial(n: number, groups: number): string {
   return `
 ${bindF32(0, "GB", "read")}
 ${bindF32(1, "PART", "read_write")}
@@ -53,7 +53,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
 }
 
 /** Stage 2: fold this param's partials and store its sum-of-squares at SSQ[idx]. */
-function srcSsqStore(groups: number, idx: number): string {
+export function srcSsqStore(groups: number, idx: number): string {
   return `
 ${bindF32(0, "PART", "read")}
 ${bindF32(1, "SSQ", "read_write")}
@@ -139,9 +139,22 @@ export class AdamWGpu {
   private ops: (() => void)[]; // reductions (if clip) + finalize + per-param adam
   private mBufs: GpuBuffer[] = []; // first moment per param (for checkpointing)
   private vBufs: GpuBuffer[] = []; // second moment per param
+  private scale: GpuBuffer; // shared grad-norm clip factor
   private ssq: GpuBuffer | null = null; // per-param grad sum of squares, when clip is on
+  private ssqCount = 0; // its entries: this group's params, then any extraClip buffers
 
-  constructor(gpu: WebGPUBackend, params: Tensor[], opts: AdamOpts) {
+  /**
+   * `extraClip` folds extra gradient buffers (the projected gradients of
+   * --grad-rank) into the same global grad-norm clip as this group's grads,
+   * and exposes the resulting share through `clipScaleBuffer()`. Omitted, the
+   * behaviour is unchanged: the clip covers this group's parameters only.
+   */
+  constructor(
+    gpu: WebGPUBackend,
+    params: Tensor[],
+    opts: AdamOpts,
+    extraClip: { size: number; grad: GpuBuffer }[] = [],
+  ) {
     this.gpu = gpu;
     this.params = params;
     this.opts = {
@@ -161,11 +174,13 @@ export class AdamWGpu {
     // so seed it); the finalize kernel overwrites it each step when clip is on.
     const scale = gpu.createStateBuffer(4);
     gpu.writeStateBuffer(scale, Float32Array.of(1));
+    this.scale = scale;
+    const totalParams = params.length + extraClip.length;
 
     const reductions: (() => void)[] = [];
     let ssq: GpuBuffer | null = null;
     if (clipOn) {
-      ssq = gpu.createStateBuffer(params.length * 4);
+      ssq = gpu.createStateBuffer(totalParams * 4);
       params.forEach((p, i) => {
         const groups = reduceGroups(p.size);
         const part = gpu.createStateBuffer(groups * 4);
@@ -175,8 +190,17 @@ export class AdamWGpu {
           gpu.prepareDispatch(srcSsqStore(groups, i), [part, ssq!], 1, 1, "adamw"),
         );
       });
+      extraClip.forEach((x, j) => {
+        const idx = params.length + j;
+        const groups = reduceGroups(x.size);
+        const part = gpu.createStateBuffer(groups * 4);
+        reductions.push(
+          gpu.prepareDispatch(srcSsqPartial(x.size, groups), [x.grad, part], groups, 1, "adamw"),
+          gpu.prepareDispatch(srcSsqStore(groups, idx), [part, ssq!], 1, 1, "adamw"),
+        );
+      });
       reductions.push(
-        gpu.prepareDispatch(srcClipScale(params.length, o.clip), [ssq, scale], 1, 1, "adamw"),
+        gpu.prepareDispatch(srcClipScale(totalParams, o.clip), [ssq, scale], 1, 1, "adamw"),
       );
     }
 
@@ -198,17 +222,19 @@ export class AdamWGpu {
 
     this.ops = [...reductions, ...adam];
     this.ssq = ssq;
+    this.ssqCount = totalParams;
   }
 
   /**
    * The global pre-clip grad norm of the last recorded step, or null with the
-   * clip off (nothing computes it then). One readback of a float per param:
+   * clip off (nothing computes it then). It covers every buffer the clip does,
+   * `extraClip` included. One readback of a float per param:
    * the trainer calls it only on the steps that print a line.
    */
   async gradNorm(): Promise<number | null> {
     if (!this.ssq) return null;
     let sum = 0;
-    for (const x of await this.gpu.readStateBuffer(this.ssq, this.params.length)) sum += x;
+    for (const x of await this.gpu.readStateBuffer(this.ssq, this.ssqCount)) sum += x;
     return Math.sqrt(sum);
   }
 
@@ -233,6 +259,11 @@ export class AdamWGpu {
 
   /** No-op: grads are device-resident and the backend clears them per step. */
   zeroGrad() {}
+
+  /** The shared clip-scale buffer every optimizer group in a combined clip reads. */
+  clipScaleBuffer(): GpuBuffer {
+    return this.scale;
+  }
 
   /** Copy device-resident aux weights back to host (sampling/export). */
   async syncWeightsToHost(): Promise<void> {
