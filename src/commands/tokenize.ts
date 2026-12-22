@@ -26,8 +26,10 @@
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import { renameSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { access, constants } from "node:fs/promises";
-import { readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
+import { fileSize, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
+import { sharedPath } from "../train/manifest.ts";
 import {
   diskTokenSource,
   openTokenFile,
@@ -35,6 +37,14 @@ import {
   tokenBytes,
   tokenIdPath,
 } from "../data/tokens.ts";
+import {
+  CARD_SAMPLE_CHARS,
+  cardPath,
+  fileSha256,
+  readCard,
+  type TextCard,
+  writeCard,
+} from "../data/card.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 import { JSON_FLAG, withJsonOutput, writeJson } from "../cli/json-output.ts";
@@ -96,6 +106,28 @@ async function tokenize(v: Values) {
   for (const p of inPaths) {
     await access(p, constants.R_OK).catch(unreadable(`cannot read --text ${p}`));
   }
+  // Read the parts' cards and hash the parts first, so a broken card, or one
+  // describing a part that has since changed, stops the run before any encoding.
+  const inputs: { path: string; bytes: number; sha256: string; card: TextCard | null }[] = [];
+  for (const p of inPaths) {
+    const card = await readCard(p);
+    if (card !== null && card.kind !== "text") {
+      fail(`${cardPath(p)} describes a ${card.kind} file, not the text part ${p}`);
+    }
+    const sha256 = await fileSha256(p);
+    if (card !== null && card.sha256 !== sha256) {
+      fail(
+        `${p} has changed since ${cardPath(p)} was written: its SHA-256 is ${sha256}, ` +
+          `the card's is ${card.sha256}. Re-run corpus to rebuild the part, or remove the ` +
+          `card if this text is meant to replace it`,
+      );
+    }
+    // The card is meant to be shared: no absolute or home path, as in the run
+    // manifest; the hash says which file it was.
+    const stored = sharedPath(dirname(resolve(outPrefix)), resolve(p));
+    inputs.push({ path: stored, bytes: await fileSize(p), sha256, card });
+  }
+  const carded = inputs.filter((i) => i.card !== null).length;
 
   console.log("=== Felladrin's GGUF Trainer +∞ :: tokenize ===\n");
 
@@ -196,9 +228,10 @@ async function tokenize(v: Values) {
   } finally {
     if (!verified) await removeIfPresent(partPath);
   }
-  // The old stamp goes before the new file arrives: a stamp never describes a
-  // file it did not see.
+  // The old stamp and card go before the new file arrives: neither may describe
+  // a file it did not see. The new card is written below, from the new file.
   await removeIfPresent(tokenIdPath(tokensPath));
+  await removeIfPresent(cardPath(tokensPath));
   renameSync(partPath, tokensPath);
   console.log(
     `\nWrote ${tokensPath} (${bpt} B/token, ${((totalTokens * bpt) / 1e6).toFixed(1)} MB, ` +
@@ -207,6 +240,36 @@ async function tokenize(v: Values) {
   // After the self-check, not before it. A file that fails the round trip must
   // not ship with a valid identity beside it, or the next `pretrain` accepts it.
   await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
+
+  // 5. The data card, from the files just written and the parts' own cards.
+  const head = await diskTokenSource(tokensPath, bpt);
+  let firstDoc: number[];
+  try {
+    firstDoc = Array.from(head.window(0, Math.min(head.length, 4 * CARD_SAMPLE_CHARS)));
+  } finally {
+    head.close();
+  }
+  const eos = firstDoc.indexOf(tok.eosId);
+  if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
+  const bytes = await fileSize(tokensPath);
+  await writeCard(tokensPath, {
+    format: 1,
+    kind: "tokens",
+    file: tokensPath.split(/[\\/]/).pop()!,
+    bytes,
+    tokens: bytes / bpt,
+    docs: totalDocs,
+    vocabSize: tok.vocabSize,
+    bytesPerToken: bpt,
+    tokenizer: (JSON.parse(await readFileText(tokenIdPath(tokensPath))) as { tokenizer: string })
+      .tokenizer,
+    date: new Date().toISOString(),
+    sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
+    inputs,
+  });
+  console.log(
+    `Card: ${cardPath(tokensPath)} (${carded} of ${inPaths.length} parts carry a corpus card)`,
+  );
   const seconds = (Date.now() - t0) / 1000;
   console.log(`\n=== tokenize OK (${seconds.toFixed(1)}s total) ===`);
   if (v.bool("json")) {
@@ -229,11 +292,13 @@ export const tokenizeCommand: Command = {
   group: "prepare data",
   gpu: false,
   summary: "Turn a text corpus into the binary token stream the trainer reads.",
-  details: `Encodes a text corpus with an existing tokenizer and writes three files:
+  details: `Encodes a text corpus with an existing tokenizer and writes four files:
 
   <out>.tokens           the token stream the trainer memory-maps
   <out>.tokenizer.json   the vocab and merges, which every later stage MUST reuse verbatim
   <out>.tokens.id        which tokenizer produced the stream; later stages refuse a mismatch
+  <out>.tokens.card.json the data card: token and byte counts, vocab size, the tokenizer hash,
+                         a decoded sample, and each part's hash with the card corpus wrote
 
 Pass --tokenizer to name the base model's tokenizer.json. If a tokenizer.json already sits
 beside the output prefix, it is reused. When neither exists, the command aborts before

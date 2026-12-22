@@ -44,6 +44,25 @@ async function getJSON(url: string, token?: string): Promise<unknown> {
   return r.json();
 }
 
+/** The license a dataset's Hub metadata declares (`cardData.license`, a string
+ * or a list), or "unknown" when it declares none. */
+export function licenseOf(meta: unknown): string {
+  const license = (meta as { cardData?: { license?: unknown } | null })?.cardData?.license;
+  const list = (Array.isArray(license) ? license : [license])
+    .filter((l): l is string => typeof l === "string" && l.length > 0);
+  return list.length > 0 ? list.join(", ") : "unknown";
+}
+
+/** A dataset's declared license and its repo's current `main` commit, for its data card. */
+export async function fetchDatasetInfo(
+  id: string,
+  token?: string,
+): Promise<{ license: string; hubMainSha: string }> {
+  const meta = await getJSON(`${HUB}/api/datasets/${id}`, token);
+  const sha = (meta as { sha?: unknown }).sha;
+  return { license: licenseOf(meta), hubMainSha: typeof sha === "string" ? sha : "unknown" };
+}
+
 export interface SplitInfo {
   configs: string[];
   splits: string[]; // splits available for the default/first config

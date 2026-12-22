@@ -96,6 +96,7 @@ import {
 } from "../data/tokens.ts";
 import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
+import { cardPath } from "../data/card.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
 import { preflight, type PreflightData } from "../train/preflight.ts";
 import type { QuantName } from "../gguf/quantize.ts";
@@ -678,6 +679,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         if (multipleParts) {
           // Invalidate the old stamp before publishing the new token stream.
           await removeIfPresent(tokenIdPath(tokensPath));
+          await removeIfPresent(cardPath(tokensPath));
           renameSync(writePath, tokensPath);
         }
       } catch (e) {

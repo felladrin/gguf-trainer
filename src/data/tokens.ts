@@ -23,6 +23,7 @@ import {
   WRITE_CHUNK_BYTES,
   writeFileBytes,
 } from "../io.ts";
+import { cardPath } from "./card.ts";
 
 export interface TokenSource {
   /** Number of tokens in the corpus. */
@@ -178,6 +179,8 @@ export async function openTokenFile(
   // which is the direction this whole rule runs in; dropping afterwards instead
   // would put the same-length false ok back.
   await removeIfPresent(tokenIdPath(path));
+  // The data card follows the same rule as the stamp.
+  await removeIfPresent(cardPath(path));
   const file = await openWriter(path, WRITE_CHUNK_BYTES);
   const buf = new Uint8Array(chunk * bytesPerToken);
   const dv = new DataView(buf.buffer);
