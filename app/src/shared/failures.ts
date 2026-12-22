@@ -20,7 +20,9 @@ export function parseFailureTable(manual: string): FailureRow[] {
     if (line.startsWith("## ")) break;
     if (!line.startsWith("| ")) continue;
     const cells = line.split(/(?<!\\)\|/).slice(1, -1).map((c) => c.trim().replaceAll("\\|", "|"));
-    if (cells.length !== 3) throw new Error(`agents.md failure table row has ${cells.length} cells: ${line}`);
+    if (cells.length !== 3) {
+      throw new Error(`agents.md failure table row has ${cells.length} cells: ${line}`);
+    }
     if (cells[0] === "Message" || /^-+$/.test(cells[0])) continue;
     rows.push({ message: cells[0], meaning: cells[1], fix: cells[2] });
   }
@@ -41,14 +43,24 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
  * has none.
  */
 export function failurePatterns(row: FailureRow): RegExp[] {
-  const spans = [...row.message.matchAll(/`([^`]*)`/g)].map((m) => m[1]).filter((s) => s.includes(" "));
+  const spans = [...row.message.matchAll(/`([^`]*)`/g)].map((m) => m[1]).filter((s) =>
+    s.includes(" ")
+  );
   return spans.map((span) => {
     let source = "";
     let last = 0;
     for (const m of span.matchAll(VARIABLE)) {
       source += escape(span.slice(last, m.index));
       const v = m[0];
-      source += v.startsWith('"') ? '"[^"]*"' : v.startsWith("(") ? "\\(.*?\\)" : /^\d/.test(v) ? "\\d+(?:\\.\\d+)?" : /^[A-Z]$/.test(v) ? "\\S+?" : ".*?";
+      source += v.startsWith('"')
+        ? '"[^"]*"'
+        : v.startsWith("(")
+        ? "\\(.*?\\)"
+        : /^\d/.test(v)
+        ? "\\d+(?:\\.\\d+)?"
+        : /^[A-Z]$/.test(v)
+        ? "\\S+?"
+        : ".*?";
       last = m.index + v.length;
     }
     return new RegExp(source + escape(span.slice(last)));

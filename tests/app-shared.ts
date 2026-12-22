@@ -340,7 +340,9 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
       "--resume mode mismatch (checkpoint finetune vs current pretrain); a finetune checkpoint cannot continue as a pretrain run",
     ],
     "--resume tokenizer mismatch (checkpoint ... vs current ...)": [
-      `--resume tokenizer mismatch (checkpoint ${"a".repeat(64)} vs current ${"b".repeat(64)}); reuse the tokenizer`,
+      `--resume tokenizer mismatch (checkpoint ${"a".repeat(64)} vs current ${
+        "b".repeat(64)
+      }); reuse the tokenizer`,
     ],
     "no sibling tokenizer <prefix>.tokenizer.json": [
       "no sibling tokenizer data/c.tokenizer.json for data/c.tokens (run `tokenize` first)",
@@ -348,9 +350,15 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     "does not encode [...] atomically": [
       "base.tokenizer.json does not encode [<|im_start|>, <|im_end|>] atomically, which the ChatML template needs",
     ],
-    "mask <path> has N tokens, corpus has M": ["mask data/chat.mask has 1200 tokens, corpus has 1300"],
-    "mask supervises nothing": ["mask supervises nothing: check the ChatML specials and the template"],
-    "no GPU adapter found, and <command> needs one": ["no GPU adapter found, and training needs one"],
+    "mask <path> has N tokens, corpus has M": [
+      "mask data/chat.mask has 1200 tokens, corpus has 1300",
+    ],
+    "mask supervises nothing": [
+      "mask supervises nothing: check the ChatML specials and the template",
+    ],
+    "no GPU adapter found, and <command> needs one": [
+      "no GPU adapter found, and training needs one",
+    ],
     "parity probe failed": ["parity probe failed"],
     "error: could not load the WebGPU runtime (dawn.node): <reason>": [
       "could not load the WebGPU runtime (dawn.node): libvulkan.so.1: cannot open shared object file",
@@ -433,9 +441,7 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
         notice(r)
           ? `notice "${firstSpan(r).slice(0, 50)}" matches its line but is never a failure`
           : `"${line.slice(0, 60)}" shows its own row's fix`,
-        notice(r)
-          ? failurePatterns(r).some((p) => p.test(line)) && hit === null
-          : hit === r,
+        notice(r) ? failurePatterns(r).some((p) => p.test(line)) && hit === null : hit === r,
         hit ? hit.message.slice(0, 80) : "no match",
       );
     }
@@ -484,14 +490,26 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
   const dir = mkdtempSync(`${tmpdir()}/app-shared-failures-`);
   writeFileSync(`${dir}/a.tokens`, "abcd");
   const real = Bun.spawnSync(
-    [process.execPath, "--no-install", `${repo}cli.ts`, "pretrain", "--data", `${dir}/a.tokens`, "--out", `${dir}/m.gguf`, "--steps", "1"],
+    [
+      process.execPath,
+      "--no-install",
+      `${repo}cli.ts`,
+      "pretrain",
+      "--data",
+      `${dir}/a.tokens`,
+      "--out",
+      `${dir}/m.gguf`,
+      "--steps",
+      "1",
+    ],
     { stdout: "pipe", stderr: "pipe" },
   );
   rmSync(dir, { recursive: true, force: true });
   const realLines = `${real.stdout}${real.stderr}`.split("\n");
   check(
     "a real failed pretrain's output shows the no-sibling-tokenizer row",
-    real.exitCode === 1 && matchFailure(rows, realLines)?.message.includes("no sibling tokenizer") === true,
+    real.exitCode === 1 &&
+      matchFailure(rows, realLines)?.message.includes("no sibling tokenizer") === true,
     `exit ${real.exitCode}: ${realLines.filter((l) => l.startsWith("error:")).join(" ")}`,
   );
 
@@ -501,7 +519,11 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
   );
   check(
     "only error lines count, and the last error wins",
-    matchFailure(rows, ["mask supervises nothing", "error: parity probe failed"])?.message ===
+    matchFailure(rows, [
+          "error: mask supervises nothing",
+          "mask supervises nothing",
+          "error: parity probe failed",
+        ])?.message ===
         rows.find((r) => r.message.includes("parity probe failed"))?.message &&
       matchFailure(rows, ["mask supervises nothing"]) === null,
   );
