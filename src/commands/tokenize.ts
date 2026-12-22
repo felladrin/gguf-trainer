@@ -40,6 +40,7 @@ import {
 } from "../data/tokens.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
+import { JSON_FLAG, withJsonOutput, writeJson } from "../cli/json-output.ts";
 
 const DOC_SEP = "<|endoftext|>";
 
@@ -71,7 +72,11 @@ function encodeDocs(tok: BPETokenizer, docs: string[]): Uint32Array {
   return ids.subarray(0, n);
 }
 
-async function run(v: Values) {
+function run(v: Values): Promise<void> {
+  return withJsonOutput(v.bool("json"), () => tokenize(v));
+}
+
+async function tokenize(v: Values) {
   const inArg = v.str("text");
   const outPrefix = v.str("out");
   const vocabSize = v.num("vocab");
@@ -142,6 +147,7 @@ async function run(v: Values) {
   await dropHoldout(tokensPath);
   const out = await openTokenFile(tokensPath, bpt);
   let totalTokens = 0, totalChars = 0, totalDocs = 0;
+  const parts: { path: string; chars: number; docs: number; tokens: number }[] = [];
   const probes: { offset: number; ids: number[] }[] = [];
   try {
     for (let p = 0; p < inPaths.length; p++) {
@@ -157,8 +163,10 @@ async function run(v: Values) {
       const ids = encodeDocs(tok, docs);
       probes.push({ offset: totalTokens, ids: Array.from(ids.subarray(0, 32)) });
       out.write(ids);
+      const chars = docs.reduce((s, d) => s + d.length, 0);
+      parts.push({ path: inPaths[p], chars, docs: docs.length, tokens: ids.length });
       totalTokens += ids.length;
-      totalChars += docs.reduce((s, d) => s + d.length, 0);
+      totalChars += chars;
       totalDocs += docs.length;
       console.log(
         `  ${ids.length} tokens in ${((Date.now() - tEnc) / 1000).toFixed(1)}s ` +
@@ -190,16 +198,41 @@ async function run(v: Values) {
   // After the self-check, not before it. A file that fails the round trip must
   // not ship with a valid identity beside it, or the next `pretrain` accepts it.
   await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
-  if (holdout > 0) {
-    const s = await splitHoldout(tokensPath, holdout, tok.export(), tok.vocabSize, tok.eosId);
+  const split = holdout > 0
+    ? await splitHoldout(tokensPath, holdout, tok.export(), tok.vocabSize, tok.eosId)
+    : null;
+  if (split) {
     console.log(
-      `Split: train part ${s.train} tokens -> ${tokensPath}\n` +
-        `Split: held-out tail ${s.holdout} tokens ` +
-        `(${(s.holdout / totalTokens * 100).toFixed(2)}%) -> ${holdoutPath(tokensPath)}` +
-        (s.atBoundary ? "" : "\n  no document boundary near the cut, so it splits a document"),
+      `Split: train part ${split.train} tokens -> ${tokensPath}\n` +
+        `Split: held-out tail ${split.holdout} tokens ` +
+        `(${(split.holdout / totalTokens * 100).toFixed(2)}%) -> ${holdoutPath(tokensPath)}` +
+        (split.atBoundary ? "" : "\n  no document boundary near the cut, so it splits a document"),
     );
   }
-  console.log(`\n=== tokenize OK (${((Date.now() - t0) / 1000).toFixed(1)}s total) ===`);
+  const seconds = (Date.now() - t0) / 1000;
+  console.log(`\n=== tokenize OK (${seconds.toFixed(1)}s total) ===`);
+  if (v.bool("json")) {
+    writeJson({
+      tokensPath,
+      tokenizerPath,
+      tokenizerSource,
+      bytesPerToken: bpt,
+      parts,
+      // With --holdout, tokensPath holds the train part only.
+      tokenCount: split ? split.train : totalTokens,
+      chars: totalChars,
+      docs: totalDocs,
+      holdout: split
+        ? {
+          percent: holdout,
+          path: holdoutPath(tokensPath),
+          tokenCount: split.holdout,
+          atBoundary: split.atBoundary,
+        }
+        : null,
+      seconds,
+    });
+  }
 }
 
 export const tokenizeCommand: Command = {
@@ -235,6 +268,7 @@ multi-GB.`,
     "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json",
     "tokenize --text corpus/p1.txt,corpus/p2.txt --out data/blend --tokenizer data/blend.tokenizer.json",
     "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json --holdout 1",
+    "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json --json",
   ],
   flags: [
     {
@@ -288,6 +322,7 @@ multi-GB.`,
       describe:
         "kept for compatibility; ignored because the base tokenizer is reused and must already carry specials",
     },
+    JSON_FLAG,
   ],
   run: run,
 };

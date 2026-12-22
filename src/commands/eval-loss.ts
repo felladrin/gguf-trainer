@@ -40,13 +40,18 @@ import {
 } from "../data/tokens.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
+import { JSON_FLAG, withJsonOutput, writeJson } from "../cli/json-output.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 
 function die(msg: string): never {
   throw new UsageError(msg);
 }
 
-async function run(v: Values) {
+function run(v: Values): Promise<void> {
+  return withJsonOutput(v.bool("json"), () => evalLoss(v));
+}
+
+async function evalLoss(v: Values) {
   const modelPath = v.str("model");
   const tokensPath = v.str("data");
   const windows = v.num("windows");
@@ -117,6 +122,7 @@ async function run(v: Values) {
   gpu.uploadParams(model.params());
 
   let sum = 0;
+  const losses: number[] = [];
   try {
     for (const start of starts) {
       const inputs = src.window(start, seqLen);
@@ -124,6 +130,7 @@ async function run(v: Values) {
       const loss = sequenceLoss(model, inputs, targets, lossChunk);
       await gpu.sync([loss]); // recycles this window's transients too
       sum += loss.data[0];
+      losses.push(loss.data[0]);
     }
   } finally {
     gpu.uninstall();
@@ -138,6 +145,25 @@ async function run(v: Values) {
     `val loss ${mean.toFixed(4)}  ppl ${Math.exp(mean).toFixed(2)}  ` +
       `(${windows} x ${seqLen} tok, ${kind}, seed ${seed})  ${basename(modelPath)}`,
   );
+  if (v.bool("json")) {
+    writeJson({
+      model: modelPath,
+      data: tokensPath,
+      windows,
+      seqLen,
+      holdout,
+      seed,
+      lossChunk,
+      region: holdout >= 1 ? "file" : "tail",
+      // The region the windows are drawn from, and the target positions scored
+      // in it: windows may overlap, so the second counts positions, not distinct tokens.
+      regionTokens: scanned,
+      scoredTokens: windows * seqLen,
+      losses,
+      loss: mean,
+      perplexity: Math.exp(mean),
+    });
+  }
 }
 
 export const evalLossCommand: Command = {
@@ -159,6 +185,7 @@ writes. Their --holdout is a percent; this one is a fraction of the file.`,
   examples: [
     "eval-loss --model model.gguf --data data/blend.tokens",
     "eval-loss --model model.gguf --data data/blend.holdout.tokens --holdout 1 --windows 128",
+    "eval-loss --model model.gguf --data data/blend.holdout.tokens --holdout 1 --json",
   ],
   flags: [
     {
@@ -204,6 +231,7 @@ writes. Their --holdout is a percent; this one is a fraction of the file.`,
       describe:
         "stream the readout and the loss in vocab chunks of N instead of materializing [seq-len, vocab] logits: the way to score a large-vocab model at long context (0 = dense)",
     },
+    JSON_FLAG,
   ],
   run: run,
 };

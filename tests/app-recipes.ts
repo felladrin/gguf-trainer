@@ -225,11 +225,11 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
   check(
     "after a split, the corpus size is the train part's, not the unsplit total",
     tokenCount([
-          "  1000 tokens in 0.1s (running total 1000, 4.00 chars/token)",
-          "Split: train part 990 tokens -> more/data/corpus.tokens",
-          "Split: held-out tail 10 tokens (1.00%) -> more/data/corpus.holdout.tokens",
-        ]) === 990 &&
-      tokenCount(["  1000 tokens in 0.1s (running total 1000, 4.00 chars/token)"]) === 1000,
+      JSON.stringify({
+        tokenCount: 990,
+        holdout: { percent: 1, path: "more/data/corpus.holdout.tokens", tokenCount: 10 },
+      }),
+    ]) === 990,
   );
   s = completeStep(r, s, 3, { values: tok.values, stdout: [] }, 4);
   const users = {
