@@ -3,6 +3,7 @@
 // Run: bun --no-install tests/tokenize-tokenizer.ts
 
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
@@ -102,6 +103,56 @@ try {
     tokenBytes(other.vocabSize),
   );
   ok(mismatch.status === "mismatch", "a different tokenizer must be caught by the stamp check");
+
+  // 5. A missing later --text part is refused before anything is written: no
+  //    token file that looks finished, no stamp, no tokenizer copy.
+  const gone = join(dir, "missing.txt");
+  const partial = join(dir, "partial");
+  const missingPart = await run([
+    "tokenize",
+    "--text",
+    `${textPath},${gone}`,
+    "--out",
+    partial,
+    "--tokenizer",
+    basePath,
+  ]);
+  ok(missingPart.code === 1, `a missing part should exit 1, got ${missingPart.code}`);
+  ok(missingPart.err.includes(gone), `the error should name the missing part: ${missingPart.err}`);
+  for (const ext of [".tokens", ".tokens.id", ".tokenizer.json", ".tokens.part"]) {
+    ok(!existsSync(partial + ext), `a refused run must not leave ${ext}`);
+  }
+
+  // 6. A part that fails after encoding began (here an empty one, which exists
+  //    and is readable) leaves the previous outputs as they were.
+  const emptyPath = join(dir, "empty.txt");
+  await writeFile(emptyPath, "");
+  // A first part unlike the finished run's, so a rewrite cannot pass as untouched.
+  const otherText = join(dir, "other.txt");
+  await writeFile(otherText, "this world is tiny\n".repeat(40));
+  const before = await readFile(`${outPrefix}.tokens`);
+  const stampBefore = await readFile(`${outPrefix}.tokens.id`);
+  const emptyPart = await run([
+    "tokenize",
+    "--text",
+    `${otherText},${emptyPath}`,
+    "--out",
+    outPrefix,
+    "--tokenizer",
+    basePath,
+  ]);
+  ok(emptyPart.code === 1, `an empty part should exit 1, got ${emptyPart.code}`);
+  ok(emptyPart.err.includes(emptyPath), `the error should name the empty part: ${emptyPart.err}`);
+  ok(
+    (await readFile(`${outPrefix}.tokens`)).equals(before),
+    "a failed run must leave the previous token file as it was",
+  );
+  ok(
+    existsSync(`${outPrefix}.tokens.id`) &&
+      (await readFile(`${outPrefix}.tokens.id`)).equals(stampBefore),
+    "a failed run must leave the previous stamp as it was",
+  );
+  ok(!existsSync(`${outPrefix}.tokens.part`), "a failed run must not leave its .part file");
 
   console.log("tokenize-tokenizer: all assertions passed");
 } finally {
