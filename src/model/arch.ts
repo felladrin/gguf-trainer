@@ -15,6 +15,7 @@ import type { MuPOpts } from "./mup.ts";
 import type { GGUFFile, GGUFInfo, GGUFWriter } from "../gguf/gguf.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
+import type { RunRecord } from "../train/run-record.ts";
 import type { Flag, Values } from "../cli/args.ts";
 
 /**
@@ -76,6 +77,8 @@ export interface ExportOpts {
   quant: QuantName;
   name?: string;
   chatTemplate?: string;
+  /** The run's schedule and provenance, written under gguf_trainer.run.*. */
+  run?: RunRecord;
 }
 
 export interface Architecture<C extends ModelConfig = ModelConfig> {

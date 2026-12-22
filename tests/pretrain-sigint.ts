@@ -29,6 +29,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { readGGUFFileHeader } from "../src/gguf/gguf.ts";
 import { readOptStateFile } from "../src/backend/muon-gpu.ts";
+import { readRunRecord } from "../src/train/run-record.ts";
 import { isStopLine, parseCkptLine, parseStepLine } from "../src/train/progress.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 
@@ -180,8 +181,19 @@ async function stopCases(ch: Channel) {
   const n = last!.step;
   check(n < 2999, "it stopped early", `checkpoint at step ${n} of 3000`);
   const g = await readGGUFFileHeader(path.join(dir, `${ch.tag}a.gguf`));
-  const opt = await readOptStateFile(path.join(dir, `${ch.tag}a.gguf.optstate`));
+  const rec = readRunRecord(g);
   check(g.tensors.length > 0, "the GGUF loads", `${g.tensors.length} tensors`);
+  check(
+    rec.kind === "record" && rec.record.mode === "pretrain" && rec.record.step === n &&
+      rec.record.steps === 3000 && rec.record.batch === 2 && rec.record.seqLen === 64 &&
+      rec.record.loraRank === 0 && rec.record.data === "data.tokens" &&
+      rec.record.dataBytes > 0 && rec.record.tokenizer.length === 64 &&
+      Math.fround(rec.record.lr) === Math.fround(0.01) &&
+      Math.fround(rec.record.auxLr) === Math.fround(3e-3),
+    "the checkpoint records this run and its step",
+    rec.kind === "record" ? `step ${rec.record.step}/${rec.record.steps}` : rec.kind,
+  );
+  const opt = await readOptStateFile(path.join(dir, `${ch.tag}a.gguf.optstate`));
   check(opt.muonMomentum.length + opt.adamM.length > 0, "the sidecar loads", `adam t ${opt.adamT}`);
   // The pair's step, read from the sidecar. AdamW's t grows by one per loop
   // step (recordStep), and onCheckpoint(step) runs after that step with its
@@ -212,6 +224,8 @@ async function stopCases(ch: Channel) {
   const rb = await b.done;
   check(b.lines.some((l) => l.startsWith("Resumed optimizer state")), "the sidecar was read");
   check(rb.code === 2, "the resumed run stops the same way", `code ${rb.code}`);
+  const afterB = readRunRecord(await readGGUFFileHeader(path.join(dir, `${ch.tag}a.gguf`)));
+  const resumeStep = afterB.kind === "record" ? afterB.record.step : n;
 
   console.log("a LoRA run stops the same way, without a sidecar");
   const c = cli([
@@ -223,6 +237,8 @@ async function stopCases(ch: Channel) {
     ...RUN,
     "--resume",
     `${ch.tag}a.gguf`,
+    "--start-step",
+    String(resumeStep),
     "--lora-rank",
     "4",
   ]);
@@ -295,6 +311,12 @@ async function stopCases(ch: Channel) {
     e.lines.find((l) => l.startsWith("Wrote ")),
   );
   check(fs.existsSync(path.join(dir, `${ch.tag}e.gguf`)), "the GGUF is on disk");
+  const endRec = readRunRecord(await readGGUFFileHeader(path.join(dir, `${ch.tag}e.gguf`)));
+  check(
+    endRec.kind === "record" && endRec.record.step === 1 && endRec.record.steps === 1,
+    "the final export records the finished run at steps",
+    endRec.kind === "record" ? `${endRec.record.step}/${endRec.record.steps}` : endRec.kind,
+  );
 
   // A request that arrives during a scheduled checkpoint, after that step's own
   // stop check, is acted on at the next step's check. When no step is left, or
@@ -360,6 +382,62 @@ try {
     );
   } else await stopCases(SIGNAL);
   await stopCases(STOP_FILE);
+
+  console.log("an interrupted finetune resumes with its own optimizer sidecar");
+  {
+    // finetune reads the mask as the same token width as the corpus. Supervise
+    // every token for this stop/resume check; the mask's content is not the
+    // behavior under test.
+    const mask = Buffer.alloc(fs.statSync(path.join(dir, "data.tokens")).size);
+    for (let i = 0; i < mask.length; i += 2) mask[i] = 1;
+    fs.writeFileSync(path.join(dir, "data.mask"), mask);
+    fs.writeFileSync(path.join(dir, "data.template.txt"), "assistant\\n");
+    const base = `${STOP_FILE.tag}e.gguf`;
+    const out = `${STOP_FILE.tag}ft.gguf`;
+    const common = [
+      "finetune",
+      "--data",
+      "data.tokens",
+      "--mask",
+      "data.mask",
+      "--template",
+      "data.template.txt",
+      "--out",
+      out,
+      ...RUN,
+    ];
+    const first = cli([...common, "--resume", base, "--start-step", "0"]);
+    await firstStep(first);
+    STOP_FILE.first(first);
+    const rfirst = await first.done;
+    check(
+      rfirst.code === 2,
+      "the first finetune stops after its checkpoint",
+      `code ${rfirst.code}`,
+    );
+    const ckpt = first.lines.map(parseCkptLine).filter((c) => c !== null).at(-1);
+    check(ckpt !== undefined, "the finetune writes a checkpoint");
+    const n = ckpt!.step;
+    const rec = readRunRecord(await readGGUFFileHeader(path.join(dir, out)));
+    check(
+      rec.kind === "record" && rec.record.mode === "finetune" && rec.record.step === n &&
+        rec.record.steps === 3000,
+      "the finetune checkpoint records a finetune run at its global step",
+      rec.kind === "record"
+        ? `${rec.record.mode} ${rec.record.step}/${rec.record.steps}`
+        : rec.kind,
+    );
+    const again = cli([...common, "--resume", out, "--start-step", String(n)]);
+    await firstStep(again);
+    check(
+      again.lines.some((l) => l.startsWith("Resumed optimizer state")),
+      "the continuation reads the finetune's own sidecar by default",
+      again.lines.find((l) => l.includes("optimizer state")) ?? again.stderr.trim(),
+    );
+    STOP_FILE.first(again);
+    const rag = await again.done;
+    check(rag.code === 2, "the resumed finetune stops the same way", `code ${rag.code}`);
+  }
 
   // A stop file already there at start: a leftover when it is older than the
   // run, and a stop that came early (a Cancel right after the app started the
