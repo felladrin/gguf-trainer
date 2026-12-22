@@ -119,6 +119,9 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       startJob: async ({ command, argv }) => ({
         id: (await (await runner).start(command, argv)).id,
       }),
+      startChatJob: async ({ model, messages, maxTokens }) => ({
+        id: (await (await runner).startChat(model, messages, maxTokens)).id,
+      }),
       cancelJob: async ({ id }) => ({ ok: (await runner).cancel(id) }),
       listRuns: async () => (await runner).list(),
       getRunLog: async ({ id, tail }) => (await runner).log(id, tail),
