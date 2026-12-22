@@ -478,8 +478,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   for (const line of verdict.lines) console.log(line);
   // The sidecar the optimizer block below will load must be from the step the
   // weights are from. Checked here, before any data or GPU work, because the
-  // answer depends only on the two headers.
-  if (resumePath && loraRank === 0 && !coldOpt && await fileExists(`${resumePath}.optstate`)) {
+  // answer depends only on the two headers. LoRA and --grad-rank load no sidecar
+  // (see the optimizer block), so one beside the file is not theirs to check.
+  if (
+    resumePath && loraRank === 0 && gradRank === 0 && !coldOpt &&
+    await fileExists(`${resumePath}.optstate`)
+  ) {
     const pair = checkOptStatePair(
       resumePath,
       recorded?.step,

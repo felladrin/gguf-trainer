@@ -132,7 +132,8 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    capped to `min(out, in)` per matrix and the cap is logged. Embeddings and the readout stay frozen,
    while 1-D norm parameters remain on AdamW. A refit calibrates the basis from a forward pass and
    carries momentum into the new basis. There is no optimizer sidecar: resume cold-starts the
-   projected optimizer, and rewriting `--out` removes a stale full-run sidecar just as 2b requires.
+   projected optimizer, so the sidecar step check does not apply to it, and rewriting `--out`
+   removes a stale full-run sidecar just as 2b requires.
    With `--grad-rank N`, each `[out, in]` matrix keeps for the whole run three `[N, in]` buffers
    (basis, next basis, sketch), three `[out, N]` buffers (momentum, projected gradient, diagnostic)
    and an `[out]` Adam variance. One dense scratch the size of the largest matrix is allocated once,
