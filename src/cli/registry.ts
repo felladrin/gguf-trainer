@@ -8,6 +8,7 @@ import { corpusCommand } from "../commands/corpus.ts";
 import { tokenizeCommand } from "../commands/tokenize.ts";
 import { chatCorpusCommand } from "../commands/chat-corpus.ts";
 import { finetuneCommand, pretrainCommand } from "../commands/pretrain.ts";
+import { grpoCommand } from "../commands/grpo.ts";
 import { exportCommand } from "../commands/export.ts";
 import { inspectCommand } from "../commands/inspect.ts";
 import { generateCommand } from "../commands/generate.ts";
@@ -27,6 +28,7 @@ export const COMMANDS: Command[] = [
   styleRestyleCommand,
   pretrainCommand,
   finetuneCommand,
+  grpoCommand,
   evalLossCommand,
   evalChoiceCommand,
   generateCommand,
