@@ -450,6 +450,18 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 
 ## When something fails
 
+Add `--dry-run` to a `pretrain` or `finetune` command to hit these before any compute. It runs
+the flag, data, tokenizer-stamp, mask and resume-gate checks the run starts with. Then it adds what
+a run finds only after the GPU is requested, or hours in. Those are the corpus id scan, the resume
+shape match, the buffers of invariant 7 and the resident total against the adapter's limits
+(`src/train/memory-budget.ts`, the budget `bench --suite shapes` reports), and free disk for two
+checkpoint pairs. It prints one `preflight <check>: PASS|WARN|FAIL|INFO` line each, with the fix
+on a FAIL, and the plan: tokens, epochs, and an ETA when `--bench-report` gives a measured rate.
+It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
+`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
+`--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
+line, failing or not, each check as `{name, status, detail, fix?}`.
+
 | Message                                                                                                                   | Meaning                                                                                                                                                             | Fix                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--resume config mismatch (hidden: built 512 vs checkpoint 640)`                                                          | your architecture flags differ from the checkpoint                                                                                                                  | run `inspect` and copy the flags it prints                                                                                                                                                                                                                                                                                                                                                                 |
