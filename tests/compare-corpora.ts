@@ -153,6 +153,13 @@ try {
   refused("a held-out file from another tokenizer", ab("--eval", foreign), "different tokenizer");
   refused("a held-out file with no stamp to check", ab("--eval", bare), "has no .id stamp");
   refused("the same file twice", ab("--b", a), "are the same file");
+  // Scored on its own training data, A would look better than it is.
+  refused("--eval that is candidate a", ab("--eval", a), "is also --a");
+  refused(
+    "--eval that is candidate b, by another path",
+    ab("--eval", `${dir}/./b.tokens`),
+    "is also --b",
+  );
   refused("a token count over the cap", ab("--tokens", String(AB_MAX_TOKENS + 1)), "over the cap");
   fs.mkdirSync(out);
   fs.writeFileSync(path.join(out, "a-step10.gguf"), "");

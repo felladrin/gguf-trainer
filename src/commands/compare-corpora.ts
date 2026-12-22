@@ -191,6 +191,14 @@ async function run(v: Values) {
   const seed = v.num("seed");
   const steps = abSteps(tokens, points);
   if (a === b) throw new UsageError(`--a and --b are the same file, ${a}`);
+  for (const [flag, path] of [["--a", a], ["--b", b]]) {
+    if (evalPath === path) {
+      throw new UsageError(
+        `--eval ${evalPath} is also ${flag}: that candidate would be scored on its own training ` +
+          `data. Pass a separate held-out .tokens file.`,
+      );
+    }
+  }
   if (!Number.isInteger(windows) || windows < 1) {
     throw new UsageError(`--windows must be a positive integer, got ${windows}`);
   }
