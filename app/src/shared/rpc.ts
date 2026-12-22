@@ -1,6 +1,7 @@
 // The messages between the main process and the window. Types only: both sides
 // import it, and it emits no code.
 
+import type { FailureRow } from "./failures.ts";
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
 import type { RecipeState } from "./recipes.ts";
@@ -55,6 +56,8 @@ export type AppRPC = {
         params: { id: string };
         response: { series: Series; checkpoints: (Checkpoint & { at: number | null })[] };
       };
+      /** For a failed run: the agents.md failure-table row its last error matches, or null. */
+      getRunFailure: { params: { id: string }; response: FailureRow | null };
       /** Delete a checkpoint GGUF and its .optstate sidecar. */
       deleteCheckpoint: {
         params: { id: string; path: string };
