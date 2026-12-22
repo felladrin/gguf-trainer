@@ -45,9 +45,17 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Exit codes.** `0` success. `1` usage error: a bad, missing or unknown flag, or an unreadable
   input. `2` runtime failure: the work started and could not finish. An unknown flag suggests the
   closest real one.
-- **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout.
+- **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout. With
+  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `tokenize`,
+  `eval-loss` and `eval-choice` take it, and the last three move their progress text to stderr.
+  Parse the document; do not scrape the text.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
-  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file.
+  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. With
+  `--json`, `pretrain` and `finetune` write JSON Lines instead: one `{"type":"step",...}` or
+  `{"type":"ckpt",...}` object per progress line (the fields `parseStepLine` and `parseCkptLine`
+  return), then one `{"type":"result",...}` with `mode`, `out`, `step`, `bytes`, `optstateBytes`
+  (null for LoRA), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
+  lines included, goes to stderr. A stop request writes no result.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
@@ -287,6 +295,19 @@ bun cli.ts generate --model out/instruct.gguf --chat --prompt "Who are you?"
 `eval-loss` is the one to watch during a run: fixed seed, fixed windows, directly comparable across
 checkpoints. `eval-choice` at these sizes hovers near chance (25.0), so read the trend, not the
 number.
+
+With `--json`, each prints one document. `tests/json-output.ts` snapshots the shapes, so a change
+to a field fails there first:
+
+- `eval-loss`: `model`, `data`, `windows`, `seqLen`, `holdout`, `seed`, `lossChunk`, `region`
+  (`file` for `--holdout 1`, `tail` otherwise), `regionTokens` (the tokens the windows are drawn
+  from), `scoredTokens` (`windows` x `seqLen` target positions; windows may overlap), `losses` (one
+  per window), `loss` (their mean) and `perplexity`.
+- `eval-choice`: `model`, `task`, `shots`, `limit`, `chance`, `items`, `correct`, `correctNorm`,
+  `acc`, `accNorm` and `seconds`. `chance`, `acc` and `accNorm` are fractions; the text prints
+  percent.
+- `tokenize`: `tokensPath`, `tokenizerPath`, `tokenizerSource`, `bytesPerToken`, `parts` (each with
+  `path`, `chars`, `docs` and `tokens`), `tokenCount`, `chars`, `docs` and `seconds`.
 
 `eval-loss`, `eval-choice` and `generate` freeze every parameter before the first forward
 (`freezeForScoring`). Nothing there runs backward, and on the GPU an unfrozen parameter costs a

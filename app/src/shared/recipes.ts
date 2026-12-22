@@ -113,13 +113,13 @@ export function resumeFlagsArgv(resume: string): string[] {
   return resume.trim().split(/\s+/).filter(Boolean);
 }
 
-/** The last running total `tokenize` printed: the corpus size in tokens. */
+/** The corpus size in tokens, from the document `tokenize --json` printed. */
 export function tokenCount(stdout: string[]): number | null {
-  for (let i = stdout.length - 1; i >= 0; i--) {
-    const m = stdout[i].match(/running total (\d+)/);
-    if (m) return Number(m[1]);
-  }
-  return null;
+  const text = stdout.join("\n").trim();
+  // A run without --json printed prose: the size is then unknown, not guessed.
+  if (!text.startsWith("{")) return null;
+  const n = (JSON.parse(text) as { tokenCount?: unknown }).tokenCount;
+  return typeof n === "number" ? n : null;
 }
 
 export interface Budget {
@@ -379,6 +379,7 @@ export function recipes(): Recipe[] {
             text: c.outputs.text ?? "",
             out: `${c.project}/data/corpus`,
             tokenizer: c.outputs.tokenizer ?? "",
+            json: true,
           }),
           outputs: tokenizeOutputs,
         },
