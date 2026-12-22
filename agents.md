@@ -50,7 +50,12 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   `eval-loss` and `eval-choice` take it, and the last three move their progress text to stderr.
   Parse the document; do not scrape the text.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
-  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file.
+  `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. With
+  `--json`, `pretrain` and `finetune` write JSON Lines instead: one `{"type":"step",...}` or
+  `{"type":"ckpt",...}` object per progress line (the fields `parseStepLine` and `parseCkptLine`
+  return), then one `{"type":"result",...}` with `mode`, `out`, `step`, `bytes`, `optstateBytes`
+  (null for LoRA), `firstLoss`, `lastLoss`, `seconds` and `tokensPerSecond`. All the text, progress
+  lines included, goes to stderr. A stop request writes no result.
 - **Checkpoints are atomic, per file.** The GGUF and its `.optstate` sidecar are each written to
   a temp file, and the two renames run back to back. What an interruption leaves:
   - A stop request (Ctrl+C, the stop file, or the desktop app's Cancel): a matching pair at the
