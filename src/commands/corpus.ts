@@ -37,7 +37,10 @@
 // not done here.
 
 import { asyncBufferFromUrl, parquetReadObjects } from "hyparquet";
-import { fetchParquetUrls, fetchRepoDataFiles } from "../data/hf.ts";
+import { fetchDatasetInfo, fetchParquetUrls, fetchRepoDataFiles } from "../data/hf.ts";
+import { cardPath, type CardSource, fileSha256, writeCard } from "../data/card.ts";
+import { fileSize, removeIfPresent } from "../io.ts";
+import { basename } from "node:path";
 import { parseDataFile, type Row } from "../data/parse.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
@@ -289,12 +292,38 @@ async function run(v: Values) {
 
   const wsum = sources.reduce((s, x) => s + x.weight, 0);
   console.log("=== Felladrin's GGUF Trainer +∞ :: pretraining corpus blend ===\n");
+  // Read each dataset's license and revision before downloading anything, for
+  // the data card beside every part: a run that cannot record where its text
+  // came from stops here, not after the download.
+  const date = new Date().toISOString();
+  const infos = new Map<string, { license: string; revision: string }>();
+  for (const s of sources) {
+    if (infos.has(s.id)) continue;
+    try {
+      infos.set(s.id, await fetchDatasetInfo(s.id));
+    } catch (e) {
+      throw new Error(
+        `cannot read the Hub metadata of ${s.id} for its data card: ${(e as Error).message}`,
+      );
+    }
+  }
+  const cardSources: CardSource[] = sources.map((s) => ({
+    id: s.id,
+    config: s.config,
+    split: s.split,
+    field: s.field,
+    weight: s.weight,
+    ...infos.get(s.id)!,
+  }));
   console.log(
     `Target ~${targetMB} MB x ${parts} part(s), seed ${seed}, ${sources.length} sources` +
       (smoke ? " (SMOKE self-test)" : "") + ":",
   );
   for (const s of sources) {
-    console.log(`  ${(s.weight / wsum * 100).toFixed(0).padStart(3)}%  ${s.id} [${s.config}]`);
+    console.log(
+      `  ${(s.weight / wsum * 100).toFixed(0).padStart(3)}%  ${s.id} [${s.config}]  ` +
+        `license ${infos.get(s.id)!.license}`,
+    );
   }
 
   const t0 = Date.now();
@@ -312,7 +341,21 @@ async function run(v: Values) {
     totalDocs += docs.length;
     totalChars += docs.reduce((s, d) => s + d.length, 0);
     shuffle(docs, seed + p);
-    totalBytes += await writePart(partPath(outPath, p, parts), docs);
+    const path = partPath(outPath, p, parts);
+    // The old card described the file about to be overwritten.
+    await removeIfPresent(cardPath(path));
+    totalBytes += await writePart(path, docs);
+    await writeCard(path, {
+      format: 1,
+      kind: "text",
+      file: basename(path),
+      bytes: await fileSize(path),
+      sha256: await fileSha256(path),
+      docs: docs.length,
+      date,
+      corpus: { sources: cardSources, sizeMb: targetMB, parts, part: p + 1, seed, smoke },
+    });
+    console.log(`  Card: ${cardPath(path)}`);
   }
 
   const estTokens = totalChars / 4.2; // ~4.2 chars/token for byte-level BPE on English
@@ -330,6 +373,11 @@ export const corpusCommand: Command = {
   summary: "Download and shuffle a pretraining corpus from Hugging Face datasets.",
   details: `Writes one plain-text file (or several parts) of shuffled documents separated by
 <|endoftext|>, which is what \`tokenize\` and raw \`pretrain\` expect.
+
+Beside each part it writes <part>.card.json: the sources with the license their Hub
+metadata declares ("unknown" when none) and the dataset revision, --size-mb, --parts,
+--seed, the date, and the part's byte size, SHA-256 and document count. \`tokenize\` carries
+it into the token file's card.
 
 The default blend mirrors what open-weight models pretrain on: filtered web as the bulk,
 plus code, math and synthetic textbooks. Use --source to pull from a single dataset

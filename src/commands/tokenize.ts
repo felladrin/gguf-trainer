@@ -25,8 +25,22 @@
 
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
-import { readFileText, writeFileBytes } from "../io.ts";
-import { diskTokenSource, openTokenFile, stampTokenFile, tokenBytes } from "../data/tokens.ts";
+import { fileSize, readFileText, writeFileBytes } from "../io.ts";
+import {
+  diskTokenSource,
+  openTokenFile,
+  stampTokenFile,
+  tokenBytes,
+  tokenIdPath,
+} from "../data/tokens.ts";
+import {
+  CARD_SAMPLE_CHARS,
+  cardPath,
+  fileSha256,
+  readCard,
+  type TextCard,
+  writeCard,
+} from "../data/card.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
 
@@ -78,6 +92,15 @@ async function run(v: Values) {
   }
   if (trainSampleMB <= 0) fail(`--sample-mb must be > 0, got ${trainSampleMB}`);
   const inPaths = inArg.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  // Read the parts' cards first, so a broken one stops the run before any encoding.
+  const inputCards: (TextCard | null)[] = [];
+  for (const p of inPaths) {
+    const card = await readCard(p);
+    if (card !== null && card.kind !== "text") {
+      fail(`${cardPath(p)} describes a ${card.kind} file, not the text part ${p}`);
+    }
+    inputCards.push(card);
+  }
 
   console.log("=== Felladrin's GGUF Trainer +∞ :: tokenize ===\n");
 
@@ -172,6 +195,47 @@ async function run(v: Values) {
   // After the self-check, not before it. A file that fails the round trip must
   // not ship with a valid identity beside it, or the next `pretrain` accepts it.
   await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
+
+  // 5. The data card, from the files just written and the parts' own cards.
+  const head = await diskTokenSource(tokensPath, bpt);
+  let firstDoc: number[];
+  try {
+    firstDoc = Array.from(head.window(0, Math.min(head.length, 4 * CARD_SAMPLE_CHARS)));
+  } finally {
+    head.close();
+  }
+  const eos = firstDoc.indexOf(tok.eosId);
+  if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
+  const inputs = [];
+  for (let p = 0; p < inPaths.length; p++) {
+    inputs.push({
+      path: inPaths[p],
+      bytes: await fileSize(inPaths[p]),
+      sha256: await fileSha256(inPaths[p]),
+      card: inputCards[p],
+    });
+  }
+  const bytes = await fileSize(tokensPath);
+  await writeCard(tokensPath, {
+    format: 1,
+    kind: "tokens",
+    file: tokensPath.split(/[\\/]/).pop()!,
+    bytes,
+    tokens: bytes / bpt,
+    docs: totalDocs,
+    vocabSize: tok.vocabSize,
+    bytesPerToken: bpt,
+    tokenizer: (JSON.parse(await readFileText(tokenIdPath(tokensPath))) as { tokenizer: string })
+      .tokenizer,
+    date: new Date().toISOString(),
+    sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
+    inputs,
+  });
+  console.log(
+    `Card: ${cardPath(tokensPath)} (${
+      inputCards.filter((c) => c).length
+    } of ${inPaths.length} parts carry a corpus card)`,
+  );
   console.log(`\n=== tokenize OK (${((Date.now() - t0) / 1000).toFixed(1)}s total) ===`);
 }
 
@@ -180,11 +244,13 @@ export const tokenizeCommand: Command = {
   group: "prepare data",
   gpu: false,
   summary: "Turn a text corpus into the binary token stream the trainer reads.",
-  details: `Encodes a text corpus with an existing tokenizer and writes three files:
+  details: `Encodes a text corpus with an existing tokenizer and writes four files:
 
   <out>.tokens           the token stream the trainer memory-maps
   <out>.tokenizer.json   the vocab and merges, which every later stage MUST reuse verbatim
   <out>.tokens.id        which tokenizer produced the stream; later stages refuse a mismatch
+  <out>.tokens.card.json the data card: token and byte counts, vocab size, the tokenizer hash,
+                         a decoded sample, and each part's hash with the card corpus wrote
 
 Pass --tokenizer to name the base model's tokenizer.json. If a tokenizer.json already sits
 beside the output prefix, it is reused. When neither exists, the command aborts before
