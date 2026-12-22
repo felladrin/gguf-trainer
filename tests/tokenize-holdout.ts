@@ -178,6 +178,15 @@ try {
     `--json must give the train part's count and the held-out file: ${asJson.out}`,
   );
 
+  // preview reads the held-out file through the train file's tokenizer, the
+  // only one tokenize writes; the stamp still decides whether they match.
+  const peek = await run(["preview", "--data", heldPath, "--samples", "1"]);
+  ok(
+    peek.code === 0 &&
+      peek.out.includes(`decoded with ${split.split(/[\\/]/).pop()}.tokenizer.json`),
+    `preview must read the held-out file with the split's tokenizer (exit ${peek.code}): ${peek.err}`,
+  );
+
   // A later part that is missing, or that fails only after the first part was
   // encoded, leaves the earlier split exactly as it was, and no .part file.
   const before = [trainPath, heldPath, `${trainPath}.id`, `${heldPath}.id`].map((p) =>

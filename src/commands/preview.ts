@@ -216,7 +216,12 @@ async function run(v: Values) {
   if (paths.some((p) => p.endsWith(".tokens"))) {
     if (paths.length > 1) fail(`--data takes one .tokens file, or text parts; got ${dataArg}`);
     const path = paths[0];
-    const jsonPath = path.replace(/\.tokens$/, ".tokenizer.json");
+    let jsonPath = path.replace(/\.tokens$/, ".tokenizer.json");
+    // tokenize --holdout writes one tokenizer for both halves, beside the train
+    // file; the .id stamp below still decides whether the pair matches.
+    if (path.endsWith(".holdout.tokens") && !existsSync(jsonPath)) {
+      jsonPath = path.replace(/\.holdout\.tokens$/, ".tokenizer.json");
+    }
     const raw = await readFileTextIfPresent(jsonPath);
     if (raw === null) {
       fail(
@@ -294,7 +299,8 @@ repeats and damage show before a GPU day goes into it.
 
 Raw text is shown as it is, split on <|endoftext|> the way tokenize splits it; --data
 takes the same comma-separated parts. A .tokens file is decoded through the
-<prefix>.tokenizer.json beside it, and refused when that file is missing or its .id stamp
+<prefix>.tokenizer.json beside it (a <prefix>.holdout.tokens file through the split's
+<prefix>.tokenizer.json), and refused when that file is missing or its .id stamp
 names another tokenizer. Samples end where the writer ended documents: at the tokenizer's EOS,
 or for a chat corpus (a <prefix>.mask beside it) at <|endoftext|>, so it shows whole
 conversations. Control tokens such as <|im_end|> are written out.
