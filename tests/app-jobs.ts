@@ -21,7 +21,8 @@ import {
 } from "../app/src/bun/jobs.ts";
 import { loginShellPath } from "../app/src/bun/shell-path.ts";
 import { type JobState, newJob } from "../app/src/shared/jobs.ts";
-import { checkpointPrune, resumeArgv } from "../app/src/shared/runs.ts";
+import { checkpointPrune, flagValue, resumeArgv } from "../app/src/shared/runs.ts";
+import { decideRunVerdict, type RunRecord } from "../src/train/run-record.ts";
 import { parseSchema } from "../app/src/shared/schema.ts";
 import { schema } from "../src/cli/args.ts";
 import { COMMANDS } from "../src/cli/registry.ts";
@@ -737,6 +738,95 @@ try {
       fs.existsSync(step30) && fs.existsSync(out) && fs.existsSync(`${out}.optstate`) &&
         resume.ok && resumePath === out && fs.existsSync(resumePath),
       `${JSON.stringify(prune)} | ${resume.ok ? resume.argv.join(" ") : resume.reason}`,
+    );
+    runner.shutdown();
+  }
+
+  console.log("every checkpoint row on disk resumes from its own file and step");
+  {
+    const { runner, spawned, job } = fakeRunner("disk-resume-any");
+    const workspace = path.join(tmp, "disk-resume-any", "workspace");
+    const out = path.join(workspace, "m.gguf");
+    const data = path.join(workspace, "a.tokens");
+    const step10 = path.join(workspace, "m-step10.gguf");
+    const step15 = path.join(workspace, "m-step15.gguf");
+    const step20 = path.join(workspace, "m-step20.gguf");
+    const a = await runner.start("pretrain", [
+      "--data",
+      data,
+      "--out",
+      out,
+      "--keep-checkpoints",
+      "--steps",
+      "30",
+    ]);
+    spawned[0].print(ckpt(10));
+    spawned[0].print(ckpt(20));
+    await settle(() => job(a.id).checkpoints.length === 2);
+    spawned[0].exit(2);
+    await settle(() => job(a.id).status === "failed");
+    // step15 is a hand-copied file: the run never logged a checkpoint at 15.
+    for (const p of [out, step10, step15, step20]) fs.writeFileSync(p, "GGUF");
+
+    const rows = runner.series(a.id).checkpoints.filter((c) => c.exists);
+    const plans = rows.map((c) => ({
+      c,
+      plan: resumeArgv("pretrain", job(a.id).argv, c.step, c.path),
+    }));
+    check(
+      "the kept, hand-copied and canonical rows are all on disk",
+      JSON.stringify(rows.map((c) => [c.step, c.path])) ===
+        JSON.stringify([[10, step10], [15, step15], [20, out]]),
+      JSON.stringify(rows.map((c) => [c.step, c.path])),
+    );
+    check(
+      "each row's plan resumes that file at that step with the run's flags and --steps",
+      plans.every(({ c, plan }) =>
+        plan.ok && flagValue(plan.argv, "resume") === c.path && fs.existsSync(c.path) &&
+        flagValue(plan.argv, "start-step") === String(c.step) &&
+        flagValue(plan.argv, "steps") === "30" && flagValue(plan.argv, "out") === out &&
+        flagValue(plan.argv, "data") === data && plan.argv.includes("--keep-checkpoints")
+      ),
+      JSON.stringify(plans.map(({ plan }) => plan.ok ? plan.argv.join(" ") : plan.reason)),
+    );
+
+    // The app does not re-check the file: the CLI's run-record gate does.
+    const record: RunRecord = {
+      mode: "pretrain",
+      step: 10,
+      steps: 30,
+      lr: 0.01,
+      auxLr: 0.003,
+      batch: 8,
+      seqLen: 512,
+      loraRank: 0,
+      data: "a.tokens",
+      dataBytes: 4,
+      tokenizer: "a".repeat(64),
+    };
+    const verdict = (file: string, recordStep: number) => {
+      const plan = plans.find(({ c }) => c.path === file)!.plan;
+      const argv = plan.ok ? plan.argv : [];
+      return decideRunVerdict({
+        file,
+        mode: "pretrain",
+        record: { ...record, step: recordStep },
+        startStepGiven: true,
+        startStep: Number(flagValue(argv, "start-step")),
+        steps: Number(flagValue(argv, "steps")),
+        lr: record.lr,
+        auxLr: record.auxLr,
+      });
+    };
+    check(
+      "the CLI gate continues a kept checkpoint whose record matches its step",
+      verdict(step10, 10).kind === "continue",
+    );
+    const copied = verdict(step15, 20);
+    check(
+      "and refuses a copy whose record is from another step, naming --start-step",
+      copied.kind === "refuse" && copied.message.includes("start-step: given 15 vs checkpoint 20"),
+      JSON.stringify(copied),
     );
     runner.shutdown();
   }

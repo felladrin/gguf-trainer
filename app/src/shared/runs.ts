@@ -30,16 +30,19 @@ export function setFlag(argv: string[], name: string, value: string): string[] {
 export type ResumePlan = { ok: true; argv: string[] } | { ok: false; reason: string };
 
 /**
- * The argv that continues an interrupted training run from its last checkpoint.
- * `--resume` points at the run's own `--out`, which every checkpoint overwrites,
- * and `--start-step` moves to the checkpoint's step. `--steps` stays as it was:
- * the LR schedule is derived from it (agents.md, invariant 6), so changing it
- * would reshape the schedule mid-run.
+ * The argv that continues a training run from one of its checkpoints: by
+ * default the last, in the run's own `--out`, which every checkpoint
+ * overwrites; or `checkpointPath`, a kept or hand-copied file at `ckptStep`.
+ * `--start-step` moves to that step. `--steps` stays as it was: the LR schedule
+ * is derived from it (agents.md, invariant 6), so changing it would reshape the
+ * schedule mid-run. Whether the file really is that step of this run is the
+ * CLI's run-record check, not the app's.
  */
 export function resumeArgv(
   command: string,
   argv: string[],
-  lastCkptStep: number | null,
+  ckptStep: number | null,
+  checkpointPath?: string,
 ): ResumePlan {
   if (command !== "pretrain" && command !== "finetune") {
     return {
@@ -54,7 +57,7 @@ export function resumeArgv(
       reason: "This run has no --out, so there is no checkpoint file to resume from.",
     };
   }
-  if (lastCkptStep === null) {
+  if (ckptStep === null) {
     // A run that was itself a resume and stopped before its own first
     // checkpoint left its parent's checkpoint in place, and its argv already
     // names that file and step, so the same argv resumes it.
@@ -69,7 +72,11 @@ export function resumeArgv(
   }
   return {
     ok: true,
-    argv: setFlag(setFlag(argv, "resume", out), "start-step", String(lastCkptStep)),
+    argv: setFlag(
+      setFlag(argv, "resume", checkpointPath ?? out),
+      "start-step",
+      String(ckptStep),
+    ),
   };
 }
 

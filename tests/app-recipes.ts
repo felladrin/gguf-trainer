@@ -296,6 +296,37 @@ const trained = ["--data", "d.tokens", "--out", "/o/m.gguf", "--steps", "1000", 
     early.ok ? early.argv.join(" ") : early.reason,
   );
   check("a command without checkpoints cannot resume", !resumeArgv("tokenize", trained, 5).ok);
+
+  const older = resumeArgv("pretrain", trained, 400, "/o/m-step400.gguf");
+  check(
+    "resume from a chosen checkpoint points --resume at that file and --start-step at its step",
+    older.ok &&
+      same(older.argv, [...trained, "--resume", "/o/m-step400.gguf", "--start-step", "400"]),
+    older.ok ? older.argv.join(" ") : older.reason,
+  );
+  const tuned = [
+    "--resume",
+    "/b/base.gguf",
+    "--data",
+    "c.tokens",
+    "--mask",
+    "c.mask",
+    "--template",
+    "t.txt",
+    "--out",
+    "/o/t.gguf",
+    "--steps",
+    "300",
+    "--lr",
+    "0.001",
+  ];
+  const ft = resumeArgv("finetune", tuned, 100, "/o/t-step100.gguf");
+  check(
+    "a finetune resumes from the chosen file with its original flags and --steps",
+    ft.ok && ft.argv.join(" ") ===
+        "--resume /o/t-step100.gguf --data c.tokens --mask c.mask --template t.txt --out /o/t.gguf --steps 300 --lr 0.001 --start-step 100",
+    ft.ok ? ft.argv.join(" ") : ft.reason,
+  );
 }
 for (const c of schema.commands) {
   const values = Object.fromEntries(
