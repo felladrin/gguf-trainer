@@ -26,6 +26,7 @@ import {
 } from "../app/src/shared/recipes.ts";
 import {
   argvToValues,
+  branchOut,
   checkpointPrune,
   checkpointsFromFiles,
   checkpointsFromLog,
@@ -453,6 +454,81 @@ const trained = ["--data", "d.tokens", "--out", "/o/m.gguf", "--steps", "1000", 
     ft.ok && ft.argv.join(" ") ===
         "--resume /o/t-step100.gguf --data c.tokens --mask c.mask --template t.txt --out /o/t.gguf --steps 300 --lr 0.001 --start-step 100",
     ft.ok ? ft.argv.join(" ") : ft.reason,
+  );
+  const ftBranch = resumeArgv(
+    "finetune",
+    tuned,
+    100,
+    "/o/t-step100.gguf",
+    "/o/t-from100.gguf",
+  );
+  check(
+    "a finetune branch changes the output as well as the resume flags",
+    ftBranch.ok && ftBranch.argv.join(" ") ===
+        "--resume /o/t-step100.gguf --data c.tokens --mask c.mask --template t.txt --out /o/t-from100.gguf --steps 300 --lr 0.001 --start-step 100",
+    ftBranch.ok ? ftBranch.argv.join(" ") : ftBranch.reason,
+  );
+
+  // Resuming into a new file: the same resume, with --out moved beside the
+  // parent so the parent's GGUF, sidecar and kept step files stay untouched.
+  check(
+    "branchOut names the parent's stem plus -from-<step>",
+    branchOut("/o/m.gguf", 400) === "/o/m-from400.gguf" &&
+      branchOut("model", 400) === "model-from400.gguf",
+    `${branchOut("/o/m.gguf", 400)} ${branchOut("model", 400)}`,
+  );
+  check(
+    "branchOut preserves dotted and non-GGUF output suffixes",
+    branchOut("model.gguf.bak", 40) === "model.gguf.bak-from40.gguf" &&
+      branchOut("m.model", 10) === "m.model-from10.gguf",
+    `${branchOut("model.gguf.bak", 40)} ${branchOut("m.model", 10)}`,
+  );
+  const kept = [
+    "--data",
+    "d.tokens",
+    "--out",
+    "/o/m.gguf",
+    "--steps",
+    "1000",
+    "--keep-checkpoints",
+  ];
+  const branch = resumeArgv(
+    "pretrain",
+    kept,
+    400,
+    "/o/m-step400.gguf",
+    branchOut("/o/m.gguf", 400),
+  );
+  check(
+    "a kept step file branches with --resume at the step file and --out at the branch",
+    branch.ok && same(branch.argv, [
+      "--data",
+      "d.tokens",
+      "--out",
+      "/o/m-from400.gguf",
+      "--steps",
+      "1000",
+      "--keep-checkpoints",
+      "--resume",
+      "/o/m-step400.gguf",
+      "--start-step",
+      "400",
+    ]),
+    branch.ok ? branch.argv.join(" ") : branch.reason,
+  );
+  const canonical = resumeArgv("pretrain", kept, 1000, "/o/m.gguf", branchOut("/o/m.gguf", 1000));
+  check(
+    "the canonical row branches with --resume at --out and --out at the branch",
+    canonical.ok && flagValue(canonical.argv, "resume") === "/o/m.gguf" &&
+      flagValue(canonical.argv, "out") === "/o/m-from1000.gguf" &&
+      flagValue(canonical.argv, "start-step") === "1000",
+    canonical.ok ? canonical.argv.join(" ") : canonical.reason,
+  );
+  const sameOut = resumeArgv("pretrain", kept, 400, "/o/m-step400.gguf");
+  check(
+    "without a new --out, resume still writes back to the run's own --out",
+    sameOut.ok && flagValue(sameOut.argv, "out") === "/o/m.gguf",
+    sameOut.ok ? sameOut.argv.join(" ") : sameOut.reason,
   );
 }
 for (const c of schema.commands) {

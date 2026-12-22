@@ -14,6 +14,7 @@ import { type JobState, stepsAtRisk, stopAcknowledged } from "../../shared/jobs.
 import type { LogLine } from "../../shared/rpc.ts";
 import {
   argvToValues,
+  branchOut,
   type Checkpoint,
   checkpointPrune,
   checkpointRowsStale,
@@ -304,6 +305,32 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     await refreshSeries();
   };
 
+  const resumeIntoNewFile = async (c: Checkpoint) => {
+    if (!runOut) return;
+    const next = branchOut(runOut, c.step);
+    if (await rpc.request.pathExists({ path: next })) {
+      alert(
+        `${next} already exists. A branch needs a fresh file, so delete it or resume from another step.`,
+      );
+      return;
+    }
+    const hasSidecar = await rpc.request.pathExists({ path: optimizerSidecarPath(c.path) });
+    const plan = resumeArgv(current.command, current.argv, c.step, c.path, next);
+    if (!plan.ok) return;
+    const msg =
+      `Resume from step ${c.step} into a new file?\n\n${c.path}\n\nThe branch writes to ${next} instead of ${runOut}, so the parent run's files stay as they are.${
+        hasSidecar
+          ? ""
+          : `\n\nThis file has no .optstate beside it, so the branch starts with a cold optimizer.`
+      }`;
+    if (!confirm(msg)) return;
+    const { id: nextId } = await rpc.request.startJob({
+      command: current.command,
+      argv: plan.argv,
+    });
+    go({ kind: "run", id: nextId });
+  };
+
   const resumeFrom = async (c: Checkpoint) => {
     const plan = resumeArgv(current.command, current.argv, c.step, c.path);
     if (!plan.ok) return;
@@ -458,6 +485,9 @@ export function renderRun(id: string, main: HTMLElement): () => void {
               : null,
             c.exists && ended && !c.final
               ? button("Resume", () => void resumeFrom(c), "button small")
+              : null,
+            c.exists && ended && !c.final
+              ? button("Resume into a new file", () => void resumeIntoNewFile(c), "button small")
               : null,
             c.exists
               ? button("Delete", () => void deleteCheckpoint(c), "button small danger")

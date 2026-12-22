@@ -60,6 +60,7 @@ export function resumeArgv(
   argv: string[],
   ckptStep: number | null,
   checkpointPath?: string,
+  newOut?: string | null,
 ): ResumePlan {
   if (command !== "pretrain" && command !== "finetune") {
     return {
@@ -89,12 +90,23 @@ export function resumeArgv(
   }
   return {
     ok: true,
-    argv: setFlag(
-      setFlag(argv, "resume", checkpointPath ?? out),
-      "start-step",
-      String(ckptStep),
-    ),
+    argv: newOut
+      ? setFlag(
+        setFlag(setFlag(argv, "resume", checkpointPath ?? out), "out", newOut),
+        "start-step",
+        String(ckptStep),
+      )
+      : setFlag(
+        setFlag(argv, "resume", checkpointPath ?? out),
+        "start-step",
+        String(ckptStep),
+      ),
   };
+}
+
+/** The branch file for a resume from `step`: the parent's stem plus `-from-<step>`, beside the parent. */
+export function branchOut(out: string, step: number): string {
+  return out.replace(/(\.gguf)?$/, `-from${step}.gguf`);
 }
 
 /**
