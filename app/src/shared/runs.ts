@@ -119,14 +119,63 @@ export function stepCheckpointPath(out: string, step: number): string {
   return out.replace(/(\.gguf)?$/, `-step${step}.gguf`);
 }
 
+/** The one optimizer sidecar the CLI writes, beside `--out` (agents.md, invariant 3). */
+export function optimizerSidecarPath(out: string): string {
+  return `${out}.optstate`;
+}
+
 export interface Checkpoint {
   step: number;
   /** The file holding this checkpoint now: its own file with --keep-checkpoints, else --out, which later checkpoints overwrite. */
   path: string;
   /** False when a later checkpoint has since overwritten the same file. */
   current: boolean;
+  /** The file exists on disk now. */
+  exists: boolean;
   sizeMB: number;
-  loss: number;
+  /** Loss from the log, or null when the file was found on disk but not in this run's log. */
+  loss: number | null;
+}
+
+export interface CheckpointPrune {
+  /** The highest-step existing row, or null when there is nothing to prune. */
+  latest: Checkpoint | null;
+  /** The rows to delete. Empty when pruning is refused. */
+  doomed: Checkpoint[];
+  /** Why no prune action is offered, when Resume requires canonical output. */
+  reason?: string;
+}
+
+/**
+ * Select the highest-step existing checkpoint for "Delete all but the latest".
+ * Canonical output is preferred only when it is newest. If it is older, refuse:
+ * Resume and Open the model point there, and deleting the newer copy would be unsafe.
+ */
+export function checkpointPrune(
+  checkpoints: (Checkpoint & { at?: number | null })[],
+  out: string | null,
+): CheckpointPrune {
+  const existing = checkpoints.filter((c) => c.exists);
+  if (existing.length <= 1) return { latest: null, doomed: [] };
+  const canonical = out === null ? undefined : existing.find((c) => c.path === out);
+  const latest = existing.reduce((a, b) => {
+    if (a.step !== b.step) return a.step > b.step ? a : b;
+    if (a.path === out) return a;
+    if (b.path === out) return b;
+    return a;
+  });
+  if (canonical && canonical.step < latest.step) {
+    return {
+      latest,
+      doomed: [],
+      reason:
+        `"Delete all but the latest" is not offered: ${latest.path} (step ${latest.step}) is newer than ${out} (step ${canonical.step}), which Resume and Open the model use. Delete the files you no longer need one by one.`,
+    };
+  }
+  return {
+    latest,
+    doomed: existing.filter((c) => c.path !== latest.path && c.path !== out),
+  };
 }
 
 /** Every checkpoint a training run's log reports, oldest first. */
@@ -139,9 +188,100 @@ export function checkpointsFromLog(argv: string[], lines: string[]): Checkpoint[
     step: c.step,
     path: keep ? stepCheckpointPath(out, c.step) : out,
     current: keep || i === found.length - 1,
+    exists: keep || i === found.length - 1,
     sizeMB: c.sizeMB,
     loss: c.loss,
   }));
+}
+
+export interface DiskCheckpointFile {
+  path: string;
+  sizeMB: number;
+  /** Parsed from the file name, or null when the name gives no step. */
+  step: number | null;
+}
+
+/** Parse the step number from a checkpoint file named like `<out>-stepN.gguf`. */
+export function stepFromCheckpointPath(out: string, path: string): number | null {
+  // The inverse of stepCheckpointPath: only a trailing `.gguf` is substituted,
+  // so --out model.gguf.bak keeps its `.bak` in the prefix.
+  const prefix = `${out.replace(/\.gguf$/, "")}-step`;
+  if (!path.startsWith(prefix) || !path.endsWith(".gguf")) return null;
+  const mid = path.slice(prefix.length, -".gguf".length);
+  if (!/^[0-9]+$/.test(mid)) return null;
+  return Number(mid);
+}
+
+/**
+ * Checkpoint rows derived from files on disk, merged with loss/time metadata from the log.
+ * Kept and hand-copied files appear when they follow the run's checkpoint naming. The
+ * canonical `--out` file is included when it exists.
+ */
+export function checkpointsFromFiles(
+  argv: string[],
+  lines: string[],
+  files: DiskCheckpointFile[],
+): Checkpoint[] {
+  const out = flagValue(argv, "out");
+  if (!out) return [];
+  const logged = lines
+    .map(parseCkptLine)
+    .filter((c): c is NonNullable<typeof c> => c !== null);
+  const byStep = new Map<number, { loss: number; sizeMB: number }>();
+  for (const c of logged) byStep.set(c.step, { loss: c.loss, sizeMB: c.sizeMB });
+  const lastLogged = logged.at(-1)?.step ?? null;
+  const keep = argv.includes("--keep-checkpoints");
+
+  // One row per step: a keep run writes both `<out>` and `<out>-stepN.gguf`
+  // for its last save, but that is one checkpoint, not two.
+  const rows = new Map<number, Checkpoint>();
+  const add = (row: Checkpoint) => {
+    const prev = rows.get(row.step);
+    if (!prev) {
+      rows.set(row.step, row);
+      return;
+    }
+    const canonicalLatest = (c: Checkpoint) => c.path === out && c.step === lastLogged;
+    if (canonicalLatest(row) && !canonicalLatest(prev)) {
+      rows.set(row.step, row);
+    } else if (!canonicalLatest(prev) && prev.loss === null && row.loss !== null) {
+      rows.set(row.step, row);
+    } else if (!canonicalLatest(prev) && !prev.exists && row.exists) {
+      rows.set(row.step, row);
+    }
+  };
+
+  for (const f of files) {
+    const step = f.step ?? (f.path === out ? lastLogged : null);
+    if (step === null) continue;
+    const meta = byStep.get(step);
+    add({
+      step,
+      path: f.path,
+      current: keep ? true : step === lastLogged,
+      exists: true,
+      sizeMB: f.sizeMB,
+      loss: meta?.loss ?? null,
+    });
+  }
+
+  // A log entry whose file is gone: show it only when no file exists for that
+  // step (so the "overwritten by a later one" note is truthful).
+  for (const c of logged) {
+    const path = keep ? stepCheckpointPath(out, c.step) : out;
+    if (rows.has(c.step)) continue;
+    const isLatest = c.step === lastLogged;
+    add({
+      step: c.step,
+      path,
+      current: keep || isLatest,
+      exists: false,
+      sizeMB: c.sizeMB,
+      loss: c.loss,
+    });
+  }
+
+  return [...rows.values()].sort((a, b) => a.step - b.step);
 }
 
 /** The loss curve, as parallel arrays: all points, kept for the hover readout and redraws. */

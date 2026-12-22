@@ -326,12 +326,13 @@ export function recipes(): Recipe[] {
           title: "Train",
           purpose:
             "Train the model on the text. It builds a tokenizer with a fixed cap of 16384 tokens (smaller on a small sample), reserves curriculum specials, holds out the last 1% of the tokens as a .holdout.tokens file it never trains on, and writes checkpoints so a stopped run can resume.",
-          note: BUDGET_NOTE,
+          note: BUDGET_NOTE +
+            " Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
           command: "pretrain",
           main: (c) =>
             c.outputs.size === "custom"
-              ? [...archFlags(c.schema), "steps", "seq-len", "batch"]
-              : ["steps", "seq-len", "batch"],
+              ? [...archFlags(c.schema), "steps", "seq-len", "batch", "keep-checkpoints"]
+              : ["steps", "seq-len", "batch", "keep-checkpoints"],
           prefill: (c) => ({
             data: c.outputs.text ?? "",
             holdout: "1",
@@ -381,9 +382,10 @@ export function recipes(): Recipe[] {
           title: "Train",
           purpose: "Continue training from the model's own weights and optimizer state.",
           note:
-            "Keep --steps the same across resumes: the learning-rate schedule is derived from it (agents.md, invariant 6).",
+            "Keep --steps the same across resumes: the learning-rate schedule is derived from it (agents.md, invariant 6). " +
+            "Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
           command: "pretrain",
-          main: () => ["steps", "seq-len", "batch", "lr"],
+          main: () => ["steps", "seq-len", "batch", "lr", "keep-checkpoints"],
           prefill: (c) => ({
             resume: c.outputs.base ?? "",
             data: c.outputs.tokens ?? "",
