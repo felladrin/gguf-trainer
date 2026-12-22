@@ -36,6 +36,7 @@ import { fetchParquetUrls } from "../data/hf.ts";
 import { parseDataFile, type Row } from "../data/parse.ts";
 import type { Command, Values } from "../cli/args.ts";
 import { UsageError } from "../cli/args.ts";
+import { JSON_FLAG, withJsonOutput, writeJson } from "../cli/json-output.ts";
 
 function die(msg: string): never {
   throw new UsageError(msg);
@@ -350,7 +351,39 @@ export function argminPerChar(sums: number[], choices: string[]): number {
   return best;
 }
 
-async function run(v: Values) {
+/** What `eval-choice --json` prints. Rates and chance are fractions; the text prints percent. */
+export function evalChoiceResult(r: {
+  model: string;
+  task: string;
+  shots: number;
+  limit: number;
+  /** In percent, as TASKS holds it. */
+  chance: number;
+  items: number;
+  correct: number;
+  correctNorm: number;
+  seconds: number;
+}) {
+  return {
+    model: r.model,
+    task: r.task,
+    shots: r.shots,
+    limit: r.limit,
+    chance: r.chance / 100,
+    items: r.items,
+    correct: r.correct,
+    correctNorm: r.correctNorm,
+    acc: r.items > 0 ? r.correct / r.items : 0,
+    accNorm: r.items > 0 ? r.correctNorm / r.items : 0,
+    seconds: r.seconds,
+  };
+}
+
+function run(v: Values): Promise<void> {
+  return withJsonOutput(v.bool("json"), () => evalChoice(v));
+}
+
+async function evalChoice(v: Values) {
   const modelPath = v.str("model");
   const taskName = v.str("task");
   const limit = v.num("limit");
@@ -456,11 +489,25 @@ async function run(v: Values) {
       if (done % 50 === 0) console.log(`  ${done}/${evalItems.length} …`);
     }
     const pct = (n: number) => (100 * n / Math.max(1, done)).toFixed(2);
+    const seconds = (Date.now() - t0) / 1000;
     console.log(
       `\n${taskName} (${done} items, ${shots}-shot, chance ${task.chance}): ` +
         `acc_norm ${pct(correctNorm)}%  acc ${pct(correctRaw)}%  ` +
-        `(${((Date.now() - t0) / 1000).toFixed(0)}s)`,
+        `(${seconds.toFixed(0)}s)`,
     );
+    if (v.bool("json")) {
+      writeJson(evalChoiceResult({
+        model: modelPath,
+        task: taskName,
+        shots,
+        limit,
+        chance: task.chance,
+        items: done,
+        correct: correctRaw,
+        correctNorm,
+        seconds,
+      }));
+    }
   } finally {
     gpu.uninstall();
   }
@@ -486,6 +533,7 @@ comparable to that board.`,
     "eval-choice --model model.gguf --task hellaswag --limit 500",
     "eval-choice --model model.gguf --task arc",
     "eval-choice --model model.gguf --task piqa",
+    "eval-choice --model model.gguf --task piqa --limit 200 --json",
   ],
   flags: [
     {
@@ -523,6 +571,7 @@ comparable to that board.`,
       describe:
         "stream the readout and the loss in vocab chunks of N instead of materializing [seq-len, vocab] logits: the way to score a large-vocab model at long context (0 = dense)",
     },
+    JSON_FLAG,
   ],
   run: run,
 };
