@@ -1,7 +1,9 @@
 // File I/O via node:fs, so the size and chunking rules below live in one place
 // instead of at every call site.
 
-import { sep } from "node:path";
+import { closeSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { hostname, uptime } from "node:os";
+import { resolve, sep } from "node:path";
 
 /**
  * `dir` ending in a separator, ready for a filename to be appended. Either
@@ -203,4 +205,152 @@ export async function openReader(path: string): Promise<RandomReader> {
       fs.closeSync(fd);
     },
   };
+}
+
+/** Who holds a training run's lock: what `<out>.lock` records. */
+export interface RunLockOwner {
+  pid: number;
+  host: string;
+  /** ms since the epoch */
+  startedAt: number;
+  command?: string;
+}
+
+export type RunLockVerdict = { kind: "held"; message: string } | { kind: "stale"; line: string };
+
+/**
+ * The lock beside a run's --out. Resolved, so `out/a.gguf` and `./out/a.gguf`
+ * (or a relative and an absolute spelling) take the same one.
+ */
+export function runLockPath(outPath: string): string {
+  return `${resolve(outPath)}.lock`;
+}
+
+/** `2026-12-13 14:02`, in local time: the start time a person reads in a refusal. */
+function lockTime(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${
+    p(d.getMinutes())
+  }`;
+}
+
+/**
+ * What an existing lock means for a run that wants it. A lock must never
+ * outlive its run as a permanent refusal: SIGKILL and power loss skip the exit
+ * handler that removes it. So on this host a lock is stale when its pid is not
+ * running, or when it was taken before this machine booted (a pid is reused
+ * after a reboot), or when it cannot be read. A lock from another host (a
+ * shared or synced folder) is held: its pid cannot be checked from here.
+ */
+export function judgeRunLock(
+  outPath: string,
+  owner: RunLockOwner | null,
+  here: { host: string; bootedAt: number },
+  alive: (pid: number) => boolean,
+): RunLockVerdict {
+  const lock = `${outPath}.lock`;
+  if (owner === null) {
+    return { kind: "stale", line: `Run lock: took over ${lock}, which was unreadable` };
+  }
+  const who = `pid ${owner.pid}, started ${lockTime(owner.startedAt)}`;
+  if (owner.host !== here.host) {
+    return {
+      kind: "held",
+      message: `another run on ${owner.host} (${who}) is writing ${outPath}; its pid cannot be ` +
+        `checked from this machine, so stop it there, or remove ${lock} if that run is gone`,
+    };
+  }
+  if (owner.startedAt < here.bootedAt) {
+    return {
+      kind: "stale",
+      line:
+        `Run lock: took over ${lock} from pid ${owner.pid}, which started before this machine booted`,
+    };
+  }
+  if (!alive(owner.pid)) {
+    return {
+      kind: "stale",
+      line: `Run lock: took over ${lock} from pid ${owner.pid}, which is not running`,
+    };
+  }
+  return {
+    kind: "held",
+    message: `another run (${who}) is writing ${outPath}; stop it first, or pick another --out`,
+  };
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: the pid exists and belongs to another user. Only ESRCH means gone.
+    return (e as { code?: string }).code !== "ESRCH";
+  }
+}
+
+function readLockOwner(path: string): RunLockOwner | null {
+  try {
+    const o = JSON.parse(readFileSync(path, "utf8"));
+    const ok = Number.isInteger(o?.pid) && typeof o?.host === "string" &&
+      typeof o?.startedAt === "number";
+    return ok ? o : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Take the lock on a run's --out, or report who holds it. `openSync(.., "wx")`
+ * fails if the file exists, which is the exclusion: Bun has no flock, and
+ * Windows has nothing equivalent to reach portably. The lock is removed on
+ * every exit that runs the process's exit handlers (a normal end, exit 2 after
+ * a stop request, the immediate exit of a second request, an error); release()
+ * removes only a lock that still names this process.
+ */
+export function acquireRunLock(
+  outPath: string,
+): { kind: "taken"; release: () => void; line?: string } | { kind: "held"; message: string } {
+  const path = runLockPath(outPath);
+  const me: RunLockOwner = {
+    pid: process.pid,
+    host: hostname(),
+    startedAt: Date.now(),
+    command: process.argv.slice(1).join(" "),
+  };
+  const here = { host: me.host, bootedAt: Date.now() - uptime() * 1000 };
+  let line: string | undefined;
+  // Twice at most: a stale lock is removed and taken once; if another run takes
+  // it in between, the second look sees that run and refuses.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd: number;
+    try {
+      fd = openSync(path, "wx");
+    } catch (e) {
+      if ((e as { code?: string }).code !== "EEXIST") throw e;
+      const v = judgeRunLock(outPath, readLockOwner(path), here, pidAlive);
+      if (v.kind === "held") return v;
+      line = v.line;
+      rmSync(path, { force: true });
+      continue;
+    }
+    try {
+      writeSync(fd, JSON.stringify(me));
+    } finally {
+      closeSync(fd);
+    }
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      process.off("exit", release);
+      const now = readLockOwner(path);
+      if (now?.pid === me.pid && now.host === me.host) rmSync(path, { force: true });
+    };
+    process.on("exit", release);
+    return { kind: "taken", release, line };
+  }
+  const v = judgeRunLock(outPath, readLockOwner(path), here, pidAlive);
+  return v.kind === "held" ? v : { kind: "held", message: `cannot take ${path}: ${v.line}` };
 }
