@@ -25,7 +25,8 @@ import {
 import { type GpuBuffer, initWebGPU, type WebGPUBackend } from "../src/backend/webgpu.ts";
 import { ceilDiv, GEMM_BM, GEMM_BN, grid2D, srcGemm } from "../src/backend/wgsl.ts";
 import { reduceGroups, srcSsqPartial, srcSsqStore } from "../src/backend/adamw-gpu.ts";
-import { trainLMGpuResident } from "../src/backend/train-gpu.ts";
+import { residentWindowOpts, trainLMGpuResident } from "../src/backend/train-gpu.ts";
+import { stepWindows } from "../src/train/trainer.ts";
 import { AdamWGpu } from "../src/backend/adamw-gpu.ts";
 import { AdamW } from "../src/train/adam.ts";
 
@@ -353,15 +354,27 @@ async function tinyTrainingGate(gpu: WebGPUBackend): Promise<void> {
     startStep: 0,
   });
   const tokens = Array.from({ length: 40 }, (_, i) => i % 16);
-  const hist = await trainLMGpuResident(model, gpu, {
-    tokens,
-    seqLen: 4,
-    steps: 2,
-    batchPerStep: 1,
-    optimizer: opt,
-    logEvery: 1,
-    seed: 7,
-  });
+  // The refit calibrates on the window the step trains on first: record what
+  // it is given, to compare with the step's first seeded draw.
+  const refitWindows: number[][] = [];
+  const refit = opt.beforeStep.bind(opt);
+  opt.beforeStep = (step, ids) => {
+    refitWindows.push([...ids]);
+    return refit(step, ids);
+  };
+  const runOpts = { tokens, seqLen: 4, steps: 2, batchPerStep: 2, seed: 7 };
+  const hist = await trainLMGpuResident(model, gpu, { ...runOpts, optimizer: opt, logEvery: 1 });
+  const firstDraws = [0, 1].map((s) =>
+    stepWindows(residentWindowOpts(runOpts, tokens.length, s)).map((d) => d.start)
+  );
+  ok(
+    refitWindows.length === 2 &&
+      refitWindows.every((w, s) =>
+        JSON.stringify(w) === JSON.stringify(tokens.slice(firstDraws[s][0], firstDraws[s][0] + 4))
+      ),
+    `the refit sees each step's first seeded window (starts ${JSON.stringify(firstDraws)}, ` +
+      `refit ${JSON.stringify(refitWindows)})`,
+  );
   ok(
     hist.length === 2 && hist.every((h) => Number.isFinite(h.loss)),
     "tiny grad-rank losses finite",
