@@ -95,7 +95,6 @@ async function run(v: Values) {
     aux: { lr: 3e-3, weightDecay: 0.0, clip: 1.0 },
   });
 
-  const rng = mulberry32(7);
   let firstLoss = 0;
   let lastLoss = 0;
   const t0 = Date.now();
@@ -106,7 +105,7 @@ async function run(v: Values) {
     batchPerStep: 2,
     optimizer: opt,
     logEvery: 10,
-    rng,
+    seed: 7,
     onLog: (step, loss) => {
       if (step === 0) firstLoss = loss;
       lastLoss = loss;

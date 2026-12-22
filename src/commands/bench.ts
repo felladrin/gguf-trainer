@@ -397,7 +397,7 @@ async function measureCell(c: ShapeCell): Promise<NonNullable<ShapeRow["measured
       steps: SHAPE_STEPS,
       batchPerStep: 1,
       optimizer,
-      rng: mulberry32(7),
+      seed: 7,
       logEvery: SHAPE_STEPS,
       onStepTime: (fwdBwd, opt) => times.push(fwdBwd + opt),
     });
