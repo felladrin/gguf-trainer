@@ -2,6 +2,7 @@
 // is drawn is decimated to the canvas width (shared/runs.ts), so a 100k-step run
 // costs the same to draw as a short one.
 
+import type { TrendLine } from "../shared/compare.ts";
 import {
   type ChartX,
   decimate,
@@ -18,7 +19,7 @@ import {
   xAxis,
   xLabel,
 } from "../shared/runs.ts";
-import { el } from "./dom.ts";
+import { basename, el } from "./dom.ts";
 
 /** Round tick steps: 1, 2 or 5 times a power of ten, about `count` of them across the range. */
 export function ticks(lo: number, hi: number, count: number): number[] {
@@ -437,5 +438,116 @@ export class LossChart {
         losses[last].toFixed(4)
       }${smoothedText(last)}`;
     }
+  }
+}
+
+/** Line colors for the trend chart, in order; a sixth file reuses the first. */
+const TREND_COLORS = ["--accent", "--ok", "--warn", "--bad", "--muted"];
+
+/**
+ * Recorded eval scores over steps, one line per checkpoint file: the
+ * comparison view's trend. Every point is drawn with a dot, since a file
+ * scored once has a line of one point.
+ */
+export class TrendChart {
+  readonly element: HTMLElement;
+  private canvas = el("canvas", { className: "chart-canvas" });
+  private legend = el("figcaption", { className: "chart-legend" });
+  private lines: TrendLine[] = [];
+  private resize = new ResizeObserver(() => this.draw());
+
+  constructor() {
+    this.canvas.setAttribute("role", "img");
+    this.element = el("figure", { className: "chart" }, this.canvas, this.legend);
+    this.resize.observe(this.canvas);
+  }
+
+  dispose() {
+    this.resize.disconnect();
+  }
+
+  set(lines: TrendLine[], label: string, format: (v: number) => string) {
+    this.lines = lines;
+    this.canvas.setAttribute(
+      "aria-label",
+      `${label} by step: ${
+        lines.map((l) =>
+          `${basename(l.model)} ${
+            l.points.map((p) => `step ${p.step} ${format(p.value)}`).join(", ")
+          }`
+        ).join("; ")
+      }`,
+    );
+    this.legend.replaceChildren(...lines.flatMap((l, i) => {
+      const key = el("span", { className: "key" });
+      key.style.borderColor = `var(${TREND_COLORS[i % TREND_COLORS.length]})`;
+      return [key, `${basename(l.model)}  `];
+    }));
+    this.draw();
+  }
+
+  draw() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
+    if (w === 0 || h === 0) return;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    const g = this.canvas.getContext("2d")!;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const css = getComputedStyle(this.canvas);
+    const color = (v: string) => css.getPropertyValue(v).trim();
+    g.font = `11px ${getComputedStyle(document.body).fontFamily}`;
+
+    const points = this.lines.flatMap((l) => l.points);
+    if (points.length === 0) return;
+    const x0 = Math.min(...points.map((p) => p.step));
+    const x1 = Math.max(x0 + 1, ...points.map((p) => p.step));
+    let lo = Math.min(...points.map((p) => p.value));
+    let hi = Math.max(...points.map((p) => p.value));
+    if (hi - lo < 1e-6) {
+      lo -= 0.5;
+      hi += 0.5;
+    }
+    const span = hi - lo;
+    lo -= span * 0.05;
+    hi += span * 0.05;
+    const sx = (x: number) => PAD.left + ((x - x0) / (x1 - x0)) * (w - PAD.left - PAD.right);
+    const sy = (y: number) => PAD.top + (1 - (y - lo) / (hi - lo)) * (h - PAD.top - PAD.bottom);
+
+    g.strokeStyle = color("--line");
+    g.fillStyle = color("--muted");
+    g.lineWidth = 1;
+    g.textAlign = "right";
+    g.textBaseline = "middle";
+    for (const t of ticks(lo, hi, 5)) {
+      const y = Math.round(sy(t)) + 0.5;
+      g.beginPath();
+      g.moveTo(PAD.left, y);
+      g.lineTo(w - PAD.right, y);
+      g.stroke();
+      g.fillText(t.toFixed(Math.max(0, -Math.floor(Math.log10((hi - lo) / 5)))), PAD.left - 6, y);
+    }
+    g.textAlign = "center";
+    g.textBaseline = "top";
+    for (const t of ticks(x0, x1, Math.max(2, Math.floor(w / 110)))) {
+      if (t < x0 || t > x1) continue;
+      g.fillText(t >= 1e4 ? `${t / 1e3}k` : String(t), sx(t), h - PAD.bottom + 8);
+    }
+
+    this.lines.forEach((l, i) => {
+      g.strokeStyle = g.fillStyle = color(TREND_COLORS[i % TREND_COLORS.length]);
+      g.lineWidth = 2;
+      g.beginPath();
+      l.points.forEach((p, k) =>
+        k === 0 ? g.moveTo(sx(p.step), sy(p.value)) : g.lineTo(sx(p.step), sy(p.value))
+      );
+      g.stroke();
+      for (const p of l.points) {
+        g.beginPath();
+        g.arc(sx(p.step), sy(p.value), 3.5, 0, Math.PI * 2);
+        g.fill();
+      }
+    });
   }
 }

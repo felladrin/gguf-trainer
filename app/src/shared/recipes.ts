@@ -488,7 +488,8 @@ export function recipes(): Recipe[] {
           optional: true,
           command: "eval-loss",
           main: () => ["data", "windows"],
-          prefill: (c) => ({ model: c.outputs.base ?? "" }),
+          // --json: the comparison view reads the recorded result.
+          prefill: (c) => ({ model: c.outputs.base ?? "", json: true }),
         },
         {
           kind: "job",
@@ -499,7 +500,7 @@ export function recipes(): Recipe[] {
           optional: true,
           command: "eval-choice",
           main: () => ["task", "limit"],
-          prefill: (c) => ({ model: c.outputs.base ?? "", limit: "500" }),
+          prefill: (c) => ({ model: c.outputs.base ?? "", limit: "500", json: true }),
         },
         {
           kind: "chat",
