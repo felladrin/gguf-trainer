@@ -1,20 +1,15 @@
 // Run a parsed command with its run manifest written first (src/train/manifest.ts).
 //
-// Every command that writes an --out or --out-dir gets `<out>.run.json` before
-// it starts, except a --dry-run; a resume of that same output appends to it. A run refused with a usage error (exit 1)
-// never ran, so the previous manifest goes back as it was, and any folder made
-// for it is removed again.
+// Every command that writes an --out or --out-dir gets `<out>.run.json`, except
+// a --dry-run; a resume of that same output appends to it. It is written before
+// the run when its folder exists, so a run that dies still leaves its
+// configuration, and otherwise after the run succeeds: no folder is made for it
+// first, or a command's own check for a missing --out folder (pretrain's, before
+// its run lock) would never see one. A run refused with a usage error (exit 1)
+// never ran, so the previous manifest goes back as it was.
 
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -95,28 +90,24 @@ export async function runWithManifest(
   const manifest: RunManifest = resuming && previous !== null
     ? { ...parseManifest(previous, path), runs: [...parseManifest(previous, path).runs, entry] }
     : { format: MANIFEST_FORMAT, runs: [entry] };
-  // The deepest folder that already exists, found before making any, so the
-  // cleanup below compares paths built from one source. It once used
-  // mkdirSync's return value, which did not match on Windows.
-  let existed = dirname(path);
-  while (!existsSync(existed)) existed = dirname(existed);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+  const early = existsSync(dirname(path));
+  if (early) writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
   setActiveManifest({ path, manifest });
   try {
     await cmd.run(v);
   } catch (e) {
-    if (e instanceof UsageError) {
+    if (early && e instanceof UsageError) {
       if (previous === null) rmSync(path, { force: true });
       else writeFileSync(path, previous);
-      // Folders made for this manifest, leaf first, while the run left them empty.
-      for (let d = dirname(path); d !== existed && d !== dirname(d); d = dirname(d)) {
-        if (!existsSync(d) || readdirSync(d).length > 0) break;
-        rmdirSync(d);
-      }
     }
     throw e;
   } finally {
     setActiveManifest(null);
+  }
+  if (!early) {
+    // The command usually made the folder; one that wrote nothing there still
+    // gets its record.
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
   }
 }
