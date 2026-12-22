@@ -219,6 +219,26 @@ try {
     );
     check("nothing is trained or written", !fs.existsSync(out) && !/\bstep \d/.test(ok.out));
 
+    // --json: the check lines move to stderr, and stdout carries one preflight object.
+    const asJson = (r: ReturnType<typeof cli>) => {
+      try {
+        const lines = r.out.trim().split("\n");
+        return lines.length === 1 ? JSON.parse(lines[0]) : null;
+      } catch {
+        return null;
+      }
+    };
+    const okJson = dry("--data", tokens, "--out", out, "--json");
+    const okDoc = asJson(okJson);
+    check(
+      "--json: one preflight line on stdout with every check, the text on stderr",
+      okJson.code === 0 && okDoc?.type === "preflight" && okDoc.ok === true &&
+        okDoc.checks.map((c: { name: string }) => c.name).join() ===
+          "data,buffers,memory,disk,plan" &&
+        pf(okJson.err, "plan") !== "",
+      JSON.stringify([okJson.code, okJson.out.slice(0, 120)]),
+    );
+
     const big = dry("--data", tokens, "--out", out, "--seq-len", "4194304", "--max-seq", "4194304");
     check(
       "logits over the adapter's limit fail before any GPU work, naming the buffer; exit 1",
@@ -232,6 +252,17 @@ try {
     check(
       "and the other checks still print",
       pf(big.out, "disk") !== "" && pf(big.out, "plan") !== "",
+    );
+    const bigJson = asJson(
+      dry("--data", tokens, "--out", out, "--seq-len", "4194304", "--max-seq", "4194304", "--json"),
+    );
+    check(
+      "--json on a failing preflight still writes the object, with ok false and the failed check",
+      bigJson?.ok === false &&
+        bigJson.checks.some((c: { name: string; status: string }) =>
+          c.name === "buffers" && c.status === "FAIL"
+        ),
+      JSON.stringify(bigJson)?.slice(0, 120),
     );
 
     const noDir = dry("--data", tokens, "--out", path.join(dir, "missing", "m.gguf"));

@@ -478,7 +478,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // rest without building the model, and returns before the run asks for the GPU.
   const dryRun = v.bool("dry-run")
     ? async (data: PreflightData, vocabSize: number) => {
-      await preflight({
+      const checks = await preflight({
         arch,
         cfg: arch.configFromFlags(
           { vocabSize, hiddenSize: hidden, nLayers: layers, maxSeq, headDim },
@@ -506,6 +506,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         checkpointEvery: ckptEvery,
         benchReport: v.opt("bench-report"),
       }).finally(() => stop.dispose());
+      const failed = checks.filter((c) => c.status === "FAIL").length;
+      // The JSON Lines run's result: the checks themselves, written whether or not they pass.
+      if (v.bool("json")) writeJsonLine({ type: "preflight", ok: failed === 0, checks });
+      if (failed > 0) die(`preflight: ${failed} of ${checks.length} checks failed`);
     }
     : null;
 
@@ -1195,7 +1199,7 @@ const SHARED_FLAGS: Flag[] = [
     name: "dry-run",
     type: "boolean",
     describe:
-      "check the run without training: data, resume, buffers, memory, disk and the plan, one line each; exit 1 if any check fails.",
+      "check the run without training: data, resume, buffers, memory, disk and the plan, one line each; exit 1 if any check fails. With --json, stdout gets one preflight object with every check",
   },
   {
     name: "bench-report",

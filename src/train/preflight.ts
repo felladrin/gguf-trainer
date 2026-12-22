@@ -10,7 +10,6 @@ import { readFileSync, statfsSync } from "node:fs";
 import { totalmem } from "node:os";
 import { dirname, resolve } from "node:path";
 import { requireGPU } from "../backend/webgpu.ts";
-import { UsageError } from "../cli/args.ts";
 import { assertCorpusFitsVocab, type TokenSource } from "../data/tokens.ts";
 import type { GGUFHeader } from "../gguf/gguf.ts";
 import type { Architecture, ModelConfig } from "../model/arch.ts";
@@ -204,8 +203,8 @@ export interface PreflightInput {
   benchReport: string | undefined;
 }
 
-/** Run every check, print one line each, and throw a UsageError if any failed. */
-export async function preflight(p: PreflightInput): Promise<void> {
+/** Run every check and print one line each. The caller refuses the run if any failed. */
+export async function preflight(p: PreflightInput): Promise<Check[]> {
   const checks: Check[] = [];
   const add = (c: Check) => {
     checks.push(c);
@@ -364,6 +363,5 @@ export async function preflight(p: PreflightInput): Promise<void> {
       `${epochs}; ${eta}`,
   });
 
-  const failed = checks.filter((c) => c.status === "FAIL").length;
-  if (failed > 0) throw new UsageError(`preflight: ${failed} of ${checks.length} checks failed`);
+  return checks;
 }
