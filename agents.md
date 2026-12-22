@@ -328,6 +328,18 @@ bun cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4
 and every export carries the source's `gguf_trainer.run.*` record, so others can continue training
 from the release.
 
+### Share or re-run a run
+
+Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts: the argv, with each path relative to that file, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). It holds no absolute path, environment, token, hostname or user name. A `--resume` run appends an entry; a fresh run replaces the file; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
+
+```
+bun cli.ts rerun --manifest out/base.gguf.run.json                       # the same flags again
+bun cli.ts rerun --manifest out/base.gguf.run.json --export docs/measurements/base.run.json
+bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on another machine
+```
+
+`rerun` refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. It re-runs the configuration; bit-exact results are not claimed. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it.
+
 ### Run the desktop app
 
 ```
