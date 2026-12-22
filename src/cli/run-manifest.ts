@@ -1,7 +1,7 @@
 // Run a parsed command with its run manifest written first (src/train/manifest.ts).
 //
 // Every command that writes an --out or --out-dir gets `<out>.run.json` before
-// it starts, except a --dry-run; a resume appends to it. A run refused with a usage error (exit 1)
+// it starts, except a --dry-run; a resume of that same output appends to it. A run refused with a usage error (exit 1)
 // never ran, so the previous manifest goes back as it was, and any folder made
 // for it is removed again.
 
@@ -88,7 +88,10 @@ export async function runWithManifest(
   const path = resolve(cwd, manifestPath(out));
   const previous = existsSync(path) ? readFileSync(path, "utf8") : null;
   const entry = buildEntry(cmd, argv, cwd, dirname(path));
-  const resuming = cmd.flags.some((f) => f.name === "resume") && v.given("resume");
+  // Only a run continuing its own output appends. A --resume from another file
+  // (a published base, which grpo always takes) starts a new run on this one.
+  const resuming = cmd.flags.some((f) => f.name === "resume") && v.given("resume") &&
+    resolve(cwd, v.str("resume")) === resolve(cwd, out);
   const manifest: RunManifest = resuming && previous !== null
     ? { ...parseManifest(previous, path), runs: [...parseManifest(previous, path).runs, entry] }
     : { format: MANIFEST_FORMAT, runs: [entry] };

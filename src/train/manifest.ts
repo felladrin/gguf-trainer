@@ -4,8 +4,9 @@
 // It holds the argv and its provenance: versions, the token files' `.id`
 // stamps, the seed, the machine. It never copies the schedule: the GGUF run
 // record (run-record.ts) stays the only record of that, and the argv is what it
-// came from. A resume appends an entry, so the original argv and every resume's
-// argv are kept in order.
+// came from. A resume of the same output appends an entry, so the original argv
+// and every resume's argv are kept in order; a --resume from another file (a
+// base model) starts a new manifest.
 //
 // Sharing is the point, so the file holds no absolute path, home path or user
 // name. Every path value is stored relative to the run's tree root, with `/`
@@ -224,11 +225,20 @@ function unsafeValue(value: string): string | null {
  * Anything else, a URL included, is refused. An output must be listed, and
  * every stamp key must be a contained path. The CLI's own flag definitions
  * decide which flags are paths, so a new path flag is covered without a list.
+ * A value of any flag naming a code module (`file.ts:name`) is refused.
  */
 export function checkContained(cmd: FlagSpec, entry: RunEntry, root: string, cwd: string): void {
   const listed = new Set(entry.pathFlags);
   const hfId = /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/;
   mapValues(cmd, entry.argv, (f, value) => {
+    // grpo --reward path/to/file.ts:name imports that file: running it would
+    // run code the manifest's author chose.
+    if (/\.(ts|tsx|js|mjs|cjs):[^\\/]+$/.test(value)) {
+      throw new UsageError(
+        `--${f.name} ${value} names a code module, and rerun never loads code a manifest names; ` +
+          `read it, then run the command yourself`,
+      );
+    }
     if (!f.path) return value;
     if (!listed.has(f.name) && isOutput(f.path)) {
       throw new UsageError(

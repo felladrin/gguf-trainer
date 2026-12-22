@@ -111,9 +111,10 @@ the argv with paths relative to that file, the CLI, Bun and webgpu versions, eac
 input's .id stamp, the seed, and the machine (platform, OS release, and the GPU adapter once
 one opens). It holds no absolute path, home path, environment, token or user name: paths are
 relative to the nearest folder holding the run's files, and a file whose folder would name the
-home folder (data under it, output under the OS temp folder) is stored as its name alone. A resume appends an
-entry, so the original argv and each resume's are kept; the GGUF run record stays the only
-record of the schedule.
+home folder (data under it, output under the OS temp folder) is stored as its name alone. A
+run with --resume naming its own --out appends an entry, so the original argv and each
+resume's are kept; a --resume from another file starts a new manifest. A --dry-run writes
+none. The GGUF run record stays the only record of the schedule.
 
 rerun rebuilds entry --entry (1, the original run, by default) with its paths resolved under
 --root, refuses when a recorded .tokens file's stamp does not match the file found there, and
@@ -121,7 +122,8 @@ runs it. --root may be left out only when every file is under the manifest's fol
 can come from anyone, so rerun checks every comma-separated part of every path flag's value.
 It refuses a part that is absolute or climbs out of --root with .., a part the manifest does
 not list as a path unless it is a Hugging Face dataset id naming nothing on disk, an output
-the manifest does not list as a path, and a command this CLI lacks. It
+the manifest does not list as a path, any value naming a code module (grpo --reward
+file.ts:name: rerun never loads code a manifest names), and a command this CLI lacks. It
 needs a GPU when the recorded command does. The same configuration runs again; bit-exact
 results are not claimed.
 

@@ -276,6 +276,65 @@ try {
   check(refuses("https://example.com/x.jsonl"), "an unlisted URL is refused");
   check(!refuses("org-a/set-a,org-b/set-b"), "an unlisted list is checked part by part");
   check(refuses("in/raw.txt"), "an unlisted id-shaped value naming a file under --root is refused");
+  // grpo --reward imports a module; rerun never loads code a manifest names.
+  const { grpoCommand } = await import("../src/commands/grpo.ts");
+  const rewardRefused = (() => {
+    try {
+      checkContained(
+        grpoCommand,
+        {
+          argv: [
+            "--resume",
+            "in/base.gguf",
+            "--out",
+            "g.gguf",
+            "--updates",
+            "1",
+            "--reward",
+            "rewards.ts:score",
+          ],
+          pathFlags: ["resume", "out"],
+          stamps: {},
+        } as unknown as RunEntry,
+        R,
+        dir,
+      );
+      return "";
+    } catch (e) {
+      return (e as Error).message;
+    }
+  })();
+  check(
+    rewardRefused.includes("--reward") && rewardRefused.includes("module"),
+    `a value naming a code module (grpo --reward file.ts:name) is refused: ${rewardRefused}`,
+  );
+  const builtin = (() => {
+    try {
+      checkContained(
+        grpoCommand,
+        {
+          argv: [
+            "--resume",
+            "in/base.gguf",
+            "--out",
+            "g.gguf",
+            "--updates",
+            "1",
+            "--reward",
+            "last-number",
+          ],
+          pathFlags: ["resume", "out"],
+          stamps: {},
+        } as unknown as RunEntry,
+        R,
+        dir,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  check(builtin, "a built-in reward name passes");
   const up = await cli(["rerun", "--manifest", join(R, "fine.run.json")], dir);
   check(up.code === 0, `an entry with every file under the manifest needs no --root: ${up.err}`);
   if (failures.length > 0) {
@@ -421,6 +480,13 @@ try {
   failNext = false;
   await runWithManifest(fake, ["--out", fakeOut], work);
   ok(readJSON<RunManifest>(fakeManifest).runs.length === 1, "a fresh run replaces the file");
+  // --resume from another file (a base model, as grpo always takes) starts a new
+  // run on this output: only continuing the output itself appends.
+  await runWithManifest(fake, ["--out", fakeOut, "--resume", tokens], work);
+  ok(
+    readJSON<RunManifest>(fakeManifest).runs.length === 1,
+    "a --resume from another file replaces the manifest",
+  );
 
   // 4. The CLI: tokenize writes its manifest, rerun reproduces it from elsewhere.
   writeFileSync(join(corpus, "t.txt"), "the cat sat<|endoftext|>on the mat");
