@@ -30,16 +30,19 @@ export function setFlag(argv: string[], name: string, value: string): string[] {
 export type ResumePlan = { ok: true; argv: string[] } | { ok: false; reason: string };
 
 /**
- * The argv that continues an interrupted training run from its last checkpoint.
- * `--resume` points at the run's own `--out`, which every checkpoint overwrites,
- * and `--start-step` moves to the checkpoint's step. `--steps` stays as it was:
- * the LR schedule is derived from it (agents.md, invariant 6), so changing it
- * would reshape the schedule mid-run.
+ * The argv that continues a training run from one of its checkpoints: by
+ * default the last, in the run's own `--out`, which every checkpoint
+ * overwrites; or `checkpointPath`, a kept or hand-copied file at `ckptStep`.
+ * `--start-step` moves to that step. `--steps` stays as it was: the LR schedule
+ * is derived from it (agents.md, invariant 6), so changing it would reshape the
+ * schedule mid-run. Whether the file really is that step of this run is the
+ * CLI's run-record check, not the app's.
  */
 export function resumeArgv(
   command: string,
   argv: string[],
-  lastCkptStep: number | null,
+  ckptStep: number | null,
+  checkpointPath?: string,
 ): ResumePlan {
   if (command !== "pretrain" && command !== "finetune") {
     return {
@@ -54,7 +57,7 @@ export function resumeArgv(
       reason: "This run has no --out, so there is no checkpoint file to resume from.",
     };
   }
-  if (lastCkptStep === null) {
+  if (ckptStep === null) {
     // A run that was itself a resume and stopped before its own first
     // checkpoint left its parent's checkpoint in place, and its argv already
     // names that file and step, so the same argv resumes it.
@@ -69,7 +72,11 @@ export function resumeArgv(
   }
   return {
     ok: true,
-    argv: setFlag(setFlag(argv, "resume", out), "start-step", String(lastCkptStep)),
+    argv: setFlag(
+      setFlag(argv, "resume", checkpointPath ?? out),
+      "start-step",
+      String(ckptStep),
+    ),
   };
 }
 
@@ -130,6 +137,11 @@ export interface Checkpoint {
   path: string;
   /** False when a later checkpoint has since overwritten the same file. */
   current: boolean;
+  /**
+   * The run's final export, written to --out at --steps after training: there
+   * are no steps left to resume from it.
+   */
+  final?: boolean;
   /** The file exists on disk now. */
   exists: boolean;
   sizeMB: number;
@@ -231,6 +243,15 @@ export function checkpointsFromFiles(
   for (const c of logged) byStep.set(c.step, { loss: c.loss, sizeMB: c.sizeMB });
   const lastLogged = logged.at(-1)?.step ?? null;
   const keep = argv.includes("--keep-checkpoints");
+  // After training, the CLI writes its final export to --out at --steps and
+  // says so: --out then holds that step, not the last checkpoint's.
+  const finalStep =
+    lines.some((l) =>
+        l.startsWith(`Wrote ${out} (`) && l.endsWith("Next stage resumes with --resume.")
+      )
+      ? runSteps(argv, lines)
+      : null;
+  const outStep = finalStep ?? lastLogged;
 
   // One row per step: a keep run writes both `<out>` and `<out>-stepN.gguf`
   // for its last save, but that is one checkpoint, not two.
@@ -241,7 +262,7 @@ export function checkpointsFromFiles(
       rows.set(row.step, row);
       return;
     }
-    const canonicalLatest = (c: Checkpoint) => c.path === out && c.step === lastLogged;
+    const canonicalLatest = (c: Checkpoint) => c.path === out && c.step === outStep;
     if (canonicalLatest(row) && !canonicalLatest(prev)) {
       rows.set(row.step, row);
     } else if (!canonicalLatest(prev) && prev.loss === null && row.loss !== null) {
@@ -252,13 +273,14 @@ export function checkpointsFromFiles(
   };
 
   for (const f of files) {
-    const step = f.step ?? (f.path === out ? lastLogged : null);
+    const step = f.step ?? (f.path === out ? outStep : null);
     if (step === null) continue;
     const meta = byStep.get(step);
     add({
       step,
       path: f.path,
-      current: keep ? true : step === lastLogged,
+      current: keep ? true : step === outStep,
+      ...(f.path === out && finalStep !== null ? { final: true } : {}),
       exists: true,
       sizeMB: f.sizeMB,
       loss: meta?.loss ?? null,
@@ -270,7 +292,7 @@ export function checkpointsFromFiles(
   for (const c of logged) {
     const path = keep ? stepCheckpointPath(out, c.step) : out;
     if (rows.has(c.step)) continue;
-    const isLatest = c.step === lastLogged;
+    const isLatest = c.step === outStep;
     add({
       step: c.step,
       path,
@@ -309,6 +331,31 @@ export function stepStats(step: StepLine, total: number | null): [string, string
     stats.push(["GPU memory", `${step.memMB.toLocaleString("en-US")} MB`]);
   }
   return stats;
+}
+
+/**
+ * Whether the run page's checkpoint rows need a refetch after a job update: a
+ * checkpoint line arrived, or the run just ended. A succeeded run's final
+ * export rewrites --out with no checkpoint line, so the count alone misses it.
+ */
+export function checkpointRowsStale(
+  rowsShown: number,
+  before: { status: string },
+  after: { status: string; checkpoints: unknown[] },
+): boolean {
+  const ended = after.status !== "queued" && after.status !== "running";
+  return after.checkpoints.length !== rowsShown || (ended && before.status !== after.status);
+}
+
+/** The run's --steps: the flag, else the CLI's `Run: <steps> x ...` line, which has the default. */
+function runSteps(argv: string[], lines: string[]): number | null {
+  const flag = flagValue(argv, "steps");
+  if (flag !== null) return Number(flag);
+  for (const l of lines) {
+    const m = /^Run: (\d+) x /.exec(l);
+    if (m) return Number(m[1]);
+  }
+  return null;
 }
 
 /** The loss curve, as parallel arrays: all points, kept for the hover readout and redraws. */

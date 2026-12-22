@@ -352,6 +352,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const auxLr = v.num("aux-lr");
   const baseWidth = 128;
   const maxSeq = v.has("max-seq") ? v.num("max-seq") : Math.max(8192, seqLen);
+  // A flag mistake, so it is refused before the GPU is requested: on a machine with no adapter
+  // it would otherwise read as "no GPU adapter found" and exit 2.
+  if (seqLen > maxSeq) die(`--seq-len ${seqLen} exceeds --max-seq ${maxSeq}`);
   const headDim = v.num("head-dim");
   const startStep = v.num("start-step");
   const quant = v.str("checkpoint-precision") as QuantName;

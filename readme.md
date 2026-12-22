@@ -44,7 +44,7 @@ bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
 
 ## Desktop app
 
-A window over the same CLI, with step-by-step guides for the common workflows (the recipes in [agents.md](agents.md)): check your setup, train a new model, continue training, fine-tune for chat, evaluate, and publish. Every step shows the exact command line it runs, and an "Advanced" list has a form for every command.
+A window over the same CLI, with step-by-step guides for the common workflows (the recipes in [agents.md](agents.md)): check your setup, train a new model, continue training, fine-tune for chat, evaluate, and publish. Every step shows the exact command line it runs, and an "Advanced" list has a form for every command. The Chat page keeps the conversation in the session, sends every turn to one `generate --chat` job through a conversation file, and shows whether the checkpoint's own template or the default ChatML template is in use.
 
 To run it from a checkout, after the `bun install` above:
 
@@ -101,11 +101,11 @@ That prints the architecture, the exact `--resume` flags the checkpoint needs, a
 | `finetune`                    | fine-tune on chat data, supervising only the assistant turns                                                     |
 | `eval-loss`                   | held-out validation loss on fixed windows                                                                        |
 | `eval-choice`                 | ARC-Challenge / ARC-Easy / HellaSwag / PIQA / perplexity                                                         |
-| `generate`                    | completion without llama.cpp, greedy by default with optional seeded sampling                                    |
+| `generate`                    | completion or chat without llama.cpp, greedy by default with optional seeded sampling                            |
 | `inspect`                     | a GGUF's metadata, shape, and the flags needed to resume it                                                      |
 | `export`                      | re-export under a release name, with quants                                                                      |
 | `archs`                       | list the architectures this build can train                                                                      |
-| `bench`                       | time the WebGPU kernels at fixed shapes, before and after a change                                               |
+| `bench`                       | time kernels before and after a change; `--suite shapes` reports what this machine can train                     |
 | `demo`                        | the install check                                                                                                |
 | `style-seed`, `style-restyle` | optional: build a chat corpus rewritten in one author's voice (needs the [pi](https://pi.dev/) coding agent CLI) |
 
