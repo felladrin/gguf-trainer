@@ -192,6 +192,7 @@ bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
 # 3. Build a corpus (or bring your own .txt)
 bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
+bun cli.ts preview --data corpus/more.txt   # read the first 20 documents before spending GPU on them
 
 # 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER
 bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json
@@ -247,6 +248,7 @@ not have to match ours.
 
 ```
 bun cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
+bun cli.ts preview --data corpus/blend-p1.txt
 bun cli.ts pretrain --data corpus/blend-p1.txt,corpus/blend-p2.txt,corpus/blend-p3.txt,corpus/blend-p4.txt,corpus/blend-p5.txt --out out/base.gguf \
   --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01
 ```
@@ -260,6 +262,7 @@ If you pretokenize separately, pass `--tokenizer` to `tokenize` (or place a `.to
 ```
 bun cli.ts chat-corpus --data HuggingFaceTB/smol-smoltalk \
   --tokenizer corpus/blend-p1.tokenizer.json --out data/chat
+bun cli.ts preview --data data/chat.tokens --samples 5   # decoded through data/chat.tokenizer.json
 bun cli.ts finetune --data data/chat.tokens --mask data/chat.mask \
   --template data/chat.template.txt --resume out/base.gguf --out out/instruct.gguf \
   --hidden 640 --layers 12 --steps 300 --seq-len 1024 --batch 8 --lr 0.001
@@ -349,6 +352,7 @@ quits and prints each step's result. It needs a GPU and a display.
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
+Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run.
 
 Its Chat page keeps the conversation per model session and sends the full turn list to one
 `generate --chat` job per turn, so each turn still loads the model once. The app writes the complete
@@ -407,7 +411,7 @@ the round-trip test automatically: docs/adding-an-architecture.md.
 | `mask supervises nothing`                                                                                                 | the template rendered no assistant turns                                                                                                                            | check the dataset actually has `assistant` roles                                                                                                                                                                                                                                                                                                                                                           |
 | `no GPU adapter found, and <command> needs one`                                                                           | the machine has no usable GPU adapter                                                                                                                               | there is no CPU execution path, by decision rather than omission. For training on a CPU, use `transformers` with `peft`: readme.md, "If you only have a CPU"                                                                                                                                                                                                                                               |
 | `parity probe failed`                                                                                                     | the backend disagrees with the reference at init                                                                                                                    | a real bug; stop and report it, do not train through it                                                                                                                                                                                                                                                                                                                                                    |
-| `error: could not load the WebGPU runtime (dawn.node): <reason>`                                                          | the native WebGPU addon did not load: for example, the Vulkan loader is missing on Linux, or the `webgpu` package does not ship a build for this platform           | run `bun install`, check that the `webgpu` package ships a build for your platform, and on Linux install the Vulkan loader. A `no GPU adapter found` line follows it. Commands that need no GPU (`help`, `inspect`, `tokenize`, `archs`) still work, because dawn.node loads only when a command asks for an adapter                                                                                       |
+| `error: could not load the WebGPU runtime (dawn.node): <reason>`                                                          | the native WebGPU addon did not load: for example, the Vulkan loader is missing on Linux, or the `webgpu` package does not ship a build for this platform           | run `bun install`, check that the `webgpu` package ships a build for your platform, and on Linux install the Vulkan loader. A `no GPU adapter found` line follows it. Commands that need no GPU (`help`, `inspect`, `tokenize`, `preview`, `archs`) still work, because dawn.node loads only when a command asks for an adapter                                                                            |
 | `bindings I and J are the same buffer and K is read_write`, or `binding N is bound but no ... was parsed`                 | a kernel binds one buffer twice with a writable slot, which WebGPU section 14.1 forbids (`WritableBindingAliasError`), or a binding's access mode is unreadable     | a bug in the code, not in your data or flags: stop and report it. `docs/correctness.md`, "Device behaviour the suite pins"                                                                                                                                                                                                                                                                                 |
 | NaN loss partway into a run                                                                                               | f16 overflow, or a learning rate above 0.01                                                                                                                         | keep compute f32; `--lr 0.01` is the proven ceiling, 0.02 diverged                                                                                                                                                                                                                                                                                                                                         |
 | a loss far worse than the checkpoint deserves, on a model that still generates readable text                              | this engine and llama.cpp disagree about the forward pass                                                                                                           | score one file with both before blaming the corpus: `docs/correctness.md`, "The four instruments"                                                                                                                                                                                                                                                                                                          |
