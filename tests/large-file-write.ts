@@ -271,8 +271,9 @@ async function bigOptState(): Promise<void> {
       adamM: make(1),
       adamV: make(2),
       adamT: 4321,
+      step: 8765,
     });
-    const want = 4 * (2 + 3 + 4) + 4 * lens.flat().reduce((a, b) => a + b, 0);
+    const want = 4 * (3 + 3 + 4) + 4 * lens.flat().reduce((a, b) => a + b, 0);
     check(
       `a ${(n / 2 ** 30).toFixed(2)} GiB optimizer sidecar streams out`,
       n === want && fs.statSync(path).size === want && want > 2 ** 32,
@@ -281,7 +282,7 @@ async function bigOptState(): Promise<void> {
     t0 = Date.now();
     const s = await readOptStateFile(path);
     const groups = [s.muonMomentum, s.adamM, s.adamV];
-    let ok = s.adamT === 4321;
+    let ok = s.adamT === 4321 && s.step === 8765;
     groups.forEach((g, gi) => {
       ok &&= g.length === lens[gi].length;
       g.forEach((x, a) => {

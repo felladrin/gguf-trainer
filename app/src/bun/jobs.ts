@@ -52,6 +52,7 @@ import {
   stepFromCheckpointPath,
 } from "../shared/runs.ts";
 import type { CliSchema } from "../shared/schema.ts";
+import { type FailureRow, matchFailure } from "../shared/failures.ts";
 
 /**
  * How long a cancelled job has to acknowledge its stop request before SIGTERM.
@@ -718,6 +719,14 @@ export class JobRunner {
   log(id: string, tail: number): { lines: LogLine[]; total: number } {
     const all = readRecord(this.dir(id));
     return { lines: all.slice(-tail), total: all.length };
+  }
+
+  /** The failure-table row that explains a failed run's last error, or null (also for any other status). */
+  failure(id: string, rows: FailureRow[]): FailureRow | null {
+    const s = this.jobs.get(id);
+    if (!s) throw new Error(`no run ${id}`);
+    if (s.status !== "failed") return null;
+    return matchFailure(rows, this.log(id, 200).lines.map((l) => l.text));
   }
 
   /**

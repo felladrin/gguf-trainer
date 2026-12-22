@@ -116,6 +116,42 @@ const EVAL_CHOICE_SHAPE = {
   seconds: "number",
 };
 
+// pretrain/finetune --json: one object per line on stdout, so a caller can read
+// a run while it goes. Each progress object is its text line's parsed fields.
+const STEP_SHAPE = {
+  type: "string",
+  step: "number",
+  loss: "number",
+  rate: "number",
+  minutes: "number",
+  eta: "string",
+};
+const CKPT_SHAPE = {
+  type: "string",
+  step: "number",
+  file: "string",
+  sizeMB: "number",
+  optstateMB: "number",
+  loss: "number",
+  rate: "number",
+  eta: "string",
+  memMB: "number",
+  poolMB: "number",
+  stateMB: "number",
+};
+const RESULT_SHAPE = {
+  type: "string",
+  mode: "string",
+  out: "string",
+  step: "number",
+  bytes: "number",
+  optstateBytes: "number",
+  firstLoss: "number",
+  lastLoss: "number",
+  seconds: "number",
+  tokensPerSecond: "number",
+};
+
 const dir = await mkdtemp(join(tmpdir(), "gguf-json-"));
 try {
   // --- tokenize ---
@@ -247,6 +283,67 @@ try {
       "1",
     ]);
     check("eval-loss setup: pretrain exit 0", pre.code === 0, pre.err.slice(-300));
+
+    // --- pretrain --json, end to end on the same tiny shape ---
+    const runJson = await cli([
+      "pretrain",
+      "--arch",
+      "qwen3",
+      "--data",
+      textPath,
+      "--out",
+      join(dir, "j.gguf"),
+      "--steps",
+      "4",
+      "--checkpoint-every",
+      "2",
+      "--hidden",
+      "64",
+      "--layers",
+      "1",
+      "--seq-len",
+      "32",
+      "--batch",
+      "1",
+      "--json",
+    ]);
+    check("pretrain --json: exit 0", runJson.code === 0, runJson.err.slice(-300));
+    const objects: Record<string, unknown>[] = [];
+    const notJson: string[] = [];
+    for (const line of runJson.out.split("\n").filter((l) => l !== "")) {
+      try {
+        objects.push(JSON.parse(line));
+      } catch {
+        notJson.push(line);
+      }
+    }
+    check(
+      "pretrain --json: every stdout line is one JSON object",
+      notJson.length === 0,
+      notJson[0],
+    );
+    const byType = (t: string) => objects.filter((o) => o.type === t);
+    check(
+      "pretrain --json: step objects, then ckpt objects, then one result, last",
+      byType("step").length > 0 && byType("ckpt").length > 0 && byType("result").length === 1 &&
+        objects.at(-1)?.type === "result",
+      objects.map((o) => o.type).join(","),
+    );
+    if (byType("step").length) snapshot("pretrain --json step", byType("step")[0], STEP_SHAPE);
+    if (byType("ckpt").length) snapshot("pretrain --json ckpt", byType("ckpt")[0], CKPT_SHAPE);
+    const result = byType("result")[0];
+    if (result) {
+      snapshot("pretrain --json result", result, RESULT_SHAPE);
+      check(
+        "pretrain --json: the result names the file and its step",
+        result.out === join(dir, "j.gguf") && result.step === 4 && result.mode === "pretrain",
+        JSON.stringify(result),
+      );
+    }
+    check(
+      "pretrain --json: the text, step lines included, moved to stderr",
+      runJson.err.includes("Wrote ") && /^ {2}step +\d+ {2}loss /m.test(runJson.err),
+    );
     const tokens = join(dir, "corpus.tokens");
     const args = [
       "eval-loss",

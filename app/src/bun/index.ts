@@ -6,6 +6,7 @@ import Electrobun, { BrowserView, BrowserWindow, Utils } from "electrobun/main";
 import type { RecipeState } from "../shared/recipes.ts";
 import type { AppInfo, AppRPC } from "../shared/rpc.ts";
 import { type CliSchema, parseSchema } from "../shared/schema.ts";
+import { parseFailureTable } from "../shared/failures.ts";
 import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
@@ -127,6 +128,12 @@ const rpc = BrowserView.defineRPC<AppRPC>({
       getRunLog: async ({ id, tail }) => (await runner).log(id, tail),
       getRunSeries: async ({ id }) => (await runner).series(id),
       listScores: async () => (await runner).scores(),
+      // Read on each call: the engine's own agents.md, so the fix is the manual's text.
+      getRunFailure: async ({ id }: AppRPC["bun"]["requests"]["getRunFailure"]["params"]) =>
+        (await runner).failure(
+          id,
+          parseFailureTable(readFileSync(join(engine.dir, "agents.md"), "utf8")),
+        ),
       deleteCheckpoint: async ({ id, path }) => (await runner).deleteCheckpoint(id, path),
       runQuick: async ({ args }) => {
         const s = await schema;

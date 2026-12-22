@@ -17,7 +17,7 @@ import { $, badge, button, el } from "./dom.ts";
 import { renderChat } from "./views/chat.ts";
 import { renderCommand } from "./views/command.ts";
 import { renderCompare } from "./views/compare.ts";
-import { openModelPicker, renderHome } from "./views/home.ts";
+import { autoStartMachineReport, openModelPicker, renderHome } from "./views/home.ts";
 import { renderModel } from "./views/model.ts";
 import { renderNewRecipe, renderRecipe } from "./views/recipe.ts";
 import { progressBar, renderRun, statusText } from "./views/run.ts";
@@ -173,6 +173,7 @@ async function start() {
     listen({ jobUpdate: () => renderSidebar(), recipes: () => renderSidebar() });
     go({ kind: "home" });
     void advanceRecipes(null);
+    void autoStartMachineReport();
     if (info.selftest) {
       // The self-test driver (src/bun/selftest.ts) reports through this.
       (window as unknown as { __ggufSelftest: unknown }).__ggufSelftest = {
