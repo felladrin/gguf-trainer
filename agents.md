@@ -398,6 +398,15 @@ through llama.cpp with a repetition penalty. `generate` is greedy by default, bu
 greedy decoding and read worse than it is; keep the battery and preset fixed so checkpoints stay
 comparable.
 
+`battery --models a.gguf,b.gguf` runs a fixed prompt list over checkpoints without llama.cpp and
+prints each prompt with every checkpoint's completion under it (`--json` for one document). It
+refuses checkpoints that do not share a tokenizer, checked from their headers before any weights
+load, and stops with exit 1 when a file's step or tokenizer differs at its turn (a training run
+saved over it meanwhile). It records the sampler: greedy by default, with `--repeat-penalty 1.15`, or seeded with
+`--temperature`. The default list, `src/eval/battery-rp.txt`, is the PROMPTS array of
+`scripts/eval-rp-completions.sh`, and `tests/battery.ts` fails when the two differ. In the app,
+tick checkpoints on a training run's page to run it; a finished battery shows as a table.
+
 With `--chat`, `--messages` takes a JSON array of `{role, content}` turns or a path to one and must
 end with a user turn; `--prompt` is a single-user-turn shorthand. The conversation renders through
 the checkpoint's `tokenizer.chat_template` metadata, the `.template.txt` from `chat-corpus` passed
