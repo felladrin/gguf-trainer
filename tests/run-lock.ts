@@ -287,6 +287,42 @@ try {
     );
   }
   {
+    // grpo writes the same checkpoint pair, so it takes the same lock: a run on
+    // the --out (pretrain, finetune or another grpo) refuses it before anything
+    // is read, and a dead run's lock is taken over and removed at exit.
+    const grpo = (out: string) =>
+      cli(
+        "grpo",
+        "--resume",
+        "missing.gguf",
+        "--data",
+        "missing.jsonl",
+        "--out",
+        out,
+        "--updates",
+        "1",
+      );
+    const r = grpo("held.gguf");
+    const err = r.stderr.toString();
+    check(
+      "grpo on a held --out exits 1 before reading anything",
+      r.exitCode === 1 && err.includes("another run") && !err.includes("missing"),
+      `code=${r.exitCode} ${err.trim()}`,
+    );
+    const dead = deadPid();
+    fs.writeFileSync(
+      path.join(dir, "dead.gguf.lock"),
+      JSON.stringify({ pid: dead, host: os.hostname(), startedAt: Date.now() }),
+    );
+    const t = grpo("dead.gguf");
+    check(
+      "grpo takes over a dead run's lock and removes it at exit",
+      t.stdout.toString().includes(`took over`) && t.exitCode === 1 &&
+        !fs.existsSync(path.join(dir, "dead.gguf.lock")),
+      `code=${t.exitCode} ${(t.stdout.toString() + t.stderr.toString()).trim()}`,
+    );
+  }
+  {
     // --dry-run (#149) writes nothing, so it neither takes the lock nor is refused
     // by one: on a held --out it gets as far as the data, and the lock is untouched.
     const held = fs.readFileSync(path.join(dir, "held.gguf.lock"), "utf8");
