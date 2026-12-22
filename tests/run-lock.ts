@@ -277,6 +277,31 @@ try {
     );
   }
   {
+    // --dry-run (#149) writes nothing, so it neither takes the lock nor is refused
+    // by one: on a held --out it gets as far as the data, and the lock is untouched.
+    const held = fs.readFileSync(path.join(dir, "held.gguf.lock"), "utf8");
+    const r = cli(
+      "pretrain",
+      "--dry-run",
+      "--data",
+      "missing.tokens",
+      "--out",
+      "held.gguf",
+      "--steps",
+      "1",
+    );
+    const err = r.stderr.toString();
+    check(
+      "a --dry-run on a held --out is not refused by the lock",
+      r.exitCode === 1 && err.includes("missing.tokens") && !err.includes("another run"),
+      `code=${r.exitCode} ${err.trim()}`,
+    );
+    check(
+      "and leaves the other run's lock as it was",
+      fs.readFileSync(path.join(dir, "held.gguf.lock"), "utf8") === held,
+    );
+  }
+  {
     const r = cli(
       "pretrain",
       "--data",
