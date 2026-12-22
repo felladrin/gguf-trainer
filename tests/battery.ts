@@ -138,6 +138,7 @@ try {
       data: "c.tokens",
       dataBytes: 1,
       tokenizer: "recorded",
+      holdout: 0,
     };
     fs.writeFileSync(
       p,

@@ -331,7 +331,7 @@ export function recipes(): Recipe[] {
           id: "pretrain",
           title: "Train",
           purpose:
-            "Train the model on the text. It builds a tokenizer with a fixed cap of 16384 tokens (smaller on a small sample), reserves curriculum specials, and writes checkpoints so a stopped run can resume.",
+            "Train the model on the text. It builds a tokenizer with a fixed cap of 16384 tokens (smaller on a small sample), reserves curriculum specials, holds out the last 1% of the tokens as a .holdout.tokens file it never trains on, and writes checkpoints so a stopped run can resume.",
           note: BUDGET_NOTE +
             " Turn on --keep-checkpoints to keep every checkpoint file instead of overwriting one file. Each kept save adds one GGUF copy; the single .optstate sidecar is overwritten in place.",
           command: "pretrain",
@@ -342,6 +342,7 @@ export function recipes(): Recipe[] {
               : ["steps", "seq-len", "batch", "keep-checkpoints"],
           prefill: (c) => ({
             data: c.outputs.text ?? "",
+            holdout: "1",
             out: `${c.project}/models/${c.project}.gguf`,
             ...SIZE_PRESETS.find((p) => p.id === c.outputs.size)?.values,
           }),
@@ -369,7 +370,7 @@ export function recipes(): Recipe[] {
           id: "tokenize",
           title: "Tokenize the text with the model's vocabulary",
           purpose:
-            "Turn the text into tokens with the vocabulary from the model itself, which the last step wrote beside the output prefix.",
+            "Turn the text into tokens with the vocabulary from the model itself, which the last step wrote beside the output prefix. The last 1% of the tokens goes to a .holdout.tokens file that training never reads, for the evaluate guide.",
           note:
             "agents.md calls this the step that goes wrong. Tokenize now requires the base tokenizer explicitly and aborts before training a fresh vocab when it is missing.",
           command: "tokenize",
@@ -379,6 +380,7 @@ export function recipes(): Recipe[] {
             text: c.outputs.text ?? "",
             out: `${c.project}/data/corpus`,
             tokenizer: c.outputs.tokenizer ?? "",
+            holdout: "1",
             json: true,
           }),
           outputs: tokenizeOutputs,
@@ -484,12 +486,12 @@ export function recipes(): Recipe[] {
           purpose:
             "The average loss on fixed windows of a token file. Same seed, same windows: directly comparable across checkpoints.",
           note:
-            'Split a held-out set off the corpus before tokenizing it. The default 1% tail of the training file is text the run has already seen (agents.md, "Evaluate").',
+            'Pick the .holdout.tokens file that the scratch or continue guide wrote beside its token file (tokenize or pretrain --holdout): the model never trained on it, and --holdout 1 scores all of it. The tail of the training file is text the run has already seen (agents.md, "Evaluate").',
           optional: true,
           command: "eval-loss",
-          main: () => ["data", "windows"],
+          main: () => ["data", "holdout", "windows"],
           // --json: the comparison view reads the recorded result.
-          prefill: (c) => ({ model: c.outputs.base ?? "", json: true }),
+          prefill: (c) => ({ model: c.outputs.base ?? "", holdout: "1", json: true }),
         },
         {
           kind: "job",

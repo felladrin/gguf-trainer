@@ -81,6 +81,7 @@ const TOKENIZE_SHAPE = {
   tokenCount: "number",
   chars: "number",
   docs: "number",
+  holdout: "null",
   seconds: "number",
 };
 

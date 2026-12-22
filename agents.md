@@ -182,9 +182,11 @@ Violating any of these wastes a run. They are checked where possible; a few cann
 6. **The LR schedule is derived from `--steps`, and every checkpoint records it.** Warmup is 10%
    and cooldown 20% of the total, so resuming with a different `--steps` would reshape the schedule
    mid-run. Each checkpoint and final export writes `gguf_trainer.run.*` (`mode`, `step`, `steps`,
-   `lr`, `aux_lr`, `batch`, `seq_len`, `lora_rank`, `data`, `data_bytes`, `tokenizer`). A resume
-   refuses a different `--start-step`, `--steps`, `--lr` or `--aux-lr` before any compute and names
-   both values. A mode change on a continuation or unfinished resume is also refused; an explicit
+   `lr`, `aux_lr`, `batch`, `seq_len`, `lora_rank`, `data`, `data_bytes`, `tokenizer`, `holdout`).
+   A resume refuses a different `--start-step`, `--steps`, `--lr` or `--aux-lr` before any compute
+   and names both values. A continuation on raw text also refuses a different `--holdout`, since
+   the held-out tail would then hold tokens the run trained on; a record without the key reads as
+   no split. A mode change on a continuation or unfinished resume is also refused; an explicit
    new run uses `--start-step 0` (or a finished run without `--start-step`). Keep the flags constant
    across resumes and move `--start-step` only. Differences in `--batch`, `--seq-len`, `--lora-rank`,
    data name or size only warn; a tokenizer fingerprint mismatch is refused under invariant 1. Each
@@ -243,8 +245,9 @@ bun cli.ts corpus --source HuggingFaceFW/fineweb-edu:sample-10BT:text \
   --size-mb 400 --out corpus/more.txt
 bun cli.ts preview --data corpus/more.txt   # read the first 20 documents before spending GPU on them
 
-# 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER
-bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json
+# 4. Tokenize it WITH THE MODEL'S OWN TOKENIZER, holding out the last 1% for evaluation
+bun cli.ts tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json \
+  --holdout 1
 
 # 5. Train, repeating the flags inspect printed. --start-step 0 asks for a new
 #    schedule on these weights; a finished recorded run takes the same rule
@@ -258,7 +261,8 @@ bun cli.ts pretrain --data data/more.tokens --out out/continued.gguf \
 
 Step 4 is the one that goes wrong. `tokenize` now requires the base tokenizer explicitly
 (`--tokenizer`) or a `.tokenizer.json` already beside the output prefix, and aborts before
-training a fresh vocab when neither exists.
+training a fresh vocab when neither exists. `--holdout 1` writes `data/more.tokens` to train on
+and `data/more.holdout.tokens` for "Evaluate" below.
 
 ### Fine-tune a downloaded checkpoint
 
@@ -299,13 +303,14 @@ not have to match ours.
 bun cli.ts corpus --size-mb 400 --parts 5 --out corpus/blend.txt
 bun cli.ts preview --data corpus/blend-p1.txt
 bun cli.ts pretrain --data corpus/blend-p1.txt,corpus/blend-p2.txt,corpus/blend-p3.txt,corpus/blend-p4.txt,corpus/blend-p5.txt --out out/base.gguf \
-  --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01
+  --hidden 640 --layers 12 --steps 88000 --seq-len 2048 --batch 8 --lr 0.01 --holdout 1
 ```
 
 For a raw `.txt` corpus, `pretrain` trains a tokenizer inline and writes `<corpus-stem>.tokenizer.json` and `<corpus-stem>.tokens` beside the raw input. With comma-separated parts, it reads each part separately and uses the first part's stem for those derived files.
+`--holdout 1` moves the last 1% of that token stream into `<corpus-stem>.holdout.tokens` before training, so the run never sees it. A run with `--holdout` always rebuilds the stream, and a run without it rebuilds a split one (its stamp records the split), so it trains on the whole corpus and removes the held-out file it now overlaps.
 The inline tokenizer has a fixed cap of 16384 tokens (smaller on a small sample) and reserves `CURRICULUM_SPECIALS`, including ChatML. Reuse that tokenizer verbatim for every later `tokenize` or `chat-corpus` run.
 If you pretokenize separately, pass `--tokenizer` to `tokenize` (or place a `.tokenizer.json` beside the output prefix); `tokenize` aborts before training a fresh vocab when neither exists.
-`corpus` writes a data card, `<part>.card.json`, beside each part: the sources with the license their Hub metadata declares ("unknown" when none) and the dataset's Hub `main` commit when the download started (`hubMainSha`; the download is not pinned to it), the flags, the date, and the part's bytes, SHA-256 and document count. `tokenize` writes `<prefix>.tokens.card.json` with the token and byte counts, the tokenizer hash from the `.id` stamp, a decoded sample, and each part's hash and card. A part's path is relative to the card when the folder they share names no home folder, and its file name alone otherwise (the run manifest's rule), since a card is meant to be shared. Every rewrite of a data file drops its old card first. Raw `pretrain` and `chat-corpus` write no card yet.
+`corpus` writes a data card, `<part>.card.json`, beside each part: the sources with the license their Hub metadata declares ("unknown" when none) and the dataset's Hub `main` commit when the download started (`hubMainSha`; the download is not pinned to it), the flags, the date, and the part's bytes, SHA-256 and document count. `tokenize` writes `<prefix>.tokens.card.json` with the token and byte counts, the tokenizer hash from the `.id` stamp, a decoded sample, and each part's hash and card. A part's path is relative to the card when the folder they share names no home folder, and its file name alone otherwise (the run manifest's rule), since a card is meant to be shared. With `--holdout`, the train file and `<prefix>.holdout.tokens` each get a card counting that file alone, with `split` naming the half, the percent and whether the cut fell on a document boundary (a document the cut splits counts in both). Every rewrite of a data file drops its old card first. Raw `pretrain` and `chat-corpus` write no card yet.
 
 ### Fine-tune for chat
 
@@ -350,7 +355,7 @@ measured yet (`docs/notes/post-training.md`).
 ### Evaluate
 
 ```
-bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.tokens   # trend across checkpoints
+bun cli.ts eval-loss --model out/base.gguf --data corpus/blend-p1.holdout.tokens --holdout 1   # trend across checkpoints
 bun cli.ts eval-choice --model out/base.gguf --task hellaswag --limit 500
 bun cli.ts generate --model out/base.gguf --prompt "Once upon a time"
 bun cli.ts generate --model out/instruct.gguf --chat --prompt "Who are you?"
@@ -374,7 +379,9 @@ to a field fails there first:
   file without a run record. `--out` is overwritten at every checkpoint, so the path alone does not
   say which one was scored.
 - `tokenize`: `tokensPath`, `tokenizerPath`, `tokenizerSource`, `bytesPerToken`, `parts` (each with
-  `path`, `chars`, `docs` and `tokens`), `tokenCount`, `chars`, `docs` and `seconds`.
+  `path`, `chars`, `docs` and `tokens`), `tokenCount` (the tokens in `tokensPath`: the train part
+  after `--holdout`), `chars`, `docs`, `holdout` (null, or `percent`, `path`, `tokenCount` and
+  `atBoundary`) and `seconds`.
 
 `eval-loss`, `eval-choice` and `generate` freeze every parameter before the first forward
 (`freezeForScoring`). Nothing there runs backward, and on the GPU an unfrozen parameter costs a
@@ -384,10 +391,7 @@ both were measured on Deno (wgpu).
 Any new forward-only command wants the same line, in the command rather than in `greedyComplete` or
 `sequenceLoss`: those are shared, and the freeze is a one-way mutation of a model the caller owns.
 
-Split a held-out set off the corpus BEFORE tokenizing it, or you cannot compare two checkpoints
-that trained for different numbers of epochs: whatever you hold out from the shorter run is
-training data for the longer one. `eval-loss --holdout 1` wants a separate `.tokens` file;
-its default 1% tail is corpus the run has already seen.
+Hold the evaluation set out BEFORE training, or you cannot compare two checkpoints that trained for different numbers of epochs: whatever you hold out from the shorter run is training data for the longer one. `tokenize --holdout P` and raw-text `pretrain --holdout P` do it: they move the last P percent of the token stream into `<prefix>.holdout.tokens`, stamped like the train file, and the recipes above pass `--holdout 1`. Score that file with `eval-loss --holdout 1`, which reads all of it. Mind the units: the split's `--holdout` is a percent, and `eval-loss --holdout` is a fraction of its file, so `1` means 1% in one and the whole file in the other. The split moves back to a document boundary within one held-out length, so the held-out file holds between P% and 2P%; with no boundary that close it cuts a document in two. A later `tokenize` or raw `pretrain` without `--holdout` that rewrites the stream removes `<prefix>.holdout.tokens`, which would otherwise be the tail of the new training file. The split is by position and does no dedup: a document repeated in the corpus can land on both sides, so dedup the text before tokenizing (`docs/evaluation.md`, "Dedup across the split"). Without a held-out file, `eval-loss`'s default 1% tail is corpus the run has already seen.
 
 To choose between two candidate corpora before a long run, `compare-corpora --a a.tokens --b
 b.tokens --eval held.tokens --tokens 2000000 --out-dir ab` trains the Tiny shape on each through

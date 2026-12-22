@@ -502,6 +502,7 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     data: "c.tokens",
     dataBytes: 4,
     tokenizer: "a".repeat(64),
+    holdout: 0,
   };
   const verdict = (o: Partial<Parameters<typeof decideRunVerdict>[0]>) => {
     const v = decideRunVerdict({

@@ -70,6 +70,12 @@ export interface TokensCard {
   date: string;
   /** The first document, decoded, up to CARD_SAMPLE_CHARS characters. */
   sample: string;
+  /**
+   * With `tokenize --holdout`: which half of the split this file is. `bytes`,
+   * `tokens` and `docs` count this file only; a document the cut splits (when
+   * `atBoundary` is false) counts in both halves.
+   */
+  split?: { part: "train" | "holdout"; percent: number; atBoundary: boolean };
   /** Each text part, with the card `corpus` wrote for it (null when it has none). */
   inputs: { path: string; bytes: number; sha256: string; card: TextCard | null }[];
 }

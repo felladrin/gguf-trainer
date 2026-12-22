@@ -22,6 +22,7 @@ import {
   resumeFlagsArgv,
   SIZE_PRESETS,
   stepArgv,
+  tokenCount,
 } from "../app/src/shared/recipes.ts";
 import {
   argvToValues,
@@ -70,6 +71,7 @@ const RECORD: RunRecord = {
   data: "d.tokens",
   dataBytes: 4,
   tokenizer: "a".repeat(64),
+  holdout: 0,
 };
 
 let failures = 0;
@@ -175,6 +177,11 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
       pre.argv.join(" ").includes("--hidden 128 --layers 2"),
     pre.argv.join(" "),
   );
+  check(
+    "scratch pretrain holds out 1% of the text for evaluation",
+    pre.argv.join(" ").includes("--holdout 1"),
+    pre.argv.join(" "),
+  );
   const scratchNote = job(r, "pretrain").note ?? "";
   check(
     "scratch pretrain offers --keep-checkpoints (off by default, real disk cost in the recipe note)",
@@ -224,6 +231,20 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
       tok.values.tokenizer === "more/data/corpus.tokenizer.json" &&
       tok.argv.includes("--tokenizer") && tok.argv.includes("more/data/corpus.tokenizer.json"),
     tok.argv.join(" "),
+  );
+  check(
+    "continue tokenize holds out 1% of the text for evaluation",
+    tok.argv.join(" ").includes("--holdout 1"),
+    tok.argv.join(" "),
+  );
+  check(
+    "after a split, the corpus size is the train part's, not the unsplit total",
+    tokenCount([
+      JSON.stringify({
+        tokenCount: 990,
+        holdout: { percent: 1, path: "more/data/corpus.holdout.tokens", tokenCount: 10 },
+      }),
+    ]) === 990,
   );
   s = completeStep(r, s, 3, { values: tok.values, stdout: [] }, 4);
   const users = {
@@ -282,6 +303,16 @@ const job = (r: Recipe, id: string) => r.steps.find((s) => s.id === id) as JobSt
   );
 }
 {
+  const ev = job(byId("evaluate"), "eval-loss");
+  const ctx = { project: "", outputs: { base: "/m/b.gguf" }, schema };
+  check(
+    "the evaluate step scores a whole held-out file, and says which file that is",
+    ev.prefill(ctx).holdout === "1" && ev.main(ctx).includes("holdout") &&
+      (ev.note ?? "").includes(".holdout.tokens"),
+    JSON.stringify(ev.prefill(ctx)),
+  );
+}
+{
   // The data steps offer a preview of the corpus they read, through `preview`.
   const ctx = {
     project: "p",
@@ -316,6 +347,37 @@ check(
 );
 
 console.log("\n=== resume, run again, edit and run ===");
+{
+  // A raw-text run that held out a tail records its --holdout, and the
+  // run-record gate refuses a continuation on another split, so a resume must
+  // carry the flag through.
+  const raw = ["--data", "c/corpus.txt", "--out", "/o/r.gguf", "--steps", "1000", "--holdout", "1"];
+  const plan = resumeArgv("pretrain", raw, 400);
+  const gate = (argv: string[]) =>
+    decideRunVerdict({
+      file: "/o/r.gguf",
+      mode: "pretrain",
+      record: { ...RECORD, step: 400, steps: 1000, data: "c/corpus.tokens", holdout: 1 },
+      startStepGiven: true,
+      startStep: Number(flagValue(argv, "start-step")),
+      steps: Number(flagValue(argv, "steps")),
+      lr: RECORD.lr,
+      auxLr: RECORD.auxLr,
+      holdout: Number(flagValue(argv, "holdout") ?? 0),
+    }).kind;
+  const argv = plan.ok ? plan.argv : [];
+  const dropped = argv.filter((t, i) => t !== "--holdout" && argv[i - 1] !== "--holdout");
+  check(
+    "resuming a raw-text run keeps its --holdout, and the run-record gate continues it",
+    flagValue(argv, "holdout") === "1" && gate(argv) === "continue",
+    plan.ok ? `${argv.join(" ")} -> ${gate(argv)}` : plan.reason,
+  );
+  check(
+    "the same resume without --holdout is refused by the gate",
+    gate(dropped) === "refuse",
+    `${dropped.join(" ")} -> ${gate(dropped)}`,
+  );
+}
 const trained = ["--data", "d.tokens", "--out", "/o/m.gguf", "--steps", "1000", "--hidden", "128"];
 {
   const plan = resumeArgv("pretrain", trained, 400);

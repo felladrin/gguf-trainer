@@ -10,6 +10,9 @@
 //                                so the training run and inference reuse the exact
 //                                vocab the corpus was tokenized with.
 //
+// With --holdout P, the last P% of the stream moves to <out-prefix>.holdout.tokens
+// (stamped too), so eval-loss can score text the run never trained on.
+//
 // The corpus may span SEVERAL part files (comma-separated), and each part must stay
 // under V8's ~512 MB string cap, but the token output is streamed shard-by-shard,
 // so the total corpus can be multi-GB. The existing tokenizer is reused; no vocab
@@ -31,7 +34,11 @@ import { dirname, resolve } from "node:path";
 import { fileSize, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import { sharedPath } from "../train/manifest.ts";
 import {
+  cutHoldout,
   diskTokenSource,
+  dropHoldout,
+  holdoutPath,
+  type HoldoutSplit,
   openTokenFile,
   stampTokenFile,
   tokenBytes,
@@ -57,6 +64,21 @@ function fail(msg: string): never {
 
 /** Encode docs into a growable Uint32Array (a number[] hits V8's max-array-length
  * near 10^8 tokens), one document at a time with EOS between documents. */
+/** How many times `id` occurs in a token file, read in chunks. */
+async function countToken(path: string, bpt: 2 | 4, id: number): Promise<number> {
+  const src = await diskTokenSource(path, bpt);
+  let n = 0;
+  try {
+    for (let off = 0; off < src.length; off += 1 << 20) {
+      const w = src.window(off, Math.min(1 << 20, src.length - off));
+      for (let i = 0; i < w.length; i++) if (w[i] === id) n++;
+    }
+  } finally {
+    src.close();
+  }
+  return n;
+}
+
 function encodeDocs(tok: BPETokenizer, docs: string[]): Uint32Array {
   let cap = 1 << 20, n = 0;
   let ids = new Uint32Array(cap);
@@ -89,6 +111,7 @@ async function tokenize(v: Values) {
   const vocabSize = v.num("vocab");
   const trainSampleMB = v.num("sample-mb");
   const tokenizerArg = v.opt("tokenizer") ?? "";
+  const holdout = v.num("holdout");
   if (v.bool("curriculum-specials")) {
     // The flag is kept for compatibility with existing scripts. A reused base
     // tokenizer already has its vocab frozen, so new specials cannot be added here.
@@ -100,6 +123,9 @@ async function tokenize(v: Values) {
     fail(`--vocab must be >= 257 (256 byte tokens + specials), got ${vocabSize}`);
   }
   if (trainSampleMB <= 0) fail(`--sample-mb must be > 0, got ${trainSampleMB}`);
+  if (!(holdout >= 0 && holdout < 100)) {
+    fail(`--holdout is a percent in [0, 100), got ${holdout}`);
+  }
   const inPaths = inArg.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
   // Every part, before anything is written: a missing third part must not cost
   // the time to encode the first two, nor leave their tokens behind.
@@ -172,11 +198,15 @@ async function tokenize(v: Values) {
   //    chat-corpus: a run that fails leaves the previous outputs as they were.
   const tokensPath = `${outPrefix}.tokens`;
   const partPath = `${tokensPath}.part`;
+  // The held-out tail is cut from the .part file into its own .part, so both
+  // files arrive together after the checks, or neither does.
+  const heldPartPath = `${holdoutPath(tokensPath)}.part`;
   const out = await openTokenFile(partPath, bpt);
   let totalTokens = 0, totalChars = 0, totalDocs = 0;
   const parts: { path: string; chars: number; docs: number; tokens: number }[] = [];
   const probes: { offset: number; ids: number[] }[] = [];
   let verified = false;
+  let split: HoldoutSplit | null = null;
   try {
     try {
       for (let p = 0; p < inPaths.length; p++) {
@@ -221,19 +251,30 @@ async function tokenize(v: Values) {
     console.log(
       `Round-trip: disk token file matches encoded ids at ${probes.length} part head(s) ✓`,
     );
+    if (holdout > 0) {
+      split = await cutHoldout(partPath, heldPartPath, holdout, tok.vocabSize, tok.eosId);
+    }
     // Before the rename: new tokens must never sit beside an older tokenizer.json,
-    // even for the moment before the stamp is written.
+    // even for the moment before the stamp is written. And last before it: a step
+    // that fails after this write would leave the old tokens beside a new one.
     if (tokenizerSource !== tokenizerPath) {
       await writeFileBytes(tokenizerPath, new TextEncoder().encode(JSON.stringify(tok.export())));
     }
     verified = true;
   } finally {
-    if (!verified) await removeIfPresent(partPath);
+    if (!verified) {
+      await removeIfPresent(partPath);
+      await removeIfPresent(heldPartPath);
+    }
   }
   // The old stamp and card go before the new file arrives: neither may describe
-  // a file it did not see. The new card is written below, from the new file.
+  // a file it did not see. An earlier held-out file goes too, with its stamp and
+  // card: unsplit, the new stream would overlap it, and a split brings its own.
+  // The new cards are written below, from the new files.
   await removeIfPresent(tokenIdPath(tokensPath));
   await removeIfPresent(cardPath(tokensPath));
+  await dropHoldout(tokensPath);
+  if (split) renameSync(heldPartPath, holdoutPath(tokensPath));
   renameSync(partPath, tokensPath);
   console.log(
     `\nWrote ${tokensPath} (${bpt} B/token, ${((totalTokens * bpt) / 1e6).toFixed(1)} MB, ` +
@@ -241,36 +282,59 @@ async function tokenize(v: Values) {
   );
   // After the self-check, not before it. A file that fails the round trip must
   // not ship with a valid identity beside it, or the next `pretrain` accepts it.
-  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt);
-
-  // 5. The data card, from the files just written and the parts' own cards.
-  const head = await diskTokenSource(tokensPath, bpt);
-  let firstDoc: number[];
-  try {
-    firstDoc = Array.from(head.window(0, Math.min(head.length, 4 * CARD_SAMPLE_CHARS)));
-  } finally {
-    head.close();
+  await stampTokenFile(tokensPath, tok.export(), tok.vocabSize, bpt, split ? "train" : undefined);
+  if (split) {
+    await stampTokenFile(holdoutPath(tokensPath), tok.export(), tok.vocabSize, bpt, "holdout");
+    console.log(
+      `Split: train part ${split.train} tokens -> ${tokensPath}\n` +
+        `Split: held-out tail ${split.holdout} tokens ` +
+        `(${(split.holdout / totalTokens * 100).toFixed(2)}%) -> ${holdoutPath(tokensPath)}` +
+        (split.atBoundary ? "" : "\n  no document boundary near the cut, so it splits a document"),
+    );
   }
-  const eos = firstDoc.indexOf(tok.eosId);
-  if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
-  const bytes = await fileSize(tokensPath);
-  await writeCard(tokensPath, {
-    format: 1,
-    kind: "tokens",
-    file: tokensPath.split(/[\\/]/).pop()!,
-    bytes,
-    tokens: bytes / bpt,
-    docs: totalDocs,
-    vocabSize: tok.vocabSize,
-    bytesPerToken: bpt,
-    tokenizer: (JSON.parse(await readFileText(tokenIdPath(tokensPath))) as { tokenizer: string })
-      .tokenizer,
-    date: new Date().toISOString(),
-    sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
-    inputs,
-  });
+
+  // 5. The data cards, from the files just written and the parts' own cards.
+  //    With --holdout each half gets its own, counting what that file holds:
+  //    every document ends with EOS, so a file's documents are its EOS count,
+  //    plus the one the cut splits when it is not at a boundary.
+  const tokenCard = async (path: string, docs: number, part?: "train" | "holdout") => {
+    const head = await diskTokenSource(path, bpt);
+    let firstDoc: number[];
+    try {
+      firstDoc = Array.from(head.window(0, Math.min(head.length, 4 * CARD_SAMPLE_CHARS)));
+    } finally {
+      head.close();
+    }
+    const eos = firstDoc.indexOf(tok.eosId);
+    if (eos >= 0) firstDoc = firstDoc.slice(0, eos);
+    const bytes = await fileSize(path);
+    await writeCard(path, {
+      format: 1,
+      kind: "tokens",
+      file: path.split(/[\\/]/).pop()!,
+      bytes,
+      tokens: bytes / bpt,
+      docs,
+      vocabSize: tok.vocabSize,
+      bytesPerToken: bpt,
+      tokenizer: (JSON.parse(await readFileText(tokenIdPath(path))) as { tokenizer: string })
+        .tokenizer,
+      date: new Date().toISOString(),
+      sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
+      ...(part && split ? { split: { part, percent: holdout, atBoundary: split.atBoundary } } : {}),
+      inputs,
+    });
+  };
+  if (split) {
+    const heldEos = await countToken(holdoutPath(tokensPath), bpt, tok.eosId);
+    await tokenCard(tokensPath, totalDocs - heldEos + (split.atBoundary ? 0 : 1), "train");
+    await tokenCard(holdoutPath(tokensPath), heldEos, "holdout");
+  } else {
+    await tokenCard(tokensPath, totalDocs);
+  }
   console.log(
-    `Card: ${cardPath(tokensPath)} (${carded} of ${inPaths.length} parts carry a corpus card)`,
+    `Card: ${cardPath(tokensPath)}${split ? ` and ${cardPath(holdoutPath(tokensPath))}` : ""} ` +
+      `(${carded} of ${inPaths.length} parts carry a corpus card)`,
   );
   const seconds = (Date.now() - t0) / 1000;
   console.log(`\n=== tokenize OK (${seconds.toFixed(1)}s total) ===`);
@@ -281,9 +345,18 @@ async function tokenize(v: Values) {
       tokenizerSource,
       bytesPerToken: bpt,
       parts,
-      tokenCount: totalTokens,
+      // With --holdout, tokensPath holds the train part only.
+      tokenCount: split ? split.train : totalTokens,
       chars: totalChars,
       docs: totalDocs,
+      holdout: split
+        ? {
+          percent: holdout,
+          path: holdoutPath(tokensPath),
+          tokenCount: split.holdout,
+          atBoundary: split.atBoundary,
+        }
+        : null,
       seconds,
     });
   }
@@ -310,12 +383,20 @@ The base tokenizer must already carry any ChatML, reasoning or tool-call special
 later. Raw-text pretrain reserves CURRICULUM_SPECIALS inline when it trains a new base.
 --curriculum-specials is kept for compatibility and is ignored when reusing a tokenizer.
 
+--holdout P moves the last P percent of the stream (a percent, unlike eval-loss's
+--holdout fraction) into <out>.holdout.tokens, stamped like the train file. The cut moves
+back to a document boundary when one is near. Score it with eval-loss --holdout 1: the
+tail of the training file itself is text the run has seen. A run without --holdout removes
+an older <out>.holdout.tokens, which would overlap the new stream. The split does no dedup:
+remove repeated documents from the text first.
+
 --text accepts several comma-separated part files. Each part must stay under ~480 MB (V8
 caps a single string), but the token output is streamed, so the corpus itself can be
 multi-GB.`,
   examples: [
     "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json",
     "tokenize --text corpus/p1.txt,corpus/p2.txt --out data/blend --tokenizer data/blend.tokenizer.json",
+    "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json --holdout 1",
     "tokenize --text corpus/more.txt --out data/more --tokenizer base/tokenizer.json --json",
   ],
   flags: [
@@ -343,6 +424,14 @@ multi-GB.`,
       path: "file-in",
       describe:
         "the base model's tokenizer.json, reused verbatim; required unless <out>.tokenizer.json already exists",
+    },
+    {
+      name: "holdout",
+      type: "number",
+      default: 0,
+      placeholder: "P",
+      describe:
+        "percent of the stream (not a fraction) to move into <out>.holdout.tokens for eval-loss --holdout 1; 0 = no split",
     },
     {
       name: "vocab",

@@ -12,7 +12,8 @@
 // --holdout scores only the LAST fraction of the stream. Against the training
 // corpus that is an in-distribution slice: the trend is honest, the absolute
 // number is optimistic, because the model has seen those tokens. Pass a SEPARATE
-// .tokens file with --holdout 1 for a true generalization number.
+// .tokens file with --holdout 1 for a true generalization number, such as the
+// <prefix>.holdout.tokens that `tokenize --holdout` writes.
 //
 // Keep --seed fixed across checkpoints. That is what makes the curve comparable.
 //
@@ -167,11 +168,13 @@ Keep --seed and --windows constant across checkpoints, or the curve is not a cur
 
 By default it scores the last 1% of the token stream. Against the training corpus that
 region was still seen during training, so the trend is honest but the absolute value is
-optimistic; pass a separate token file with --holdout 1 for a true generalization number.`,
+optimistic; pass a separate token file with --holdout 1 for a true generalization number,
+such as the <prefix>.holdout.tokens that tokenize --holdout or raw-text pretrain --holdout
+writes. Their --holdout is a percent; this one is a fraction of the file.`,
   examples: [
     "eval-loss --model model.gguf --data data/blend.tokens",
-    "eval-loss --model model.gguf --data data/heldout.tokens --holdout 1 --windows 128",
-    "eval-loss --model model.gguf --data data/heldout.tokens --holdout 1 --json",
+    "eval-loss --model model.gguf --data data/blend.holdout.tokens --holdout 1 --windows 128",
+    "eval-loss --model model.gguf --data data/blend.holdout.tokens --holdout 1 --json",
   ],
   flags: [
     {
