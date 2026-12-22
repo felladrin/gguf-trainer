@@ -322,11 +322,19 @@ none. The template in use is echoed on stderr, and the desktop Chat page names i
 
 ```
 bun cli.ts export --model out/base.gguf --name My-Model-95M --quants f32,q8_0,q4_0 --copy-optstate
+bun cli.ts inspect --model out/My-Model-95M.F32.gguf --card out/README.md --evals piqa.json
 ```
 
 `--copy-optstate` puts the optimizer state beside the F32 file as `My-Model-95M.F32.gguf.optstate`,
 and every export carries the source's `gguf_trainer.run.*` record, so others can continue training
 from the release.
+
+`inspect --card` writes the model card from what the files record: shape and tokenizer from the
+GGUF, the run from its record, the quants beside it with measured sizes, and the data card
+(`--data-card`, the `.card.json` beside the data) and `eval-loss --json` / `eval-choice --json`
+results (`--evals`) when passed. It refuses a data card whose files, bytes or tokenizer differ from
+the run record, and an eval that scored another file or step. A value no source holds reads "not
+recorded" or "unknown", never a default.
 
 ### Run the desktop app
 
