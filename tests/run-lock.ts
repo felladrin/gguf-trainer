@@ -207,17 +207,19 @@ try {
     // and writes its own. The taker must see that and back off.
     const out = path.join(dir, "late.gguf");
     const taking = acquireRunLock(out); // creates and writes before it first waits
-    // A minute earlier, not 1 ms: with this process's pid, a start time equal to
-    // the taker's own makes the rival indistinguishable from it, and Date.now()
-    // ticks between the two calls often enough to fail about 1 run in 40.
-    const theirs = { pid: process.pid, host: os.hostname(), startedAt: Date.now() - 60_000 };
+    // The rival is the parent process: alive, on this host, and never this pid.
+    // With this pid it could only differ from the taker by start time, and both
+    // ways of making that differ failed: 1 ms earlier collides when Date.now()
+    // ticks between the two calls (about 1 run in 40), and a minute earlier is
+    // before boot on a CI runner up for less than a minute, so it reads as stale.
+    const theirs = { pid: process.ppid, host: os.hostname(), startedAt: Date.now() };
     await new Promise((ok) => setTimeout(ok, 100));
     fs.rmSync(runLockPath(out));
     fs.writeFileSync(runLockPath(out), JSON.stringify(theirs));
     const r = await taking;
     check(
       "a run whose lock was replaced 100 ms after it took it backs off",
-      r.kind === "held" && r.message.includes(`pid ${process.pid}`),
+      r.kind === "held" && r.message.includes(`pid ${process.ppid}`),
       r.kind === "held" ? r.message : "took it",
     );
     if (r.kind === "taken") r.release();
