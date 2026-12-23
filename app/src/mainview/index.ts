@@ -28,7 +28,7 @@ setRenderer((v: View, main) => {
     case "home":
       return renderHome(main);
     case "new-recipe":
-      return renderNewRecipe(v.recipe, v.outputs, main);
+      return renderNewRecipe(v.recipe, v.outputs, main, v.preset);
     case "recipe":
       return renderRecipe(v.id, main);
     case "run":
