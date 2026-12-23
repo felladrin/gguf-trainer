@@ -3,6 +3,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import Electrobun, { BrowserView, BrowserWindow, Utils } from "electrobun/main";
+import { endNotice, type JobState, shouldNotify } from "../shared/jobs.ts";
 import type { RecipeState } from "../shared/recipes.ts";
 import type { AppInfo, AppRPC } from "../shared/rpc.ts";
 import { type CliSchema, parseSchema } from "../shared/schema.ts";
@@ -224,6 +225,14 @@ const rpc = BrowserView.defineRPC<AppRPC>({
   },
 });
 
+/** A desktop notification for a job that ended (see shouldNotify). */
+function notifyEnded(job: JobState) {
+  const runner = runnerNow!;
+  const rows = parseFailureTable(readFileSync(join(engine.dir, "agents.md"), "utf8"));
+  const lines = runner.log(job.id, 200).lines.map((l) => l.text);
+  Utils.showNotification(endNotice(job, runner.failure(job.id, rows)?.meaning ?? null, lines));
+}
+
 // Set once the runner exists, so the quit handler can stop jobs synchronously.
 let runnerNow: JobRunner | null = null;
 const runner = env.then((e) =>
@@ -234,6 +243,9 @@ const runner = env.then((e) =>
     schema: () => schema,
     workspace: () => workspace,
     onUpdate: (job) => rpc.send.jobUpdate(job),
+    onStatus: (before, after) => {
+      if (shouldNotify(before.status, after, selftest !== null)) notifyEnded(after);
+    },
     onLines: (id, from, lines) => rpc.send.jobLines({ id, from, lines }),
   })
 );

@@ -94,6 +94,13 @@ interface Options {
   onUpdate: (job: JobState) => void;
   onLines: (id: string, from: number, lines: LogLine[]) => void;
   /**
+   * A job's status changed while this session watched it, with its state
+   * before and after. Not called for what load() finds of runs that ended
+   * while the app was closed. What it throws is logged, not raised: it runs
+   * inside the update that goes on to start the next queued job.
+   */
+  onStatus?: (before: JobState, after: JobState) => void;
+  /**
    * Start a child writing its stdout to `out` and its stderr to `err`, files
    * that already exist and are empty. Defaults to Bun.spawn, detached, so the
    * job leads its own process group.
@@ -364,6 +371,13 @@ export class JobRunner {
     }
     if (notify && (after.status !== before.status || e.type === "cancel-escalated")) {
       this.opts.onUpdate(after);
+    }
+    if (notify && after.status !== before.status && this.opts.onStatus) {
+      try {
+        this.opts.onStatus(before, after);
+      } catch (err) {
+        console.error(`onStatus for run ${id}: ${(err as Error).message}`);
+      }
     }
   }
 
