@@ -1,7 +1,11 @@
 // Hugging Face dataset resolution. Preview uses the Datasets Server JSON API
 // (cheap, uniform across Parquet/JSONL/CSV); training downloads the actual data
 // files (the auto-converted Parquet the Datasets Server exposes, or a direct
-// file URL) and parses them locally: see parse.ts.
+// file URL) and parses them locally: see parse.ts. At the end, the model repo
+// side that fetch-model uses: a repo's .gguf files and their download.
+
+import { createHash } from "node:crypto";
+import { closeSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 
 const DS = "https://datasets-server.huggingface.co";
 const HUB = "https://huggingface.co";
@@ -175,5 +179,172 @@ export async function fetchNumRows(
     return data.size.splits.find((s) => s.config === config && s.split === split)?.num_rows;
   } catch {
     return undefined;
+  }
+}
+
+// --- Model repos (fetch-model) ---------------------------------------------------
+
+/** "owner/name" from a model repo id or a huggingface.co model URL. */
+export function resolveModelRepo(input: string): string {
+  const s = input.trim();
+  if (/huggingface\.co\/datasets\//i.test(s)) {
+    throw new Error(`${input} is a dataset, not a model repo`);
+  }
+  const m = s.match(/huggingface\.co\/([^/\s?#]+\/[^/\s?#]+)/i);
+  if (m) return decodeURIComponent(m[1]);
+  if (/^[\w.-]+\/[\w.-]+$/.test(s)) return s;
+  throw new Error(`not a Hugging Face model repo: ${input} (expected owner/name)`);
+}
+
+/** One entry of `/api/models/<id>/tree/main`, as the Hub returns it. */
+export interface TreeEntry {
+  type: string;
+  path: string;
+  size?: number;
+  lfs?: { oid: string; size: number };
+}
+
+/**
+ * A model repo's file tree, or null when the Hub answers 401 or 404: it gives
+ * 401 for a repo that does not exist as well as for a private or gated one,
+ * and no token is sent, so only public repos can be read.
+ */
+export async function fetchModelTree(id: string, hub = HUB): Promise<TreeEntry[] | null> {
+  const url = `${hub}/api/models/${id}/tree/main?recursive=true`;
+  const r = await fetch(url);
+  if (r.status === 401 || r.status === 404) return null;
+  if (!r.ok) throw new Error(`HF request failed ${r.status} ${r.statusText} for ${url}`);
+  return await r.json() as TreeEntry[];
+}
+
+/** A file to download: its path in the repo, its size, and its sha256 when it is stored in LFS. */
+export interface ModelFile {
+  path: string;
+  bytes: number;
+  sha256: string | null;
+}
+
+/** A .gguf in the repo, with the size of its `.optstate` sidecar when the repo has one. */
+export interface GgufEntry extends ModelFile {
+  optstateBytes: number | null;
+}
+
+export type ModelSelection =
+  | {
+    model: ModelFile;
+    optstate: ModelFile | null;
+    tokenizer: ModelFile | null;
+    ggufs: GgufEntry[];
+  }
+  | { error: string; ggufs: GgufEntry[] };
+
+const mb = (bytes: number) => `${(bytes / 1e6).toFixed(1)} MB`;
+
+/** The repo's .gguf files, one line each with its size and its optimizer state's. */
+export function ggufLines(ggufs: GgufEntry[]): string[] {
+  return ggufs.map((g) =>
+    `  ${g.path}  ${mb(g.bytes)}${
+      g.optstateBytes === null ? "" : ` (its .optstate: ${mb(g.optstateBytes)})`
+    }`
+  );
+}
+
+/**
+ * Which files fetch-model downloads from a repo's tree: the named .gguf, or
+ * the only one; its `.optstate` sidecar when the repo has it; and
+ * `tokenizer.json` from the same folder, or else from the repo's root. A repo
+ * with no .gguf, a name that is not one of them, or several with none named is
+ * an error that says what to do.
+ */
+export function selectModelFiles(id: string, tree: TreeEntry[], file?: string): ModelSelection {
+  const files = tree.filter((e) => e.type === "file");
+  const find = (path: string): ModelFile | null => {
+    const e = files.find((f) => f.path === path);
+    return e
+      ? { path: e.path, bytes: e.lfs?.size ?? e.size ?? 0, sha256: e.lfs?.oid ?? null }
+      : null;
+  };
+  const ggufs: GgufEntry[] = files.filter((e) => /\.gguf$/i.test(e.path)).map((e) => ({
+    ...find(e.path)!,
+    optstateBytes: find(`${e.path}.optstate`)?.bytes ?? null,
+  }));
+  if (ggufs.length === 0) {
+    return {
+      ggufs,
+      error: `${id} has no .gguf file. Convert its checkpoint with llama.cpp's ` +
+        `convert_hf_to_gguf.py first, then pass the GGUF to inspect (agents.md, ` +
+        `"Fine-tune a downloaded checkpoint").`,
+    };
+  }
+  const list = ggufLines(ggufs).join("\n");
+  let model: ModelFile | undefined;
+  if (file) {
+    model = ggufs.find((g) => g.path === file);
+    if (!model) {
+      return { ggufs, error: `${id} has no .gguf named ${file}. Its .gguf files:\n${list}` };
+    }
+  } else if (ggufs.length === 1) {
+    model = ggufs[0];
+  } else {
+    return {
+      ggufs,
+      error: `${id} has ${ggufs.length} .gguf files: pass one with --file.\n${list}`,
+    };
+  }
+  const dir = model.path.slice(0, model.path.lastIndexOf("/") + 1);
+  return {
+    ggufs,
+    model: { path: model.path, bytes: model.bytes, sha256: model.sha256 },
+    optstate: find(`${model.path}.optstate`),
+    tokenizer: find(`${dir}tokenizer.json`) ?? find("tokenizer.json"),
+  };
+}
+
+/** Where a repo file's bytes are served. */
+export function modelFileUrl(id: string, path: string, hub = HUB): string {
+  return `${hub}/${id}/resolve/main/${path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+/**
+ * Download one repo file to `dest` through `<dest>.part`, renamed only once
+ * every byte is in and checked against the tree: its size, and its sha256 when
+ * the file is in LFS. A failure removes the part file; a kill leaves it, and
+ * the next fetch writes it again. Either way nothing appears at `dest` that a
+ * command would read as the model.
+ */
+export async function downloadModelFile(
+  url: string,
+  dest: string,
+  f: ModelFile,
+  progress: (done: number) => void = () => {},
+): Promise<void> {
+  const part = `${dest}.part`;
+  const fd = openSync(part, "w");
+  let open = true;
+  try {
+    const r = await fetch(url);
+    if (!r.ok || !r.body) throw new Error(`download failed ${r.status} ${r.statusText} for ${url}`);
+    const hash = createHash("sha256");
+    let done = 0;
+    for await (const chunk of r.body) {
+      writeSync(fd, chunk);
+      hash.update(chunk);
+      done += chunk.length;
+      progress(done);
+    }
+    closeSync(fd);
+    open = false;
+    if (done !== f.bytes) {
+      throw new Error(`${f.path}: got ${done} bytes, the repo lists ${f.bytes}`);
+    }
+    const sha = hash.digest("hex");
+    if (f.sha256 && sha !== f.sha256) {
+      throw new Error(`${f.path}: sha256 ${sha} does not match the repo's ${f.sha256}`);
+    }
+    renameSync(part, dest);
+  } catch (e) {
+    if (open) closeSync(fd);
+    rmSync(part, { force: true });
+    throw e;
   }
 }
