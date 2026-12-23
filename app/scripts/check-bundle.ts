@@ -16,6 +16,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -69,16 +71,21 @@ export function scratchHome(home: string): Record<string, string> {
   };
 }
 
-/** The running processes whose command line names a path inside `dir` (Linux). */
+/** The running processes whose executable is inside `dir` (Linux): a launcher,
+ * the installed app and its Bun. A process that only names `dir` in its
+ * arguments, as a `tail -F` on the results file does, is not one of them. */
 export function processesIn(dir: string): number[] {
+  const root = `${realpathSync(dir)}/`;
   const pids: number[] = [];
   for (const entry of readdirSync("/proc")) {
     if (!/^\d+$/.test(entry)) continue;
     try {
-      if (readFileSync(`/proc/${entry}/cmdline`, "utf8").includes(`${dir}/`)) pids.push(+entry);
+      if (readlinkSync(`/proc/${entry}/exe`).startsWith(root)) pids.push(+entry);
     } catch (e) {
-      // A process that ended after the listing has no /proc entry left.
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      // ENOENT: the process ended after the listing. EACCES: another user's
+      // process, or a kernel thread, whose executable is not shown.
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "EACCES") throw e;
     }
   }
   return pids;

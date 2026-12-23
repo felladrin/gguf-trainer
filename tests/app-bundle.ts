@@ -1,7 +1,8 @@
 // app/scripts/check-bundle.ts picks the app's own archive out of a build folder,
 // and finds the built app and its launcher for `selftest packaged`. On Linux,
 // `selftest packaged` also runs a fake app whose launcher installs it and exits,
-// as the real one does: the run must follow the installed copy, in its own home.
+// as the real one does: the run must follow the installed copy, in its own home,
+// and end that copy if it stays, but not a `tail` that only names its folder.
 //
 // The Windows CI build failed this check with "more than one .tar.zst": a
 // Windows build holds its installer, GGUF Trainer-Setup.tar.zst, at the top
@@ -150,36 +151,60 @@ try {
     console.log("  skipped: only the Linux launcher installs the app");
   } else {
     const selftest = path.join(import.meta.dir, "../app/scripts/selftest.ts");
-    /** Run `selftest packaged` on a fake Linux app whose installed copy runs `body`. */
-    function fakeRun(body: string) {
+    /** Run `selftest packaged` on a fake Linux app whose installed copy runs
+     * `body`, with a `tail -F` on the results file it prints for the whole run. */
+    async function fakeRun(body: string) {
       const app = path.join(tmp, String(seq++), "GGUFTrainer");
       fs.mkdirSync(path.join(app, "bin"), { recursive: true });
       // As the real launcher does: install into $XDG_DATA_HOME (by default
-      // ~/.local/share), start the installed copy in a session of its own, and exit.
+      // ~/.local/share), start the installed copy in a session of its own, and
+      // exit. The copy runs on a shell copied in with it, as the real one runs
+      // its own Bun: its executable is inside the install.
       fs.writeFileSync(
         path.join(app, "bin/launcher"),
         `#!/bin/sh\nd="\${XDG_DATA_HOME:-$HOME/.local/share}/gguf-trainer-fake-app"\n` +
-          `mkdir -p "$d" && cp "$(dirname "$0")/app" "$d/app" || exit 1\n` +
-          `setsid "$d/app" </dev/null >/dev/null 2>&1 &\n`,
+          `mkdir -p "$d" && cp "$(dirname "$0")/app" "$(command -v sh)" "$d" || exit 1\n` +
+          `setsid "$d/sh" "$d/app" </dev/null >/dev/null 2>&1 &\n`,
         { mode: 0o755 },
       );
       fs.writeFileSync(
         path.join(app, "bin/app"),
-        `#!/bin/sh\nr="$GGUF_TRAINER_APP_SELFTEST"\necho "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\"}}" >> "$r"\nsleep 2\n${body}\n`,
-        { mode: 0o755 },
+        `r="$GGUF_TRAINER_APP_SELFTEST"\necho "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\"}}" >> "$r"\nsleep 2\n${body}\n`,
       );
       const t0 = Date.now();
-      const run = Bun.spawnSync([process.execPath, selftest, "packaged", app], {
+      const run = Bun.spawn([process.execPath, selftest, "packaged", app], {
         env: { ...Bun.env, TMPDIR: tmp },
-        timeout: 60_000,
+        stdout: "pipe",
+        stderr: "ignore",
       });
-      const out = run.stdout.toString();
-      const scratch = path.dirname(out.match(/^results: (.*)$/m)?.[1] ?? "");
+      // Someone following the run the way the script invites: it names the run
+      // folder, but it is not the app, so it must be neither waited for nor ended.
+      let out = "";
+      let tail: Bun.Subprocess | undefined;
+      const decoder = new TextDecoder();
+      const timer = setTimeout(() => run.kill(), 90_000);
+      for await (const chunk of run.stdout) {
+        out += decoder.decode(chunk);
+        const results = out.match(/^results: (.*)$/m)?.[1];
+        if (results && !tail) {
+          tail = Bun.spawn(["tail", "-F", results], { stdout: "ignore", stderr: "ignore" });
+        }
+      }
+      await run.exited;
+      clearTimeout(timer);
+      const results = out.match(/^results: (.*)$/m)?.[1];
+      const left = results ? processesIn(path.dirname(results)) : [];
+      for (const pid of left) process.kill(pid, "SIGTERM");
+      const tailEnded = await Promise.race([
+        tail?.exited.then(() => true) ?? true,
+        Bun.sleep(500).then(() => false),
+      ]);
+      tail?.kill();
       const start = JSON.parse(out.match(/^started: (.*)$/m)?.[1] ?? "{}");
-      return { code: run.exitCode, out, ms: Date.now() - t0, left: processesIn(scratch), start };
+      return { code: run.exitCode, out, ms: Date.now() - t0, left, start, tailEnded };
     }
 
-    const done = fakeRun(
+    const done = await fakeRun(
       `echo '{"step":{"id":"a","name":"after the launcher","pass":true,"evidence":"-"}}' >> "$r"\n` +
         `echo '{"done":true}' >> "$r"`,
     );
@@ -196,11 +221,25 @@ try {
     );
     check("nothing from the run is left running", done.left.length === 0, `${done.left}`);
 
-    const died = fakeRun("exit 1");
+    const died = await fakeRun("exit 1");
     check(
-      "an installed copy that ends without finishing ends the run",
-      died.code === 1 && died.out.includes("did not finish") && died.ms < 30_000,
-      `exit ${died.code} after ${died.ms} ms`,
+      "an installed copy that ends without finishing ends the run, whatever names its folder",
+      died.code === 1 && died.out.includes("did not finish") && died.ms < 30_000 &&
+        !died.tailEnded,
+      `exit ${died.code} after ${died.ms} ms, tail ${died.tailEnded ? "ended" : "running"}`,
+    );
+
+    // A copy that finishes and never quits: the script waits its minute, then
+    // ends the copy, and only the copy.
+    const stays = await fakeRun(
+      `echo '{"step":{"id":"a","name":"stays","pass":true,"evidence":"-"}}' >> "$r"\n` +
+        `echo '{"done":true}' >> "$r"\nwhile :; do sleep 1; done`,
+    );
+    check(
+      "a copy that does not quit is ended, and only it",
+      stays.code === 0 && stays.out.includes("did not exit within a minute") &&
+        stays.left.length === 0 && !stays.tailEnded,
+      `exit ${stays.code}, left [${stays.left}], tail ${stays.tailEnded ? "ended" : "running"}`,
     );
   }
 } finally {

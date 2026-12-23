@@ -82,8 +82,8 @@ const read = (): Entry[] =>
 
 const launcherRuns = () => proc.exitCode === null && proc.signalCode === null;
 // The installed Linux app runs in a session of its own, out of the launcher's
-// process group: it is found by the folder it runs from. The launcher counts
-// too, because its command line names that folder only once it has started.
+// process group: it is found by the folder its executables run from. The
+// launcher counts too, because until its exec it still runs this script's Bun.
 const running = () => launcherRuns() || (installs && processesIn(scratch).length > 0);
 function end() {
   if (launcherRuns()) process.kill(-proc.pid, "SIGTERM");
