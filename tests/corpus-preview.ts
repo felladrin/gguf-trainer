@@ -2,13 +2,16 @@
 // raw text as it is, and a `.tokens` file decoded through the tokenizer beside
 // it. The PTB rules from scripts/detokenize-corpus.ts count damage in what is
 // shown rather than repair it, since a repaired preview would hide the damage.
+// A chat corpus's mask is shown too: each supervised span inside [[ ]].
 //
 // Run: bun --no-install tests/corpus-preview.ts
 
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
+import { CURRICULUM_SPECIALS } from "../src/data/chat.ts";
 import { stampTokenFile, tokenBytes, writeTokenFile } from "../src/data/tokens.ts";
 import { textSamples, tokenSamples } from "../src/commands/preview.ts";
 
@@ -144,8 +147,9 @@ try {
   await writeTokenFile(chatPath, chatIds, cbpt);
   await stampTokenFile(chatPath, chat.export(), chat.vocabSize, cbpt);
   await writeFile(join(dir, "chat.tokenizer.json"), JSON.stringify(chat.export()));
-  // chat-corpus writes the mask; it is what marks the file as a chat corpus.
-  await writeFile(join(dir, "chat.mask"), new Uint8Array(chatIds.length));
+  // chat-corpus writes the mask, at the token width; it is what marks the file
+  // as a chat corpus.
+  await writeTokenFile(join(dir, "chat.mask"), new Array(chatIds.length).fill(0), cbpt);
   const c = await run(["preview", "--data", chatPath, "--samples", "1"]);
   ok(c.code === 0, `preview of a chat .tokens file failed: ${c.err || c.out}`);
   ok(
@@ -187,7 +191,112 @@ try {
     }`,
   );
 
-  // 5. A .tokens file without its tokenizer, or with another one, is refused.
+  // A .tokens file with no mask has no markers and no supervised line: its
+  // last line is still the damage count.
+  ok(
+    !cont.out.includes("[[") && !cont.out.includes("Supervised") &&
+      cont.out.trimEnd().split("\n").at(-1)!.startsWith("Damage:"),
+    `a .tokens file with no mask must print as before, without markers:\n${cont.out}`,
+  );
+
+  // 5. A chat corpus built by chat-corpus, both mask writers: ChatML rows
+  // (assistantLossMask) and a raw transcript (transcriptLossMask). Inside the
+  // markers sits the assistant's text and nothing else.
+  const base = new BPETokenizer();
+  base.train(
+    "be brief. what is two plus two? four. and three plus three? six. hi Ada. hello friend.\n"
+      .repeat(50),
+    400,
+    ["<|endoftext|>", ...CURRICULUM_SPECIALS],
+  );
+  const basePath = join(dir, "base.tokenizer.json");
+  await writeFile(basePath, JSON.stringify(base.export()));
+  const replies = ["four.", "six.", "hello friend."];
+  const rows = [
+    {
+      messages: [
+        { role: "system", content: "be brief." },
+        { role: "user", content: "what is two plus two?" },
+        { role: "assistant", content: replies[0] },
+        { role: "user", content: "and three plus three?" },
+        { role: "assistant", content: replies[1] },
+      ],
+    },
+    {
+      format: "transcript",
+      character: "Ada",
+      messages: [{ role: "user", content: "hi Ada." }, { role: "assistant", content: replies[2] }],
+    },
+  ];
+  const rowsPath = join(dir, "rows.jsonl");
+  await writeFile(rowsPath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const built = await run([
+    "chat-corpus",
+    "--data",
+    rowsPath,
+    "--tokenizer",
+    basePath,
+    "--out",
+    join(dir, "sft"),
+  ]);
+  ok(built.code === 0, `chat-corpus on the tiny rows failed: ${built.err || built.out}`);
+  const sft = await run(["preview", "--data", join(dir, "sft.tokens"), "--chars", "100000"]);
+  ok(sft.code === 0, `preview of a chat-corpus file failed: ${sft.err || sft.out}`);
+  ok(
+    sft.out.split("\n")[0].includes("[[ ]] marks each span it supervises"),
+    `the header line must say what the markers mean:\n${sft.out}`,
+  );
+  // The sample bodies, without the lines after them (the last one names the markers).
+  const bodies = sft.out.split("\n\nDamage:")[0].split(
+    /\n--- sample \d+ of \d+ \(\d+ chars\) ---\n/,
+  )
+    .slice(1);
+  ok(bodies.length === 2, `two conversations, two samples:\n${sft.out}`);
+  const spans = bodies.flatMap((b) => [...b.matchAll(/\[\[([\s\S]*?)\]\]/g)].map((m) => m[1]));
+  ok(
+    JSON.stringify(spans) ===
+      JSON.stringify([
+        `${replies[0]}<|im_end|>`,
+        `${replies[1]}<|im_end|>`,
+        ` ${replies[2]}<|im_end|>`,
+      ]),
+    `exactly the assistant replies, each with its stop token, must sit inside the markers: ${
+      JSON.stringify(spans)
+    }\n${sft.out}`,
+  );
+  const outside = bodies.map((b) => b.replace(/\[\[[\s\S]*?\]\]/g, "")).join("\n");
+  ok(
+    replies.every((r) => !outside.includes(r)) && outside.includes("what is two plus two?") &&
+      outside.includes("hi Ada.") && outside.includes("<|im_start|>assistant\n"),
+    `the prompts, the roles and the transcript labels stay outside the markers:\n${outside}`,
+  );
+  // The share on the last line is the mask's own count over the samples, which
+  // here hold every token but the two separators.
+  const sftBpt = tokenBytes(base.vocabSize);
+  const maskBytes = readFileSync(join(dir, "sft.mask"));
+  const bits = Array.from(
+    { length: maskBytes.length / sftBpt },
+    (_, i) => sftBpt === 2 ? maskBytes.readUInt16LE(2 * i) : maskBytes.readUInt32LE(4 * i),
+  );
+  const ones = bits.filter((b) => b !== 0).length;
+  const last = sft.out.trimEnd().split("\n").at(-1)!;
+  ok(
+    last.startsWith(`Supervised: ${ones} of the ${bits.length - 2} tokens in these samples (`),
+    `the last line must give the supervised share of the samples, ${ones} of ${
+      bits.length - 2
+    }: ${last}`,
+  );
+
+  // A mask of another length is refused as chat-corpus and finetune refuse it.
+  await writeTokenFile(join(dir, "sft.mask"), bits.slice(1), sftBpt);
+  const short = await run(["preview", "--data", join(dir, "sft.tokens")]);
+  ok(
+    short.code === 1 &&
+      short.err.includes(`mask length ${bits.length - 1} != tokens ${bits.length}`),
+    `a mask one token short must exit 1 naming both lengths: exit ${short.code} ${short.err}`,
+  );
+
+  // 6. A .tokens file without its tokenizer, or with another one, is refused.
   const lonely = join(dir, "lonely.tokens");
   await writeTokenFile(lonely, ids, bpt);
   const missing = await run(["preview", "--data", lonely]);
