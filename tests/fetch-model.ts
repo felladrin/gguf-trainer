@@ -177,13 +177,15 @@ const server = Bun.serve({
     if (!(name in files)) return new Response("no", { status: 404 });
     if (mode[name] === "500") return new Response("down", { status: 500 });
     if (mode[name] !== "cut") return new Response(files[name]);
-    // Half the bytes, then the stream fails: a connection lost mid-file.
+    // Half the bytes, then the body ends: a transfer cut short without an
+    // error, which only the size check can see. (A stream that fails instead
+    // makes Bun print the server's stack trace into this test's output.)
     const half = files[name].subarray(0, files[name].length >> 1);
     return new Response(
       new ReadableStream({
         start(c) {
           c.enqueue(half);
-          c.error(new Error("connection lost"));
+          c.close();
         },
       }),
     );
@@ -277,21 +279,6 @@ try {
     "bytes whose sha256 is not the repo's are not renamed into place",
     /sha256 .* does not match/.test(String(err)) && leftovers(bad) === "",
     `${String(err)}; left: ${leftovers(bad)}`,
-  );
-  try {
-    err = null;
-    await downloadModelFile(modelFileUrl("o/n", "m.gguf", hub), path.join(bad, "m.gguf"), {
-      path: "m.gguf",
-      bytes: files["m.gguf"].length + 1,
-      sha256: null,
-    });
-  } catch (e) {
-    err = e;
-  }
-  check(
-    "a size that is not the repo's is caught too",
-    /got 300000 bytes, the repo lists 300001/.test(String(err)) && leftovers(bad) === "",
-    String(err),
   );
 } finally {
   server.stop(true);
