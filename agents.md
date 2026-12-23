@@ -511,12 +511,17 @@ app runs the copy inside its bundle.
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
 it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
 page and Chat, Cancel and Resume, the run page's section bar and a failed guide step, the Models
-page), clicking what a person clicks, in a temporary workspace, then quits and prints each step's
-result. It needs a GPU and a display.
+page, a project's notes), clicking what a person clicks, in a temporary workspace, then quits and
+prints each step's result. It needs a GPU and a display.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
 the run at its Log.
+
+A guide with a project folder shows a Notes box for `<workspace>/<project>/notes.md`, read when the
+page opens and written as given (never reformatted) when the box loses focus, after typing stops,
+and when the page closes. `app/src/bun/notes.ts` takes only a plain project folder name and
+refuses a project folder or `notes.md` that resolves outside the workspace.
 
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
