@@ -292,7 +292,14 @@ console.log("\n=== the queue ===");
 
 console.log("\n=== when a run's end shows a notification ===");
 {
-  const ran = (status: JobState["status"], ms: number, startedAt: number | null = 1000) => ({
+  const ran = (
+    status: JobState["status"],
+    ms: number,
+    startedAt: number | null = 1000,
+    argv: string[] = [],
+  ) => ({
+    command: "generate",
+    argv,
     status,
     startedAt,
     endedAt: startedAt === null ? 5000 : startedAt + ms,
@@ -317,12 +324,18 @@ console.log("\n=== when a run's end shows a notification ===");
   );
   check(
     "a job that starts, or is still running, does not",
-    !shouldNotify("queued", { status: "running", startedAt: 1, endedAt: null }, false) &&
+    !shouldNotify("queued", { ...ran("running", 0, 1), endedAt: null }, false) &&
+      !shouldNotify("running", ran("running", NOTIFY_AFTER_MS * 9, 1), false),
+  );
+  check(
+    "a chat session's end never notifies, while a one-shot generate run as long does",
+    (["succeeded", "failed", "cancelled", "ended"] as const).every((to) =>
       !shouldNotify(
         "running",
-        { status: "running", startedAt: 1, endedAt: NOTIFY_AFTER_MS * 9 },
+        ran(to, 30 * NOTIFY_AFTER_MS, 1000, ["--chat", "--session", "/r"]),
         false,
-      ),
+      )
+    ) && shouldNotify("running", ran("succeeded", 30 * NOTIFY_AFTER_MS, 1000, ["--chat"]), false),
   );
   check(
     "nothing notifies during the self-test",

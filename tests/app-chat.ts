@@ -1,6 +1,7 @@
 // App-level chat regressions: path resolution, session history, duplicate submits,
-// and bounded transport for a large conversation. The view is driven with a
-// small fake DOM and mocked RPC; the job runner is driven with a fake spawn.
+// bounded transport for a large conversation, and the session job that keeps a
+// model loaded across turns. The view is driven with a small fake DOM and
+// mocked RPC; the job runner is driven with a fake spawn.
 //
 // Run:  bun --no-install tests/app-chat.ts
 import { mock } from "bun:test";
@@ -119,10 +120,21 @@ function makeRunner(workspace: string, runsDir: string, spawned: Spawned[]): Job
 type ChatMessage = { role: "user" | "assistant"; content: string };
 type Sent =
   | { kind: "job"; command: string; argv: string[]; id: string }
-  | { kind: "chat"; model: string; messages: ChatMessage[]; maxTokens?: string; id: string };
+  | {
+    kind: "chat";
+    model: string;
+    messages: ChatMessage[];
+    maxTokens?: number;
+    id: string;
+    turn: number;
+  };
 
 const sent: Sent[] = [];
-const outputs = new Map<string, string>();
+/** Each session job's stdout lines, as getRunLog returns them. */
+const logs = new Map<string, string[]>();
+/** The mocked main process's session per model: its job and how many turns it took. */
+const sessions = new Map<string, { id: string; turns: number }>();
+const endedChats: string[] = [];
 let nextId = 0;
 let startGate: Promise<void> | null = null;
 let logGate: Promise<void> | null = null;
@@ -131,7 +143,7 @@ const state = {
   schema: {
     commands: [{
       name: "generate",
-      flags: [{ name: "max-tokens", default: 60 }],
+      flags: [{ name: "max-tokens", default: 60 }, { name: "idle-seconds", default: 300 }],
     }],
   },
   runs: new Map<string, { id: string; status: string }>(),
@@ -149,19 +161,29 @@ const rpc = {
       sent.push({ kind: "job", command, argv, id });
       return { id };
     },
-    startChatJob: async (input: {
+    sendChatTurn: async (input: {
       model: string;
       messages: ChatMessage[];
-      maxTokens?: string;
+      maxTokens?: number;
     }) => {
       await gate();
-      const id = `job-${++nextId}`;
-      sent.push({ kind: "chat", ...input, id });
-      return { id };
+      // The runner's rule: the model's session while it runs, else a new one.
+      const open = sessions.get(input.model);
+      const running = open &&
+        ["queued", "running", undefined].includes(state.runs.get(open.id)?.status);
+      const session = running ? open : { id: `job-${++nextId}`, turns: 0 };
+      session.turns++;
+      sessions.set(input.model, session);
+      sent.push({ kind: "chat", ...input, id: session.id, turn: session.turns });
+      return { id: session.id, turn: session.turns };
+    },
+    endChat: async ({ model }: { model: string }) => {
+      endedChats.push(model);
+      return { ok: true };
     },
     getRunLog: async ({ id }: { id: string }) => {
       if (logGate) await logGate;
-      return { lines: [{ stream: "out" as const, text: outputs.get(id) ?? "reply" }] };
+      return { lines: (logs.get(id) ?? []).map((text) => ({ stream: "out" as const, text })) };
     },
     runQuick: async () => ({
       code: 0,
@@ -218,14 +240,25 @@ async function submit(v: View, text: string): Promise<void> {
   await v.form.onsubmit?.({ preventDefault() {} });
 }
 
-async function finish(id: string, status: string, output = "reply"): Promise<void> {
+const tick = async () => {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+/** The session prints a turn's stdout line, and its job update reaches the page. */
+async function reply(id: string, line: object, status = "running"): Promise<void> {
+  logs.set(id, [...(logs.get(id) ?? []), JSON.stringify(line)]);
+  await update(id, status);
+}
+
+async function update(id: string, status: string): Promise<void> {
   const job = { id, status };
   state.runs.set(id, job);
-  outputs.set(id, output);
   jobListener?.(job);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await tick();
 }
+
+const lastChat = () => sent.at(-1) as Extract<Sent, { kind: "chat" }>;
 
 function sentMessages(): ChatMessage[] | undefined {
   const last = sent.at(-1);
@@ -278,8 +311,19 @@ try {
 
   const history = view("history-model");
   await submit(history, "first");
-  const firstId = sent.at(-1)!.id;
-  await finish(firstId, "succeeded", "first reply");
+  const session = lastChat().id;
+  check("the first turn starts a session, as its turn 1", lastChat().turn === 1);
+  check(
+    "while the model loads, the turn says so",
+    all(history.container).some((n) => n.textContent === "Loading the model and writing…"),
+  );
+  await update(session, "running");
+  check(
+    "a session still running without the turn's line leaves the turn pending",
+    sentMessages()?.length === 1 &&
+      all(history.container).some((n) => n.className === "turn-output pending"),
+  );
+  await reply(session, { turn: 1, reply: "first reply" });
   await submit(history, "second");
   const expectedSecond = [
     { role: "user", content: "first" },
@@ -291,49 +335,91 @@ try {
     JSON.stringify(sentMessages()) === JSON.stringify(expectedSecond),
     JSON.stringify(sentMessages()),
   );
-  const secondId = sent.at(-1)!.id;
-  await finish(secondId, "succeeded", "second reply");
-  await finish(secondId, "succeeded", "second reply");
+  check(
+    "to the same session, as its turn 2, which says it is writing",
+    lastChat().id === session && lastChat().turn === 2 &&
+      all(history.container).some((n) => n.textContent === "Writing…"),
+    `${lastChat().id} turn ${lastChat().turn}`,
+  );
+  await reply(session, { turn: 2, reply: "second reply" });
+  await update(session, "running");
   await submit(history, "third");
   const expectedThird = [...expectedSecond, { role: "assistant", content: "second reply" }, {
     role: "user",
     content: "third",
   }];
   check(
-    "a completed reply is appended exactly once",
+    "a completed reply is appended exactly once, and turn 1's line is not read as turn 2's",
     JSON.stringify(sentMessages()) === JSON.stringify(expectedThird),
     JSON.stringify(sentMessages()),
   );
-  const thirdId = sent.at(-1)!.id;
-  await finish(thirdId, "failed");
+  await reply(session, { turn: 3, error: "turn-3.json: --messages must end with a user message" });
+  check(
+    "a turn the session could not read shows its error",
+    all(history.container).some((n) =>
+      n.className === "turn-error" && n.textContent.includes("could not read this turn")
+    ),
+  );
   await submit(history, "fourth");
-  const expectedFourth = [...expectedSecond, { role: "assistant", content: "second reply" }, {
+  await update(session, "failed");
+  await submit(history, "fifth");
+  const expectedFifth = [...expectedSecond, { role: "assistant", content: "second reply" }, {
     role: "user",
-    content: "fourth",
+    content: "fifth",
   }];
   check(
-    "a failed turn is not appended to history",
-    JSON.stringify(sentMessages()) === JSON.stringify(expectedFourth),
-    JSON.stringify(sentMessages()),
+    "failed turns are not appended to history, and after a failed session a new one starts",
+    JSON.stringify(sentMessages()) === JSON.stringify(expectedFifth) && lastChat().id !== session &&
+      lastChat().turn === 1,
+    `${JSON.stringify(sentMessages())} ${lastChat().id}`,
+  );
+
+  // The session ended on its own (idle, or another GPU job) just as a turn
+  // arrived, so it never read it: the page sends the turn once more.
+  const late = lastChat();
+  await update(late.id, "succeeded");
+  check(
+    "a turn its session ended without answering is sent again, to a new session",
+    lastChat().id !== late.id && lastChat().turn === 1 &&
+      JSON.stringify(lastChat().messages) === JSON.stringify(late.messages),
+    `${late.id} -> ${lastChat().id}`,
+  );
+  const again = lastChat();
+  await update(again.id, "succeeded");
+  check(
+    "once only: a second session that ends without it is an error",
+    lastChat() === again &&
+      all(history.container).some((n) => n.textContent.includes("ended before it answered")),
   );
   history.dispose();
+  await tick();
+  check("leaving the page ends the model's session", endedChats.at(-1) === "history-model");
 
-  // A second update for the same finished job can arrive while the first one is
+  // A page that renders again disposes and renders in one go: its session goes on.
+  const before = endedChats.length;
+  const first = view("rerender-model");
+  first.dispose();
+  const second = view("rerender-model");
+  await tick();
+  check("a page that renders again keeps the session", endedChats.length === before);
+  second.dispose();
+  await tick();
+
+  // A second update for the same reply can arrive while the first one is
   // still reading the run log; only one of them may append the reply.
   const concurrent = view("concurrent-model");
   await submit(concurrent, "ping");
-  const pingId = sent.at(-1)!.id;
+  const pingId = lastChat().id;
   let releaseLog!: () => void;
   logGate = new Promise<void>((resolve) => (releaseLog = resolve));
-  const pingJob = { id: pingId, status: "succeeded" };
+  logs.set(pingId, [JSON.stringify({ turn: 1, reply: "pong" })]);
+  const pingJob = { id: pingId, status: "running" };
   state.runs.set(pingId, pingJob);
-  outputs.set(pingId, "pong");
   jobListener?.(pingJob);
   jobListener?.(pingJob);
   releaseLog();
   logGate = null;
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await tick();
   await submit(concurrent, "again");
   const expectedAgain = [
     { role: "user", content: "ping" },
@@ -410,25 +496,48 @@ try {
     { role: "assistant", content: "earlier reply" },
     { role: "user", content: "what did I say?" },
   ];
-  await largeRunner.startChat("m.gguf", largeMessages, "80");
+  const t1 = await largeRunner.chatTurn(modelPath, largeMessages, 80);
   const largeArgv = largeSpawn[0].argv;
-  const largePath = largeArgv[largeArgv.indexOf("--messages") + 1];
+  const sessionDir = largeArgv[largeArgv.indexOf("--session") + 1];
+  const turnFile = (n: number) =>
+    JSON.parse(fs.readFileSync(path.join(sessionDir, `turn-${n}.json`), "utf8"));
   check(
-    "the large job uses a conversation file instead of a large argv value",
-    largeArgv.every((arg) => arg.length < 10_000) && fs.existsSync(largePath),
+    "a model's first turn starts one session job in its run folder, with no conversation in argv",
+    t1.turn === 1 && largeArgv.includes("--chat") && !largeArgv.includes("--messages") &&
+      sessionDir === largeSpawn[0].opts.cwd && largeArgv.every((arg) => arg.length < 10_000),
     largeArgv.join(" ").slice(0, 300),
   );
   check(
-    "the large job's file preserves every turn",
-    JSON.stringify(JSON.parse(fs.readFileSync(largePath, "utf8"))) ===
-      JSON.stringify(largeMessages),
+    "its turn file holds every turn and the turn's max tokens",
+    JSON.stringify(turnFile(1)) === JSON.stringify({ messages: largeMessages, maxTokens: 80 }),
   );
+  const t2 = await largeRunner.chatTurn(modelPath, largeMessages.slice(0, 1));
   check(
-    "the chat job keeps its generation flags",
-    largeArgv.includes("--chat") && largeArgv.includes("--completion-only") &&
-      largeArgv.includes("--max-tokens") &&
-      largeArgv[largeArgv.indexOf("--max-tokens") + 1] === "80",
+    "the next turn goes to the same job as turn-2.json, and starts nothing",
+    t2.id === t1.id && t2.turn === 2 && largeSpawn.length === 1 &&
+      JSON.stringify(turnFile(2)) === JSON.stringify({ messages: largeMessages.slice(0, 1) }),
   );
+  const stopFile = largeSpawn[0].opts.env.GGUF_TRAINER_STOP_FILE!;
+  await largeRunner.start("eval-loss", ["--model", modelPath, "--data", modelPath]);
+  check(
+    "another GPU job asks the session to end through its stop file",
+    fs.existsSync(stopFile) && path.dirname(stopFile) === sessionDir,
+    stopFile,
+  );
+  const t3 = await largeRunner.chatTurn(modelPath, largeMessages);
+  check(
+    "a turn after that goes to a new session, queued behind the GPU job",
+    t3.id !== t1.id && t3.turn === 1 &&
+      largeRunner.list().find((j) => j.id === t3.id)?.status === "queued",
+  );
+  const otherSpawn: Spawned[] = [];
+  const otherRunner = makeRunner(workspace, path.join(tmp, "other-runs"), otherSpawn);
+  const a = await otherRunner.chatTurn(modelPath, largeMessages);
+  const aStop = otherSpawn[0].opts.env.GGUF_TRAINER_STOP_FILE!;
+  otherRunner.endChat(modelPath);
+  check("leaving the Chat page ends the model's session the same way", fs.existsSync(aStop));
+  const b = await otherRunner.chatTurn(modelPath, largeMessages);
+  check("and the next visit starts a new one", b.id !== a.id && b.turn === 1);
 } finally {
   for (const runner of runners) runner.shutdown();
   fs.rmSync(tmp, { recursive: true, force: true });

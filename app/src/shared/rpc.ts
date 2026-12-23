@@ -40,11 +40,17 @@ export type AppRPC = {
       pickPath: { params: { kind: PathKind; current: string }; response: { path: string | null } };
       startJob: { params: { command: string; argv: string[] }; response: { id: string } };
       runAgainPlan: { params: { id: string }; response: RunAgainPlan };
-      /** Start a chat turn with the conversation written to a run input file. */
-      startChatJob: {
-        params: { model: string; messages: ChatMessage[]; maxTokens?: string };
-        response: { id: string };
+      /**
+       * Send a chat turn, with the whole conversation, to the model's session
+       * job, which starts when the model has none. The reply is that job's
+       * stdout line for `turn`.
+       */
+      sendChatTurn: {
+        params: { model: string; messages: ChatMessage[]; maxTokens?: number };
+        response: { id: string; turn: number };
       };
+      /** End the model's chat session: the Chat page closed. */
+      endChat: { params: { model: string }; response: { ok: boolean } };
       cancelJob: { params: { id: string }; response: { ok: boolean } };
       listRuns: { params: {}; response: JobState[] };
       /** The tail of a run's log, and how many lines the log had in total. */
