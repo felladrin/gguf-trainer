@@ -24,7 +24,7 @@
 //                                what keeps the chat endpoint from collapsing into
 //                                roleplay-only after the fine-tune
 //
-//   bun tests/rp-chats.ts   the pure row-building logic, nothing downloaded
+//   bun tests/rp-chats.ts   the row-building logic, and the Hub reads against a fake fetch
 
 import process from "node:process";
 import { fetchParquetUrls } from "../src/data/hf.ts";

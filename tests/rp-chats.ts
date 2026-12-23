@@ -1,6 +1,7 @@
 // Standalone assert check for the dual-format corpus builder: the two arms a
-// PIPPA row can become, and the identity scrubbing. Nothing is downloaded;
-// importing the module must not run main.
+// PIPPA row can become, the identity scrubbing, and the Hub reads against a fake
+// fetch (which files, in which order, and that a source that cannot be read stops
+// the build). Nothing is downloaded; importing the module must not run main.
 //
 // Run:  bun tests/rp-chats.ts
 import * as fs from "node:fs";
@@ -188,12 +189,14 @@ ok(usefulExamples("Personality: brave, tall, quiet", "Iris") === "", "a W++ dump
 
 const OPUS = "Gryphe/Opus-WritingPrompts";
 const asked: string[] = [];
-function fakeHub(fileStatus: number): void {
+// `listing`: what the Datasets Server answers for a dataset not read by file.
+function fakeHub(fileStatus: number, listing: "refused" | "empty" = "refused"): void {
   asked.length = 0;
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = input instanceof Request ? input.url : String(input);
     asked.push(url);
     if (url.includes("datasets-server")) {
+      if (listing === "empty") return Response.json({ parquet_files: [] });
       return new Response('{"error":"The dataset viewer is disabled."}', {
         status: 501,
         statusText: "Not Implemented",
@@ -244,8 +247,18 @@ try {
     `a file that does not download must stop the source: ${err?.message}`,
   );
 
-  // The whole build, from a PIPPA cache of four rows: the first Hub source fails,
-  // so the build must fail and write nothing.
+  // A Parquet listing with no default/train files, as after a source renames its
+  // config, would otherwise be a source of zero rows.
+  fakeHub(200, "empty");
+  const none = await fromHub("kalomaze/Opus_Instruct_3k", 3).then(() => null, (e: Error) => e);
+  ok(
+    none?.message.includes("no train files") === true,
+    `a listing with no train files must stop the source: ${none?.message}`,
+  );
+
+  // The whole build, from a PIPPA cache of four rows: a Hub source that cannot be
+  // read (the first one's files answer 404, or the second one's listing is empty)
+  // must fail the build and write nothing.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-chats-"));
   const cwd = process.cwd();
   const argv = process.argv;
@@ -258,10 +271,15 @@ try {
     process.chdir(dir);
     process.argv = [argv[0], "build-rp-chats.ts", "--out", "rpx", "--pippa-chat", "1"];
     process.argv.push("--pippa-transcript", "1");
-    fakeHub(404);
-    const built = await main().then(() => null, (e: Error) => e);
-    ok(built !== null, "a Hub source that cannot be read must fail the build, not be skipped");
-    ok(!fs.existsSync("rpx.jsonl"), "a failed build must write no corpus");
+    for (const [status, listing] of [[404, "refused"], [200, "empty"]] as const) {
+      fakeHub(status, listing);
+      const built = await main().then(() => null, (e: Error) => e);
+      ok(
+        built !== null,
+        `a Hub source that cannot be read must fail the build, not be skipped (${listing})`,
+      );
+      ok(!fs.existsSync("rpx.jsonl"), `a failed build must write no corpus (${listing})`);
+    }
   } finally {
     process.chdir(cwd);
     process.argv = argv;
