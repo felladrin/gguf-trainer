@@ -186,6 +186,33 @@ try {
   same(hj, wantTrain, "--json, the train part");
   same(hj.holdout, wantHeld, "--json, the held-out part");
 
+  // 2b. The same documents as two --text parts, the cut in the second: each
+  // document's end in the stream carries the earlier parts' tokens, and the
+  // halves' document ranges come from those ends.
+  const p1 = join(dir, "p1.txt"), p2 = join(dir, "p2.txt");
+  await writeFile(p1, splitDocs.slice(0, 16).join("<|endoftext|>"));
+  await writeFile(p2, splitDocs.slice(16).join("<|endoftext|>"));
+  const s2 = join(dir, "s2");
+  const h2 = await run([
+    "tokenize",
+    "--text",
+    `${p1},${p2}`,
+    "--out",
+    s2,
+    "--tokenizer",
+    basePath,
+    "--holdout",
+    "10",
+  ]);
+  ok(h2.code === 0, `tokenize --holdout on two parts failed: ${h2.err}`);
+  ok(
+    readFileSync(`${s2}.tokens`).equals(readFileSync(`${s}.tokens`)) &&
+      readFileSync(`${s2}.holdout.tokens`).equals(readFileSync(`${s}.holdout.tokens`)),
+    "two parts must give the one file's token streams, or the cards below compare nothing",
+  );
+  same(card(`${s2}.tokens`), wantTrain, "the two-part train card");
+  same(card(`${s2}.holdout.tokens`), wantHeld, "the two-part held-out card");
+
   // 3. A document the cut splits counts whole in both halves, so each half's
   // textBytesPerToken is the whole document's bytes over that file's tokens.
   const long = "the cat sat on a mat and a dog ran far ".repeat(40).trim();
