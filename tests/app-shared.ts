@@ -473,6 +473,12 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
       "corpus failed: cannot read the Hub metadata of org/corpus for its data card: " +
       "HF request failed 503 Service Unavailable for https://huggingface.co/api/datasets/org/corpus: ",
     ],
+    // The same prefix; the Datasets Server's 501 for a dataset that ships a loading script.
+    "cannot list the data files of <id> [<config>/<split>]": [
+      "corpus failed: cannot list the data files of org/corpus [default/train]: " +
+      "HF request failed 501 Not Implemented for https://datasets-server.huggingface.co/parquet?dataset=org%2Fcorpus: " +
+      '{"error":"Cannot get the config names for the dataset."}',
+    ],
     "no sibling tokenizer <prefix>.tokenizer.json": [
       "no sibling tokenizer data/c.tokenizer.json for data/c.tokens (run `tokenize` first)",
     ],
