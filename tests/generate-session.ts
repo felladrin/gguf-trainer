@@ -215,7 +215,7 @@ try {
       "with no turn, the session ends after --idle-seconds, exit 0, and makes its folder",
       idleCode === 0 && idleErr.includes("no turn for 1 s: the session ends") &&
         s2.lines.length === 0 &&
-        fs.existsSync(idle),
+        fs.existsSync(idle) && Date.now() - t0 < 8000,
       `exit ${idleCode} after ${Date.now() - t0} ms; ${idleErr.trim().split("\n").at(-1)}`,
     );
   }

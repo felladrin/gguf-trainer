@@ -93,7 +93,12 @@ interface Spawned {
 }
 
 const runners: JobRunner[] = [];
-function makeRunner(workspace: string, runsDir: string, spawned: Spawned[]): JobRunner {
+function makeRunner(
+  workspace: string,
+  runsDir: string,
+  spawned: Spawned[],
+  alive = false,
+): JobRunner {
   const runner = new JobRunner({
     runsDir,
     cli: "cli.ts",
@@ -108,7 +113,7 @@ function makeRunner(workspace: string, runsDir: string, spawned: Spawned[]): Job
       return child;
     },
     kill: () => {},
-    alive: () => false,
+    alive: () => alive,
     groupAlive: () => false,
     now: () => 0,
     after: () => {},
@@ -538,6 +543,19 @@ try {
   check("leaving the Chat page ends the model's session the same way", fs.existsSync(aStop));
   const b = await otherRunner.chatTurn(modelPath, largeMessages);
   check("and the next visit starts a new one", b.id !== a.id && b.turn === 1);
+
+  // The app restarts while a session runs: the new window holds no conversation
+  // for it, so the adopted session is asked to end instead of idling on the GPU.
+  const restartRuns = path.join(tmp, "restart-runs");
+  const beforeSpawn: Spawned[] = [];
+  await makeRunner(workspace, restartRuns, beforeSpawn).chatTurn(modelPath, largeMessages);
+  const adoptedStop = beforeSpawn[0].opts.env.GGUF_TRAINER_STOP_FILE!;
+  const existedBefore = fs.existsSync(adoptedStop);
+  makeRunner(workspace, restartRuns, [], true);
+  check(
+    "a session adopted after a restart gets its stop file",
+    !existedBefore && fs.existsSync(adoptedStop),
+  );
 } finally {
   for (const runner of runners) runner.shutdown();
   fs.rmSync(tmp, { recursive: true, force: true });
