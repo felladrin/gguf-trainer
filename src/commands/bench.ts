@@ -423,6 +423,13 @@ async function runShapes(v: Values) {
   const json = v.bool("json");
   const probe = await requireGPU("bench");
   const device = probe.adapterName;
+  // As a run manifest records it, so a dry run given this report can match finished
+  // runs on the same adapter without opening one (src/train/preflight.ts).
+  const adapter = {
+    description: probe.adapterName,
+    vendor: probe.caps.vendor,
+    architecture: probe.caps.architecture,
+  };
   const limits = {
     maxStorageBufferBindingSize: probe.caps.maxStorageBufferBindingSize,
     maxBufferSize: probe.caps.maxBufferSize,
@@ -483,7 +490,7 @@ async function runShapes(v: Values) {
   }
   if (json) {
     console.log(
-      JSON.stringify({ device, limits, memoryBytes, steps: SHAPE_STEPS, rows }, null, 2),
+      JSON.stringify({ device, adapter, limits, memoryBytes, steps: SHAPE_STEPS, rows }, null, 2),
     );
   }
 }

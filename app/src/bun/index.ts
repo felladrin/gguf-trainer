@@ -15,6 +15,14 @@ import { scanModels } from "./models.ts";
 import { readNotes, writeNotes } from "./notes.ts";
 import { listPresets, savePreset } from "./presets.ts";
 import { runAgainPlan } from "./run-again.ts";
+import {
+  dryRun,
+  latestOnly,
+  PREFLIGHT_COMMANDS,
+  preflightArgs,
+  rateManifests,
+  reportFile,
+} from "./preflight.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
 const selftest = selftestSetup(Bun.env.GGUF_TRAINER_APP_SELFTEST);
@@ -79,6 +87,33 @@ async function info(): Promise<AppInfo> {
     selftest: selftest !== null,
   };
 }
+
+/** A CLI process in the workspace that is not recorded as a job. */
+async function spawnQuick(args: string[]) {
+  return Bun.spawn([process.execPath, "--no-install", cli, ...args], {
+    cwd: existsSync(workspace) ? workspace : userData,
+    env: await env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+}
+
+/** A CLI run in the workspace that is not recorded as a job. */
+async function quick(
+  args: string[],
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const proc = await spawnQuick(args);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { code, stdout, stderr };
+}
+
+// Under the window's 60 s request limit (app/src/mainview/app.ts), so the window
+// gets the reason instead of a timeout.
+const runDry = latestOnly(spawnQuick, 55_000);
 
 /** The self-test driver was sent to the window (see selftestReady). */
 let selftestStarted = false;
@@ -156,18 +191,27 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         if (!cmd) throw new Error(`unknown command "${args[0]}"`);
         // A query that needs the GPU would skip the one-GPU-job queue.
         if (cmd.gpu) throw new Error(`${cmd.name} needs the GPU, so it runs as a job`);
-        const proc = Bun.spawn([process.execPath, "--no-install", cli, ...args], {
+        return await quick(args);
+      },
+      // Not a job: a dry run trains nothing, and with this machine's report it opens
+      // no GPU adapter (src/train/preflight.ts), so it does not wait behind a run.
+      preflight: async ({ command, argv }) => {
+        const cmd = (await schema).commands.find((c) => c.name === command);
+        if (!cmd || !PREFLIGHT_COMMANDS.includes(command)) {
+          throw new Error(`a dry run is for ${PREFLIGHT_COMMANDS.join(" and ")}, not ${command}`);
+        }
+        const runs = (await runner).list();
+        const ops = { isAbsolute, join, exists: existsSync, dirname, basename };
+        const where = {
+          workspace,
           cwd: existsSync(workspace) ? workspace : userData,
-          env: await env,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [stdout, stderr, code] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        return { code, stdout, stderr };
+          manifests: rateManifests(runs, ops),
+        };
+        return await dryRun(
+          (report) => preflightArgs(cmd, argv, { ...where, report }, ops),
+          reportFile(runs, runsDir, ops),
+          runDry,
+        );
       },
       listModels: async () => ({ workspace, ...(await scanModels(workspace)) }),
       readNotes: ({ project }) => ({ text: readNotes(workspace, project) }),
