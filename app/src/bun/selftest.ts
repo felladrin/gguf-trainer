@@ -21,6 +21,8 @@ export interface Selftest {
   workspace: string;
   /** The small .txt the scratch guide trains on, written into the workspace. */
   corpus: string;
+  /** Three words: too few for one training window, so a guide's Train step fails on it. */
+  tinyCorpus: string;
 }
 
 /** The self-test's folders and its corpus, or null when the app runs normally. */
@@ -43,8 +45,10 @@ export function selftestSetup(results: string | undefined): Selftest | null {
     corpus,
     Array.from({ length: 60_000 }, () => words[Math.floor(next() * words.length)]).join(" "),
   );
+  const tinyCorpus = join(workspace, "selftest-tiny.txt");
+  writeFileSync(tinyCorpus, "the cat sat");
   writeFileSync(results, "");
-  return { results, userData, workspace, corpus };
+  return { results, userData, workspace, corpus, tinyCorpus };
 }
 
 /** Append one record to the results file. */
@@ -64,6 +68,7 @@ export function driverSource(cfg: DriverConfig): string {
 
 export interface DriverConfig {
   corpus: string;
+  tinyCorpus: string;
   /** Every command `help --json` lists, for the all-commands check. */
   commands: string[];
 }
@@ -385,6 +390,119 @@ async function driver(cfg: DriverConfig): Promise<void> {
           }`,
       };
     }],
+
+    [
+      "h",
+      "The run page's section bar jumps and stays in view; a failed guide step opens at its Log",
+      async () => {
+        const bar = () => main().querySelector(".section-bar");
+        const barLabels = () => [...(bar()?.querySelectorAll("button") ?? [])].map(text).join(",");
+        const top = (e: Element | null) => Math.round(e?.getBoundingClientRect().top ?? NaN);
+        /** How far a section's top sits below the bar's bottom edge, in px. */
+        const belowBar = (id: string) =>
+          top(document.getElementById(id)) - Math.round(bar()!.getBoundingClientRect().bottom);
+        const jumpTo = async (label: string, id: string) => {
+          await click(`${label} in the bar`, () => buttonNamed(label, bar() ?? main()));
+          // Smooth scrolling: settled when the section has not moved for three ticks.
+          let last = NaN;
+          let still = 0;
+          return await until(`the ${label} section to settle`, () => {
+            const b = belowBar(id);
+            still = b === last ? still + 1 : 0;
+            last = b;
+            return still >= 3 ? { below: b, scrollTop: Math.round(main().scrollTop) } : null;
+          }, 10_000);
+        };
+        // Step d's run: the oldest pretrain, trained to the end, with checkpoints.
+        await click(
+          "the trained pretrain run",
+          () =>
+            ([...document.querySelectorAll("#runs .nav-item")] as HTMLElement[])
+              .filter((b) => text(b).startsWith("pretrain")).at(-1),
+        );
+        const trained = await until(
+          "the bar to list the trained run's sections",
+          () => barLabels() === "Overview,Loss,Checkpoints,Log" && barLabels(),
+          10_000,
+        ).catch(() => barLabels());
+        const ckpts = await jumpTo("Checkpoints", "run-checkpoints");
+        const logged = await jumpTo("Log", "run-log");
+        const sticky = top(bar()) - top(main());
+        const overview = await jumpTo("Overview", "run-overview");
+
+        await click("Home", () => buttonNamed("Home", document.getElementById("top-nav")!));
+        await click(
+          "the scratch guide card",
+          () =>
+            [...main().querySelectorAll(".card")].find((c) =>
+              text(c.querySelector(".card-title")) === "Train a new model from scratch"
+            ),
+        );
+        fill(
+          await until(
+            "the project name",
+            () => document.getElementById("project"),
+          ) as HTMLInputElement,
+          "fails",
+        );
+        await click("Start", () => buttonNamed("Start", main()));
+        await click("Use my own .txt file", () => document.getElementById("mode-alt"));
+        fill(
+          await until(
+            "the .txt field",
+            () =>
+              [...main().querySelectorAll(".field")]
+                .find((f) => text(f.querySelector("label")).startsWith("Text file"))
+                ?.querySelector("input"),
+          ),
+          cfg.tinyCorpus,
+        );
+        await click("Run this step (text)", () => buttonNamed("Run this step", main()));
+        await stepDone("text", "2.", 60_000);
+        await click("the Tiny size", () => document.getElementById("size-tiny"));
+        await click("Continue", () => buttonNamed("Continue", main()));
+        await until("the train step", () => panelTitle() === "3. Train");
+        await click("Run this step (train)", () => buttonNamed("Run this step", main()));
+        const failed = await until(
+          "the train step to fail",
+          () => /failed/.test(text(main().querySelector(".run-box .badge"))),
+          300_000,
+        ).catch(() => false);
+        await click("Open the run", () => buttonNamed("Open the run", main()));
+        await until(
+          "the failed run view",
+          () => heading() === "pretrain" && status().startsWith("failed"),
+        );
+        const scrolls = main().scrollHeight > main().clientHeight;
+        // In view: the Log heading at or below the bar, and the box and the log's start above
+        // the window's bottom. A page too short to scroll shows it without moving.
+        const landed = await until("the page to open at its Log", () => {
+          const b = belowBar("run-log");
+          const bottom = Math.round(main().getBoundingClientRect().bottom);
+          const inView = b >= 0 && top(document.querySelector("#run-log .log")) + 40 <= bottom;
+          return inView && (!scrolls || main().scrollTop > 0)
+            ? { below: b, scrollTop: Math.round(main().scrollTop) }
+            : null;
+        }, 10_000).catch(() => null);
+        const failedBar = barLabels();
+        return {
+          pass: trained === "Overview,Loss,Checkpoints,Log" && ckpts.below >= 0 &&
+            ckpts.below <= 24 && ckpts.scrollTop > 0 && logged.below >= 0 && sticky === 0 &&
+            overview.scrollTop === 0 && failed && landed !== null && failedBar === "Overview,Log",
+          evidence: `trained run's bar: ${trained}; Checkpoints lands ${ckpts.below}px below the ` +
+            `bar (scrollTop ${ckpts.scrollTop}); Log ${logged.below}px below it (scrollTop ` +
+            `${logged.scrollTop}), the bar ${sticky}px from the top of the page area; Overview ` +
+            `back to scrollTop ${overview.scrollTop}. The guide's Train step on 3 words ` +
+            `${failed ? "failed" : "did not fail"}; its run opened ${
+              landed
+                ? `with the Log ${landed.below}px below the bar (scrollTop ${landed.scrollTop}, page ${
+                  scrolls ? "scrolls" : "too short to scroll"
+                })`
+                : "without the Log in view"
+            }; its bar: ${failedBar}`,
+        };
+      },
+    ],
   ];
 
   for (const [id, name, run] of steps) {
