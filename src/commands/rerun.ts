@@ -4,8 +4,10 @@
 // The manifest stores paths relative to the run's tree root, so the same data
 // laid out the same way under --root re-runs the same configuration. A manifest
 // may come from someone else, so nothing runs that reads or writes outside the
-// root: see checkContained. Bit-exactness is not claimed: the seeds are the
-// same, but kernels and data order may differ.
+// root: see checkContained. A pretrain or finetune re-run on the same machine and
+// adapter is bit-exact, also when the original was stopped and resumed
+// (tests/eval-every.ts, tests/resume-bit-exact.ts). Elsewhere, and for the other
+// commands, only the configuration is the same: adapters can round differently.
 
 import { dirname, resolve } from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -126,8 +128,10 @@ not list as a path unless it is a Hugging Face dataset id naming nothing on disk
 the manifest does not list as a path, a value of a code-loading flag other than its
 built-in names (grpo --reward: rerun never loads code a manifest names), and a command
 this CLI lacks. It
-needs a GPU when the recorded command does. The same configuration runs again; bit-exact
-results are not claimed.
+needs a GPU when the recorded command does. The same configuration runs again. For pretrain
+and finetune on the same machine and adapter, the result is bit-exact: the same GGUF and
+.optstate bytes, also when the original was stopped and resumed. On another machine or
+adapter, and for the other commands, that is not claimed: adapters can round differently.
 
 --export writes a copy placed at the export, for example under docs/measurements/, and runs
 nothing. Its tree root moves up to hold the export as well, unless that would name the home

@@ -127,9 +127,10 @@ export interface TrainGpuResidentOpts {
    */
   supervised?: TokenSource;
   /**
-   * Mid-run checkpoint: every `checkpointEvery` steps, sync the device-resident
-   * weights back to the host and call `onCheckpoint` (e.g. to export a GGUF), so
-   * a long run survives interruption. Skipped when either is unset.
+   * Mid-run checkpoint: on every global step (startStep + step) that is a multiple
+   * of `checkpointEvery`, so a resumed run keeps the uninterrupted run's, sync the
+   * device-resident weights back to the host and call `onCheckpoint` (e.g. to export
+   * a GGUF), so a long run survives interruption. Skipped when either is unset.
    *
    * `checkpointEveryMs` is the wall-clock companion; either trigger fires one.
    * A step count only stands in for time, and stops standing in for it the
@@ -147,11 +148,11 @@ export interface TrainGpuResidentOpts {
    */
   onCheckpoint?: (step: number, stopping: boolean) => void | Promise<void>;
   /**
-   * Held-out scoring: every `evalEvery` steps, and on the last step, `onEval`
-   * scores the weights as that step's optimizer update left them, on the device,
-   * before the checkpoint of the same step. Forward only, so the weights,
-   * optimizer state and rng stream are as they were. Not on a stop request's
-   * step, which saves and returns as quickly as it can.
+   * Held-out scoring: on every global step that is a multiple of `evalEvery`, and
+   * on the last step, `onEval` scores the weights as that step's optimizer update
+   * left them, on the device, before the checkpoint of the same step. Forward
+   * only, so the weights, optimizer state and rng stream are as they were. Not on
+   * a stop request's step, which saves and returns as quickly as it can.
    */
   evalEvery?: number;
   onEval?: (step: number) => Promise<void>;
@@ -162,6 +163,8 @@ export interface TrainGpuResidentOpts {
    * undone. This is how a stop request (SIGINT) ends a run on a resumable pair.
    * Not acted on at the last step, where nothing is left undone: the loop ends
    * as it would have, and what follows a run's end (the final export) still runs.
+   * Nor at global step 0, whose checkpoint `--start-step 0` could not continue (it
+   * starts a new schedule): the request is acted on at step 1.
    */
   shouldStop?: () => boolean;
   /**
@@ -321,26 +324,31 @@ export async function trainLMGpuResident(
       }
       opts.onStepTime?.(t1 - t0, performance.now() - t1, readback);
 
-      const stop = step < opts.steps - 1 && (opts.shouldStop?.() ?? false);
+      // The cadences below count the run's global step, so a resumed run logs, scores and
+      // checkpoints at the steps the uninterrupted run does. Its first step is logged too.
+      const global = (opts.startStep ?? 0) + step;
+      // Never at global step 0: a checkpoint after it could not be continued, since
+      // --start-step 0 starts a new schedule. A request there is acted on at step 1.
+      const stop = step < opts.steps - 1 && global > 0 && (opts.shouldStop?.() ?? false);
       let lossSum = 0;
       for (const l of losses) lossSum += l.data[0];
       const avg = lossSum / opts.batchPerStep;
-      if (step % logEvery === 0 || step === opts.steps - 1 || stop) {
+      if (global % logEvery === 0 || step === 0 || step === opts.steps - 1 || stop) {
         history.push({ step, loss: avg });
         if (opts.onLog) opts.onLog(step, avg, { auxGradNorm: await opt.auxGradNorm() });
       }
 
       if (
         opts.onEval && opts.evalEvery && !stop &&
-        ((step > 0 && step % opts.evalEvery === 0) || step === opts.steps - 1)
+        ((global > 0 && global % opts.evalEvery === 0) || step === opts.steps - 1)
       ) {
         await opts.onEval(step);
       }
 
-      const dueByStep = !!opts.checkpointEvery && step % opts.checkpointEvery === 0;
+      const dueByStep = !!opts.checkpointEvery && global % opts.checkpointEvery === 0;
       const dueByTime = !!opts.checkpointEveryMs &&
         performance.now() - lastCheckpointAt >= opts.checkpointEveryMs;
-      if (opts.onCheckpoint && (stop || (step > 0 && (dueByStep || dueByTime)))) {
+      if (opts.onCheckpoint && (stop || (global > 0 && (dueByStep || dueByTime)))) {
         await opt.syncWeightsToHost(); // pull device-resident weights before export
         await opts.onCheckpoint(step, stop);
         lastCheckpointAt = performance.now();

@@ -319,9 +319,16 @@ async function stopCases(ch: Channel) {
     "--lora-rank",
     "4",
   ]);
-  await c.waitFor(isStep, "the first LoRA step line");
+  const firstLora = parseStepLine(await c.waitFor(isStep, "the first LoRA step line"));
   ch.first(c);
   const rc = await c.done;
+  // No sidecar, so a cold optimizer, but the windows and the schedule still go on
+  // from the step after the one the checkpoint holds, as the step line shows.
+  check(
+    firstLora?.step === resumeStep + 1,
+    "its first step is the one after the checkpoint's",
+    `step ${firstLora?.step}, checkpoint ${resumeStep}`,
+  );
   const lc = c.lines.map(parseCkptLine).filter((x) => x !== null).at(-1);
   check(rc.code === 2, "exits 2", `code ${rc.code}`);
   check(lc !== undefined && lc.optstateMB === null, "prints a checkpoint line with no sidecar");

@@ -185,6 +185,11 @@ try {
       "the final model is byte-identical",
       Buffer.compare(fs.readFileSync(a), fs.readFileSync(b)) === 0,
     );
+    check(
+      "and so is its .optstate sidecar",
+      fs.existsSync(`${a}.optstate`) &&
+        Buffer.compare(fs.readFileSync(`${a}.optstate`), fs.readFileSync(`${b}.optstate`)) === 0,
+    );
     check("and prints no score", evals(runB.out).length === 0);
 
     console.log("=== the held-out split, when the run has one ===");

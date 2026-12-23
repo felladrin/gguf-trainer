@@ -25,6 +25,7 @@ import {
   formatF32,
   readRunRecord,
   RUN_KEYS,
+  runFinished,
   type RunRecord,
   useColdOptimizer,
   writeRunRecord,
@@ -167,8 +168,10 @@ try {
   fs.writeFileSync(path.join(dir, "current.tokenizer.json"), JSON.stringify(otherData));
   const tokenizerRecord: RunRecord = {
     ...RECORD,
+    // Step 1 of 3 leaves step 2 to continue: a checkpoint after the last step would
+    // be refused as finished before the tokenizer is compared.
     step: 1,
-    steps: 2,
+    steps: 3,
     batch: 2,
     seqLen: 4,
     data: "current.tokens",
@@ -411,6 +414,39 @@ try {
         explicit.lines.some((l) => l.includes("steps 5000")),
       explicit.kind === "new" ? explicit.lines.join(" | ") : explicit.kind,
     );
+
+    // A checkpoint written after the last step (step 4999 of 5000) holds every step,
+    // as the final export (step 5000) does: nothing is left to continue.
+    const lastCkpt: RunRecord = { ...RECORD, step: 4999 };
+    const last = {
+      file: "unfinished.gguf",
+      mode: "pretrain" as const,
+      record: lastCkpt,
+      startStepGiven: true,
+      startStep: 4999,
+      steps: 5000,
+      lr: 0.01,
+      auxLr: 0.003,
+    };
+    check(
+      "a checkpoint after the last step is finished, as the final export is",
+      runFinished(lastCkpt) && runFinished(finished) && !runFinished({ ...RECORD, step: 4998 }),
+    );
+    const lastNew = decideRunVerdict({ ...last, startStepGiven: false, startStep: 0 });
+    check(
+      "so without --start-step it starts a new run, not a refusal naming its step",
+      lastNew.kind === "new",
+      lastNew.kind === "refuse" ? lastNew.message : lastNew.kind,
+    );
+    const lastCont = decideRunVerdict(last);
+    check(
+      "and --start-step 4999 is refused, pointing at --start-step 0",
+      lastCont.kind === "refuse" &&
+        lastCont.message ===
+          "--resume unfinished.gguf holds all 5000 steps of its schedule, so there is nothing " +
+            "to continue. Pass --start-step 0 to start a new schedule from these weights.",
+      lastCont.kind === "refuse" ? lastCont.message : lastCont.kind,
+    );
   }
 
   console.log("\n=== case 5: continuation differences warn, never error ===");
@@ -646,6 +682,36 @@ try {
       );
     }
 
+    // A file with no record (an older checkpoint) cannot be read as finished, so the
+    // range check refuses --start-step at its last step: nothing is left to train.
+    const noRecordPath = path.join(dir, "no-record.gguf");
+    fs.writeFileSync(
+      noRecordPath,
+      gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f32" }).build(),
+    );
+    const lastStep = cli(
+      "pretrain",
+      "--data",
+      "missing.tokens",
+      "--out",
+      "last-out.gguf",
+      "--resume",
+      noRecordPath,
+      "--steps",
+      "8",
+      "--start-step",
+      "7",
+    );
+    check(
+      "CLI refuses --start-step at the last step of a file with no record, before the adapter",
+      lastStep.exitCode === 1 &&
+        lastStep.stderr.toString().includes(
+          "--start-step 7 leaves no step to train: the checkpoint after step 7 holds all 8 steps " +
+            "of its schedule. Pass --start-step 0",
+        ) && !lastStep.stdout.toString().includes("Device:"),
+      `code=${lastStep.exitCode} ${lastStep.stderr.toString().trim()}`,
+    );
+
     const warmOverride = cli(
       "finetune",
       "--data",
@@ -703,7 +769,7 @@ try {
       "--batch",
       "2",
       "--steps",
-      "2",
+      "3",
       "--start-step",
       "1",
     );
