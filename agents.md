@@ -46,8 +46,9 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   input. `2` runtime failure: the work started and could not finish. An unknown flag suggests the
   closest real one.
 - **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout. With
-  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `tokenize`,
-  `eval-loss` and `eval-choice` take it, and the last three move their progress text to stderr.
+  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `fetch-model`,
+  `tokenize`, `eval-loss` and `eval-choice` take it, and the last four move their progress text
+  to stderr.
   Parse the document; do not scrape the text.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. Since #147
@@ -233,8 +234,9 @@ The most common task. Take [Minueza-3-95M-Base](https://huggingface.co/Felladrin
 and train it on more data.
 
 ```
-# 1. Get the model, its optimizer state, and its tokenizer
-hf download Felladrin/Minueza-3-95M-Base --local-dir base/
+# 1. Get the model, its optimizer state, and its tokenizer (--list shows the repo's .gguf files)
+bun cli.ts fetch-model --repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf \
+  --out-dir base
 
 # 2. Find the architecture flags the checkpoint needs. If the file records an unfinished
 #    run, inspect also prints the schedule flags that continue it.
@@ -508,6 +510,8 @@ child process, so every invariant in this file applies to what it runs, and its 
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
 Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
 
+The continue and chat guides open on a .gguf of your own, and offer a download from a public Hugging Face model repo instead: "List the repo's .gguf files" runs `fetch-model --list --json` as a quick query that downloads nothing, and the download itself is a `fetch-model --json` job whose `model` path becomes the guide's model.
+
 Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
 Hardware reality). The
 app starts that job once, at first launch (never in the self-test), and it queues behind a running
@@ -710,7 +714,7 @@ src/train/          optimizers (Muon, AdamW), LR schedule, the trainer loop
 src/gguf/           GGUF reader and writer, quantizers
 src/export/         model to GGUF, GGUF back to model
 src/tokenizer/      byte-level BPE
-src/data/           token files, chat templates, HF dataset fetching and parsing
+src/data/           token files, chat templates, HF dataset fetching and parsing, HF model download
 tests/              gradcheck (finite differences), gpu-parity (kernels vs the reference), pure-logic checks
 docs/               design, performance, correctness, evaluation, how to add an architecture
 docs/notes/         point-in-time records of the Minueza-3 run, kept as evidence

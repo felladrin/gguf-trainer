@@ -32,10 +32,10 @@ bun cli.ts demo     # trains a tiny model on the GPU, exports 3 GGUFs, verifies 
 bun cli.ts help     # every command
 ```
 
-To continue training a published model, with [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) to fetch it:
+To continue training a published model:
 
 ```sh
-hf download Felladrin/Minueza-3-95M-Base --local-dir base/
+bun cli.ts fetch-model --repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf --out-dir base
 bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
 bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
   --resume base/Minueza-3-95M-Base.F32.gguf \
