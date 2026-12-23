@@ -908,6 +908,33 @@ details.more > .fields {
   font-weight: 500;
 }
 
+/* Models: a row opens the model page, so all of it is the target. */
+.models .model-row {
+  cursor: pointer;
+}
+
+.models .model-row:hover {
+  background: var(--accent-soft);
+}
+
+.models .step-row td:first-child {
+  padding-left: var(--s4);
+}
+
+.models .link.mono {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.models .nowrap {
+  white-space: nowrap;
+}
+
+.model-error {
+  color: var(--bad);
+  white-space: pre-wrap;
+}
+
 .log {
   height: 340px;
   overflow-y: auto;
