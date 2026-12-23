@@ -1,8 +1,9 @@
 // Run the app's self-test (src/bun/selftest.ts) and print what it found.
 //
 //   bun scripts/selftest.ts dev                 build and run the dev app (electrobun dev)
-//   bun scripts/selftest.ts packaged [APP]      run a built app, by default
-//                                               build/stable-macos-arm64/GGUF Trainer.app
+//   bun scripts/selftest.ts packaged [APP]      run a built app, by default the one
+//                                               in build/stable-* (GGUF Trainer.app on
+//                                               macOS, GGUFTrainer on Linux)
 //
 // The app opens its window, drives it through the real UI and quits itself;
 // this waits for that and prints one line per step. Exit 0 only when every
@@ -12,7 +13,8 @@
 
 import { cpSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { builtApp, launcherIn, stableBuild } from "./check-bundle.ts";
 
 const appDir = resolve(dirname(Bun.main), "..");
 const [mode, appArg] = Bun.argv.slice(2);
@@ -28,14 +30,21 @@ let argv: string[];
 if (mode === "dev") {
   argv = [process.execPath, "run", "dev"];
 } else {
-  const built = resolve(appArg ?? join(appDir, "build/stable-macos-arm64/GGUF Trainer.app"));
-  if (!existsSync(built)) {
-    console.error(`no app at ${built}: build it with bunx electrobun build --env=stable`);
+  let built: string;
+  try {
+    built = resolve(appArg ?? builtApp(stableBuild(join(appDir, "build"))));
+  } catch (e) {
+    console.error((e as Error).message);
+    process.exit(1);
+  }
+  const launcher = launcherIn(built);
+  if (!launcher) {
+    console.error(`no app launcher in ${built}: build it with bunx electrobun build --env=stable`);
     process.exit(1);
   }
   const copy = join(scratch, basename(built));
   cpSync(built, copy, { recursive: true, verbatimSymlinks: true });
-  argv = [join(copy, "Contents/MacOS/launcher")];
+  argv = [join(copy, relative(built, launcher))];
 }
 
 console.log(`self-test (${mode}): ${argv.join(" ")}\nresults: ${results}`);

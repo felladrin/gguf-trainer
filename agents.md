@@ -491,7 +491,7 @@ bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on an
 cd app
 bun install                          # the app's own dev dependencies, Electrobun and its types
 bunx electrobun dev                  # builds the app and opens its window
-bunx electrobun build --env=stable   # the packaged app, in app/build/stable-macos-arm64/
+bunx electrobun build --env=stable   # the packaged app, in app/build/stable-<system>/
 ```
 
 Run `bun install` at the repository root first: the build copies the engine and its runtime packages
@@ -502,7 +502,7 @@ app runs the copy inside its bundle.
 it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
 page and Chat, Cancel and Resume, the run page's section bar and a failed guide step), clicking what
 a person clicks, in a temporary workspace, then quits and prints each step's result. It needs a GPU
-and a display.
+and a display. `packaged` runs the app in `build/stable-*`, or the app at the path passed after it.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
@@ -510,7 +510,9 @@ the run at its Log.
 
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
-recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
+recipes above. It runs one job that needs the GPU at a time. The self-test passes on Linux for the dev app
+and the packaged build (under Xvfb); the Windows build is built in CI, where its bundled engine runs,
+but has not been opened; macOS arm64 was last verified with v2.0.0.
 When a job that ran at least a minute ends, whatever the outcome, the app shows a desktop notification
 (Electrobun's `Utils.showNotification`, which runs `notify-send` on Linux) with the command, the outcome
 and the file name of its `--out`. A failed job's notification adds the meaning of its row in "When
@@ -748,7 +750,7 @@ repo.
   `scripts/run-tests.ts` runs every `.ts` (not `.d.ts`) in `tests/` outside `tests/fixtures/`, in name order,
   each with `--no-install`, and stops at the first that fails: a new test file needs no list
   entry, and a helper that is not a test goes in `src/` or `tests/fixtures/`. `bun run fmt:check` and
-  `bun run lint` must pass too. CI runs all three on Linux, macOS and Windows. Two environment
+  `bun run lint` must pass too. CI runs all three on Linux and Windows. Two environment
   variables change the suite: `GGUF_TRAINER_REQUIRE_GPU=1` turns the GPU suites' no-adapter SKIP
   into a FAIL (and the `grpo` suite's missing-`llama-server` SKIP too, so that mode needs llama.cpp
   installed), and `GGUF_TRAINER_BIG_IO=1` adds the file tests past 4 GiB (`docs/correctness.md`).
