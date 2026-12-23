@@ -500,8 +500,8 @@ app runs the copy inside its bundle.
 
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
 it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
-page and Chat, Cancel and Resume), clicking what a person clicks, in a temporary workspace, then
-quits and prints each step's result. It needs a GPU and a display.
+page and Chat, Cancel and Resume, the Models page), clicking what a person clicks, in a temporary
+workspace, then quits and prints each step's result. It needs a GPU and a display.
 
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
@@ -518,6 +518,11 @@ Its Chat page keeps the conversation per model session and sends the full turn l
 conversation to a run input file and passes its path, so a long session does not exceed argv limits.
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
+
+Its Models page lists every `.gguf` under the workspace folder, newest first, with each
+`--keep-checkpoints` step file under its run's file. It reads each file's architecture, parameter
+count and run-record step with `inspect --json` as a quick query, not a recorded run, and names the
+command from the `<file>.run.json` beside it. A file `inspect` cannot read is listed with its error.
 
 Its Compare evals page reads the `--json` result every finished `eval-loss` and `eval-choice` run
 recorded (`app/src/shared/compare.ts`); it never runs an eval. One row per checkpoint file and step,
