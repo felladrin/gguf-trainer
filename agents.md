@@ -499,8 +499,8 @@ into the app (`app/scripts/stage-engine.ts`). A dev build runs the checkout's `c
 app runs the copy inside its bundle.
 
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
-it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
-page and Chat, Cancel and Resume, the run page's section bar and a failed guide step), clicking what
+it drives its own window through the guides (Check my setup, a tiny model from scratch with its
+dry-run checks and a shape that cannot run, the model page and Chat, Cancel and Resume, the run page's section bar and a failed guide step), clicking what
 a person clicks, in a temporary workspace, then quits and prints each step's result. It needs a GPU
 and a display.
 
@@ -512,6 +512,15 @@ The app adds no engine code path. Every job is `bun --no-install cli.ts <command
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
 Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
+
+Its training steps (scratch Train, continue Train, chat Fine-tune) run the step's argv with
+`--dry-run --json` after each field change, as a quick query that is not recorded as a run, and show
+the checks and the plan beside Run (`app/src/bun/preflight.ts`). The app passes the newest
+successful machine report as `--bench-report`, so the dry run opens no GPU adapter while a run holds
+the GPU, and the manifests of its ended training runs as `--rate-from`. A FAIL turns Run off and
+shows its fix; a WARN is a note. With no report yet, the dry run opens the adapter to read its
+limits, and the plan has the CLI's own no-ETA line. An `--out` folder the run will create is checked
+at its nearest existing parent.
 
 Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
 Hardware reality). The
@@ -580,7 +589,10 @@ finished run in them on the same adapter, with the same architecture, hidden siz
 dim, vocab, parameter count, `--batch`, `--seq-len`, `--loss-chunk`, `--reclaim`, `--recompute`,
 `--lora-rank` and `--grad-rank`, gives the rate, and the plan names its manifest and when it ended.
 Otherwise `--bench-report` gives the rate of its row for this shape, measured at batch 1, and the
-plan says why no run matched. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
+plan says why no run matched. Given `--bench-report`, the dry run opens no GPU adapter: the report's
+`limits` and `memoryBytes` stand in for the adapter's, and its `adapter` (description, vendor and
+architecture, which `bench --suite shapes --json` records) is the one `--rate-from` matches runs
+against. A report from before that field matches no run, and the plan says to measure again. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
 `.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
