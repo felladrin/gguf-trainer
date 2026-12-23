@@ -6,13 +6,14 @@ import type { FormValues } from "../shared/argv.ts";
 import type { JobState } from "../shared/jobs.ts";
 import { completeStep, recipes, type RecipeState } from "../shared/recipes.ts";
 import type { AppInfo, AppRPC, LogLine } from "../shared/rpc.ts";
+import type { RunSection } from "../shared/runs.ts";
 import type { CliSchema } from "../shared/schema.ts";
 
 export type View =
   | { kind: "home" }
   | { kind: "new-recipe"; recipe: string; outputs?: Record<string, string> }
   | { kind: "recipe"; id: string }
-  | { kind: "run"; id: string }
+  | { kind: "run"; id: string; section?: RunSection }
   | { kind: "compare" }
   | { kind: "command"; name: string; values?: FormValues }
   | { kind: "model"; path: string }
