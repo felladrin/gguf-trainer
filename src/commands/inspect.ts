@@ -38,9 +38,10 @@ async function run(v: Values) {
   }
   // Before the header is read, as pretrain refuses a missing --out folder: the
   // write would end the run with a raw ENOENT, and nothing printed before it.
-  if (v.has("dump-tokenizer")) {
-    const outDir = dirname(resolve(v.str("dump-tokenizer")));
-    if (!existsSync(outDir)) die(`the folder of --dump-tokenizer does not exist: ${outDir}`);
+  for (const flag of ["dump-tokenizer", "card"]) {
+    if (!v.has(flag)) continue;
+    const outDir = dirname(resolve(v.str(flag)));
+    if (!existsSync(outDir)) die(`the folder of --${flag} does not exist: ${outDir}`);
   }
   // The header alone: everything printed here is metadata, tensor names, dims
   // and types. The desktop app runs this on every model page view, and a full
