@@ -214,6 +214,8 @@ mock.module(path.join(root, "app/src/mainview/app.ts"), () => ({
         total: 1,
       }),
       pickPath: async () => ({ path: null }),
+      // Home also lists the presets; none here.
+      listPresets: async () => ({ dir: "", files: [] }),
     },
   },
   state,
@@ -229,7 +231,13 @@ mock.module(path.join(root, "app/src/mainview/dom.ts"), () => ({
 mock.module(path.join(root, "app/src/mainview/views/run.ts"), () => ({
   statusText: (j: JobState) => j.status,
 }));
-mock.module(path.join(root, "app/src/shared/recipes.ts"), () => ({ recipes: () => [] }));
+mock.module(path.join(root, "app/src/shared/recipes.ts"), () => ({
+  recipes: () => [],
+  parsePreset: () => {
+    throw new Error("no preset expected");
+  },
+  SIZE_PRESETS: [],
+}));
 const home = await import(path.join(root, "app/src/mainview/views/home.ts")) as {
   autoStartMachineReport: () => Promise<void>;
   renderHome: (main: HTMLElement) => () => void;
