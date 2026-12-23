@@ -11,6 +11,13 @@ import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
 import { runAgainPlan } from "./run-again.ts";
+import {
+  parsePreflight,
+  PREFLIGHT_COMMANDS,
+  preflightArgs,
+  rateManifests,
+  reportFile,
+} from "./preflight.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
 const selftest = selftestSetup(Bun.env.GGUF_TRAINER_APP_SELFTEST);
@@ -73,6 +80,24 @@ async function info(): Promise<AppInfo> {
     pathSource: (await shellPath).source,
     selftest: selftest !== null,
   };
+}
+
+/** A CLI run in the workspace that is not recorded as a job. */
+async function quick(
+  args: string[],
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const proc = Bun.spawn([process.execPath, "--no-install", cli, ...args], {
+    cwd: existsSync(workspace) ? workspace : userData,
+    env: await env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { code, stdout, stderr };
 }
 
 /** The self-test driver was sent to the window (see selftestReady). */
@@ -148,18 +173,24 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         if (!cmd) throw new Error(`unknown command "${args[0]}"`);
         // A query that needs the GPU would skip the one-GPU-job queue.
         if (cmd.gpu) throw new Error(`${cmd.name} needs the GPU, so it runs as a job`);
-        const proc = Bun.spawn([process.execPath, "--no-install", cli, ...args], {
+        return await quick(args);
+      },
+      // Not a job: a dry run trains nothing, and with this machine's report it opens
+      // no GPU adapter (src/train/preflight.ts), so it does not wait behind a run.
+      preflight: async ({ command, argv }) => {
+        const cmd = (await schema).commands.find((c) => c.name === command);
+        if (!cmd || !PREFLIGHT_COMMANDS.includes(command)) {
+          throw new Error(`a dry run is for ${PREFLIGHT_COMMANDS.join(" and ")}, not ${command}`);
+        }
+        const runs = (await runner).list();
+        const ops = { isAbsolute, join, exists: existsSync, dirname, basename };
+        const args = preflightArgs(cmd, argv, {
+          workspace,
           cwd: existsSync(workspace) ? workspace : userData,
-          env: await env,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [stdout, stderr, code] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        return { code, stdout, stderr };
+          report: reportFile(runs, runsDir, ops),
+          manifests: rateManifests(runs, ops),
+        }, ops);
+        return parsePreflight(await quick(args));
       },
       listRecipes: () => {
         mkdirSync(recipesDir, { recursive: true });

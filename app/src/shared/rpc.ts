@@ -11,6 +11,17 @@ import type { CliSchema, PathKind } from "./schema.ts";
 
 export type { LogLine };
 
+/** One `preflight <check>` line of a dry run (src/train/preflight.ts). */
+export interface PreflightCheck {
+  name: string;
+  status: "PASS" | "WARN" | "FAIL" | "INFO";
+  detail: string;
+  fix?: string;
+}
+
+/** A guide step's dry run: its checks, or why it printed none. */
+export type PreflightResult = { ok: boolean; checks: PreflightCheck[] } | { error: string };
+
 export interface AppInfo {
   workspace: string;
   runsDir: string;
@@ -80,6 +91,11 @@ export type AppRPC = {
         params: { args: string[] };
         response: { code: number | null; stdout: string; stderr: string };
       };
+      /**
+       * A Train or Fine-tune step's argv as a dry run, a quick query that is not
+       * recorded as a run: with this machine's report it opens no GPU adapter.
+       */
+      preflight: { params: { command: string; argv: string[] }; response: PreflightResult };
       listRecipes: { params: {}; response: RecipeState[] };
       saveRecipe: { params: { state: RecipeState }; response: { ok: boolean } };
       deleteRecipe: { params: { id: string }; response: { ok: boolean } };
