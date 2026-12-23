@@ -7,6 +7,7 @@
 // - a stop asked for before the first step is acted on after step 1, since a checkpoint after
 //   step 0 could not be continued (`--start-step 0` starts a new schedule);
 // - a checkpoint written after the last step holds the whole schedule, so it reads as finished;
+// - an --inject run resumes the same way, with injection from the same global step;
 // - a finetune resumes the same way.
 //
 // The comparison is of whole files, so it skips no key: there is no timestamp in either file.
@@ -227,6 +228,58 @@ try {
     }
     check("every kept checkpoint, steps 1 to 7, is byte-identical", firstDiff === "", firstDiff);
     await sameAsUninterrupted("the final pair", "s.gguf", "u.gguf");
+
+    console.log("=== with --inject, stopped before its start, then resumed ===");
+    // The inject window starts at a global step, which the resume counts from its own first
+    // step: here injection starts at step 6, one step after the resume's first.
+    const injText = Array.from(
+      { length: 800 },
+      (_, i) => words[(i * 7) % words.length] + (i % 40 === 39 ? ".\n<|endoftext|>\n" : " "),
+    ).join("");
+    fs.writeFileSync(path.join(dir, "inj.txt"), injText);
+    const ti = await cli([
+      "tokenize",
+      "--text",
+      "inj.txt",
+      "--tokenizer",
+      "base.tokenizer.json",
+      "--out",
+      "inj",
+    ]);
+    if (ti.code !== 0) throw new Error(`tokenize inj ${tail(ti)}`);
+    const inj = [
+      ...run,
+      "--inject",
+      "inj.tokens",
+      "--inject-fraction",
+      "0.5",
+      "--inject-from-step",
+      "6",
+    ];
+    const iu = await cli(["pretrain", ...inj, "--out", "iu.gguf"]);
+    check("pretrain --inject, 8 steps: exit 0", iu.code === 0, tail(iu));
+    const is = await cli(
+      ["pretrain", ...inj, "--out", "is.gguf"],
+      { GGUF_TRAINER_TEST_HOLD_CKPT: "3" },
+      "test hold: waiting for a stop request",
+    );
+    const ir = await cli([
+      "pretrain",
+      ...inj,
+      "--out",
+      "is.gguf",
+      "--resume",
+      "is.gguf",
+      "--start-step",
+      "4",
+    ]);
+    check(
+      "stopped after step 4, the resume trains steps 5 to 7",
+      is.code === 2 && ir.code === 0 &&
+        JSON.stringify(stepLines(ir).map((x) => x.step)) === "[5,6,7]",
+      `${tail(is)}; ${tail(ir)}`,
+    );
+    await sameAsUninterrupted("--inject", "is.gguf", "iu.gguf");
 
     console.log("=== a stop asked for before the first step ===");
     // A checkpoint after step 0 could not be continued: --start-step 0 starts a new
