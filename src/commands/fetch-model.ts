@@ -33,9 +33,12 @@ async function alreadyThere(dest: string, f: ModelFile): Promise<boolean> {
   const size = statSync(dest).size;
   const same = size === f.bytes && (f.sha256 === null || await fileSha256(dest) === f.sha256);
   if (!same) {
+    const why = size === f.bytes
+      ? "its sha256 is not the repo's"
+      : `${size} bytes, the repo's has ${f.bytes}`;
     throw new UsageError(
-      `${dest} already exists and is not the repo's ${f.path} (${size} bytes, the repo's has ` +
-        `${f.bytes}): move it, or choose another --out-dir`,
+      `${dest} already exists and is not the repo's ${f.path} (${why}): move it, or choose ` +
+        `another --out-dir`,
     );
   }
   return true;
@@ -56,10 +59,14 @@ export async function fetchModelFiles(
   // The sidecar and the tokenizer first: once the model is renamed into place,
   // its optimizer state is already complete beside it.
   const wanted = [sel.tokenizer, sel.optstate, sel.model].filter((f): f is ModelFile => f !== null);
+  // Every file is checked before the first byte: a refusal writes nothing, so
+  // no sidecar lands beside a model it does not belong to.
+  const kept: boolean[] = [];
+  for (const f of wanted) kept.push(await alreadyThere(join(outDir, basename(f.path)), f));
   const files: { path: string; bytes: number; status: Status }[] = [];
-  for (const f of wanted) {
+  for (const [i, f] of wanted.entries()) {
     const dest = join(outDir, basename(f.path));
-    if (await alreadyThere(dest, f)) {
+    if (kept[i]) {
       say(`${dest}: already there, kept`);
       files.push({ path: dest, bytes: f.bytes, status: "kept" });
       continue;

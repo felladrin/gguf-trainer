@@ -70,6 +70,15 @@ check(
   refuses("https://huggingface.co/datasets/a/b", /dataset, not a model/) &&
     refuses("Minueza", /expected owner\/name/),
 );
+check(
+  "an id from a URL meets the same owner/name rule: an encoded slash or a .. never reaches a request",
+  refuses("https://huggingface.co/a%2Fb/c", /expected owner\/name/) &&
+    refuses("https://huggingface.co/../models", /expected owner\/name/) &&
+    refuses("https://huggingface.co/owner/..", /expected owner\/name/) &&
+    refuses("../x", /expected owner\/name/) &&
+    resolveModelRepo("https://huggingface.co/Felladrin/Minueza-3-95M-Base.v2") ===
+      "Felladrin/Minueza-3-95M-Base.v2",
+);
 
 console.log("\n=== the run manifest ===");
 {
@@ -383,6 +392,32 @@ try {
       /already exists and is not the repo's m\.gguf/.test(refused.message) &&
       Buffer.compare(fs.readFileSync(path.join(out, "m.gguf")), bytes(300_000, 9)) === 0,
     String(refused),
+  );
+  check(
+    "with the same size, the refusal names the sha256 that differs, not two equal sizes",
+    refused instanceof Error && /its sha256 is not the repo's/.test(refused.message) &&
+      !/300000 bytes, the repo's has 300000/.test(refused.message),
+    String(refused),
+  );
+
+  // An older model under the same name, fetched without its sidecar: the
+  // refusal comes before the first byte, so no .optstate lands beside a model
+  // it does not belong to.
+  const stale = path.join(tmp, "stale");
+  fs.mkdirSync(stale);
+  fs.writeFileSync(path.join(stale, "m.gguf"), bytes(54_000, 3));
+  let staleErr: unknown = null;
+  try {
+    await fetchModelFiles("o/n", sel, stale, quiet, hub);
+  } catch (e) {
+    staleErr = e;
+  }
+  check(
+    "an older m.gguf with no sidecar is refused (exit 1) with the folder left as it was",
+    staleErr instanceof UsageError && leftovers(stale) === "m.gguf" &&
+      Buffer.compare(fs.readFileSync(path.join(stale, "m.gguf")), bytes(54_000, 3)) === 0 &&
+      /54000 bytes, the repo's has 300000/.test(staleErr.message),
+    `${String(staleErr)}; left: ${leftovers(stale)}`,
   );
 
   // Interrupted fetches, into fresh folders.

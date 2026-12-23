@@ -191,8 +191,16 @@ export function resolveModelRepo(input: string): string {
     throw new Error(`${input} is a dataset, not a model repo`);
   }
   const m = s.match(/huggingface\.co\/([^/\s?#]+\/[^/\s?#]+)/i);
-  if (m) return decodeURIComponent(m[1]);
-  if (/^[\w.-]+\/[\w.-]+$/.test(s)) return s;
+  let id = s;
+  try {
+    if (m) id = decodeURIComponent(m[1]);
+  } catch {
+    // A malformed escape: refused below, like any other id that is not owner/name.
+  }
+  // The same rule for an id from a URL as for a plain one, so an encoded slash
+  // or a `..` never becomes part of an API path.
+  const ok = /^[\w.-]+\/[\w.-]+$/.test(id) && id.split("/").every((p) => p !== "." && p !== "..");
+  if (ok) return id;
   throw new Error(`not a Hugging Face model repo: ${input} (expected owner/name)`);
 }
 
