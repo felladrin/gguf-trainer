@@ -554,9 +554,13 @@ try {
       if (shouldNotify(before.status, after, false)) notified.push(after.command);
     };
     const { runner, spawned, advance, job } = fakeRunner("notify", { onStatus });
-    await runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    const long = await runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
     const quick = await runner.start("eval-loss", ["--model", "a.gguf", "--data", "h.tokens"]);
     advance(NOTIFY_AFTER_MS);
+    // Cancel is reported to the window at once, but the job is still running
+    // until it exits: no transition. (Output lines are never reported.)
+    runner.cancel(long.id);
+    check("the cancel leaves it running", job(long.id).status === "running");
     spawned[0].exit(2);
     await settle(() => spawned.length === 2);
     spawned[1].exit(0);
@@ -564,7 +568,7 @@ try {
     check(
       "each transition once, in order, with the state before and after",
       seen.join(", ") ===
-        "pretrain queued>running, pretrain running>failed, eval-loss queued>running, eval-loss running>succeeded",
+        "pretrain queued>running, pretrain running>cancelled, eval-loss queued>running, eval-loss running>succeeded",
       seen.join(", "),
     );
     check(
