@@ -71,9 +71,20 @@ export interface TokensCard {
   /** The first document, decoded, up to CARD_SAMPLE_CHARS characters. */
   sample: string;
   /**
+   * UTF-8 bytes of the documents' text per token of this file, EOS included: how
+   * well the tokenizer fits the text. Not `bytesPerToken`, the width of one id.
+   */
+  textBytesPerToken: number;
+  /** The share of the vocab (0 to 1) that appears in this file at least once. */
+  vocabCoverage: number;
+  /** How many times each of the tokenizer's special tokens occurs in this file. */
+  specialCounts: Record<string, number>;
+  /** Documents whose text is an exact copy of an earlier document in this file. */
+  duplicateDocs: number;
+  /**
    * With `tokenize --holdout`: which half of the split this file is. `bytes`,
-   * `tokens` and `docs` count this file only; a document the cut splits (when
-   * `atBoundary` is false) counts in both halves.
+   * `tokens`, `docs` and the diagnostics count this file only; a document the cut
+   * splits (when `atBoundary` is false) counts whole in both halves.
    */
   split?: { part: "train" | "holdout"; percent: number; atBoundary: boolean };
   /** Each text part, with the card `corpus` wrote for it (null when it has none). */
