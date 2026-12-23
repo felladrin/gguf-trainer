@@ -18,11 +18,24 @@ import { fetchModelFiles } from "../src/commands/fetch-model.ts";
 import {
   downloadModelFile,
   fetchModelTree,
+  ggufListDoc,
   modelFileUrl,
   resolveModelRepo,
   selectModelFiles,
   type TreeEntry,
 } from "../src/data/hf.ts";
+import { schema as cliSchema } from "../src/cli/args.ts";
+import { COMMANDS } from "../src/cli/registry.ts";
+import { parseSchema } from "../app/src/shared/schema.ts";
+import {
+  completeStep,
+  fetchedModel,
+  ggufChoices,
+  type JobStep,
+  newRecipeState,
+  recipes,
+  stepArgv,
+} from "../app/src/shared/recipes.ts";
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -144,11 +157,88 @@ console.log("\n=== which files, from a recorded listing ===");
   );
 }
 
+console.log("\n=== the continue and chat guides' first step ===");
+{
+  const schema = parseSchema(JSON.parse(JSON.stringify(cliSchema(COMMANDS, "bun cli.ts"))));
+  for (const id of ["continue", "chat"]) {
+    const r = recipes().find((x) => x.id === id)!;
+    const step = r.steps[0] as JobStep;
+    const s = newRecipeState("t", r, "p", 0);
+    check(
+      `${id}: the step opens on an own .gguf, and offers fetch-model with the repo and file to change`,
+      step.kind === "job" && step.command === "fetch-model" && step.alternative?.first === true &&
+        step.alternative.output === "base" &&
+        step.main({ project: "p", outputs: {}, schema }).join() ===
+          "repo,file",
+    );
+    const { argv } = stepArgv(step, s, schema);
+    check(
+      `${id}: the download it runs, into the project's base folder, with --json`,
+      argv.join(" ") ===
+        "--repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf --out-dir p/base --json",
+      argv.join(" "),
+    );
+    check(
+      `${id}: its list is a fetch-model --list query, which downloads nothing`,
+      step.choose?.flag === "file" &&
+        step.choose.argv({ repo: "a/b" }).join(" ") === "fetch-model --repo a/b --list --json",
+    );
+    const doc = {
+      repo: "r",
+      model: "/w/p/base/m.gguf",
+      optstate: null,
+      tokenizer: null,
+      files: [],
+    };
+    const fetched = completeStep(r, s, 0, {
+      values: {},
+      stdout: JSON.stringify(doc, null, 2).split("\n"),
+    }, 1);
+    const own = completeStep(r, s, 0, { file: "/mine/x.gguf" }, 1);
+    check(
+      `${id}: the model path for the next steps comes from the download, or from the own file`,
+      fetched.outputs.base === "/w/p/base/m.gguf" && own.outputs.base === "/mine/x.gguf" &&
+        fetched.current === 1 && own.current === 1,
+    );
+  }
+  check(
+    "the evaluate and publish guides still only pick a file",
+    ["evaluate", "publish"].every((id) =>
+      recipes().find((x) => x.id === id)?.steps[0].kind === "pick"
+    ),
+    recipes().map((x) => `${x.id}:${x.steps[0].kind}`).join(" "),
+  );
+  const sel = selectModelFiles(MINUEZA, minueza);
+  const choices = ggufChoices(JSON.stringify(ggufListDoc(MINUEZA, sel.ggufs), null, 2));
+  check(
+    "the guide's choices are the list fetch-model --list --json prints, with the sizes",
+    JSON.stringify(choices) === JSON.stringify([
+      {
+        value: "Minueza-3-95M-Base.F32.gguf",
+        label: "Minueza-3-95M-Base.F32.gguf, 380.1 MB, with its optimizer state (462.9 MB)",
+      },
+      { value: "Minueza-3-95M-Base.Q4_0.gguf", label: "Minueza-3-95M-Base.Q4_0.gguf, 54.6 MB" },
+      { value: "Minueza-3-95M-Base.Q8_0.gguf", label: "Minueza-3-95M-Base.Q8_0.gguf, 101.9 MB" },
+    ]),
+    JSON.stringify(choices),
+  );
+  let threw = "";
+  try {
+    fetchedModel(["Downloading m.gguf"]);
+  } catch (e) {
+    threw = (e as Error).message;
+  }
+  check(
+    "a run without --json gives the guide no model path, and says so",
+    threw === "fetch-model printed no JSON",
+  );
+}
+
 console.log("\n=== downloads, from a repo served on localhost ===");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-fetch-model-"));
 const bytes = (n: number, seed: number) =>
   Uint8Array.from({ length: n }, (_, i) => (i * seed) & 255);
-const files: Record<string, Uint8Array> = {
+const files: Record<string, Uint8Array<ArrayBuffer>> = {
   "m.gguf": bytes(300_000, 7),
   "m.gguf.optstate": bytes(200_000, 13),
   "tokenizer.json": new TextEncoder().encode('{"model":{}}'),
@@ -219,9 +309,10 @@ try {
       r.files.every((f) => f.status === "downloaded"),
   );
   check(
-    "the result names each path",
+    "the result names each path, and the guide reads the model from it",
     r.model === path.join(out, "m.gguf") && r.optstate === path.join(out, "m.gguf.optstate") &&
-      r.tokenizer === path.join(out, "tokenizer.json"),
+      r.tokenizer === path.join(out, "tokenizer.json") &&
+      fetchedModel(JSON.stringify(r, null, 2).split("\n")) === r.model,
   );
   const again = await fetchModelFiles("o/n", sel, out, quiet, hub);
   check(

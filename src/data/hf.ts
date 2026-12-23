@@ -249,6 +249,14 @@ export function ggufLines(ggufs: GgufEntry[]): string[] {
   );
 }
 
+/** What `fetch-model --list --json` prints: the desktop app's guide reads it. */
+export function ggufListDoc(id: string, ggufs: GgufEntry[]) {
+  return {
+    repo: id,
+    ggufs: ggufs.map((g) => ({ file: g.path, bytes: g.bytes, optstateBytes: g.optstateBytes })),
+  };
+}
+
 /**
  * Which files fetch-model downloads from a repo's tree: the named .gguf, or
  * the only one; its `.optstate` sidecar when the repo has it; and

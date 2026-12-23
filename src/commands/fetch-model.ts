@@ -14,6 +14,7 @@ import {
   downloadModelFile,
   fetchModelTree,
   ggufLines,
+  ggufListDoc,
   type ModelFile,
   modelFileUrl,
   resolveModelRepo,
@@ -105,18 +106,7 @@ async function run(v: Values) {
   if (v.bool("list")) {
     if (sel.ggufs.length === 0 && "error" in sel) throw new UsageError(sel.error);
     if (json) {
-      console.log(JSON.stringify(
-        {
-          repo: id,
-          ggufs: sel.ggufs.map((g) => ({
-            file: g.path,
-            bytes: g.bytes,
-            optstateBytes: g.optstateBytes,
-          })),
-        },
-        null,
-        2,
-      ));
+      console.log(JSON.stringify(ggufListDoc(id, sel.ggufs), null, 2));
     } else {
       console.log([`${id}: ${sel.ggufs.length} .gguf files`, ...ggufLines(sel.ggufs)].join("\n"));
     }
