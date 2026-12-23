@@ -162,7 +162,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         ]);
         return { code, stdout, stderr };
       },
-      listModels: () => ({ workspace, ...scanModels(workspace) }),
+      listModels: async () => ({ workspace, ...(await scanModels(workspace)) }),
       listRecipes: () => {
         mkdirSync(recipesDir, { recursive: true });
         return readdirSync(recipesDir)
