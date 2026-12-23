@@ -261,9 +261,22 @@ async function driver(cfg: DriverConfig): Promise<void> {
       const command = text(main().querySelector(".step-panel .command-line"));
       // The dry run's checks show before Run is offered (#217). The self-test never
       // measures the machine, so the plan has the CLI's own no-ETA line.
+      const planShown = () => text(main().querySelector(".step-panel .preflight .plan")) || null;
+      const failShown = () =>
+        text(main().querySelector(".step-panel .preflight .callout.error")) || null;
+      await until("the run's checks", planShown, 120_000);
+      // A shape that cannot run turns Run off and shows its fix; setting it back turns Run on.
+      const seqLen = await until(
+        "the seq-len field",
+        () => main().querySelector<HTMLInputElement>('.step-panel input[id^="f-seq-len-"]'),
+      );
+      fill(seqLen, "4194304");
+      const fail = await until("a FAIL with its fix", failShown, 120_000);
+      const runOff = buttonNamed("Run this step", main()) === undefined;
+      fill(seqLen, "128");
       const plan = await until(
-        "the run's checks",
-        () => text(main().querySelector(".step-panel .preflight .plan")) || null,
+        "the checks to pass again",
+        () => !failShown() && planShown(),
         120_000,
       );
       const checks = [...main().querySelectorAll(".step-panel .preflight .checks li")]
@@ -278,8 +291,12 @@ async function driver(cfg: DriverConfig): Promise<void> {
       const rows = main().querySelectorAll(".section table tbody tr").length;
       return {
         pass: end === "succeeded" && chart.points > 0 && chart.ckpts > 0 && rows > 0 &&
-          plan.includes("no ETA: no measured rate") && checks.length > 0,
-        evidence: `command: ${command}; checks: ${checks.join(" | ")}; plan: ${plan}; ` +
+          plan.includes("no ETA: no measured rate") && checks.length > 0 && runOff &&
+          fail.includes("Fix:"),
+        evidence:
+          `command: ${command}; with --seq-len 4194304: Run ${
+            runOff ? "off" : "ON"
+          }, "${fail}"; checks: ${checks.join(" | ")}; plan: ${plan}; ` +
           `ended "${end}"; ${live} step line(s) seen live; ` +
           `chart: "${chart.label}"; ${rows} checkpoint row(s)`,
       };
