@@ -55,6 +55,35 @@ export function builtApp(dir: string): string {
   return apps[0];
 }
 
+/** HOME and the XDG folders, all inside `home`. The Linux launcher installs the app
+ * into $XDG_DATA_HOME (by default ~/.local/share), with a shortcut in the
+ * applications menu and on the Desktop; it also reads XDG_CACHE_HOME and
+ * XDG_STATE_HOME. */
+export function scratchHome(home: string): Record<string, string> {
+  return {
+    HOME: home,
+    XDG_DATA_HOME: join(home, ".local", "share"),
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_CACHE_HOME: join(home, ".cache"),
+    XDG_STATE_HOME: join(home, ".local", "state"),
+  };
+}
+
+/** The running processes whose command line names a path inside `dir` (Linux). */
+export function processesIn(dir: string): number[] {
+  const pids: number[] = [];
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      if (readFileSync(`/proc/${entry}/cmdline`, "utf8").includes(`${dir}/`)) pids.push(+entry);
+    } catch (e) {
+      // A process that ended after the listing has no /proc entry left.
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    }
+  }
+  return pids;
+}
+
 function buildDir(): string {
   const arg = Bun.argv[2];
   return arg ? resolve(arg) : stableBuild(join(appDir, "build"));

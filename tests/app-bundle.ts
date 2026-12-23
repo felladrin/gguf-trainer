@@ -1,5 +1,7 @@
 // app/scripts/check-bundle.ts picks the app's own archive out of a build folder,
-// and finds the built app and its launcher for `selftest packaged`.
+// and finds the built app and its launcher for `selftest packaged`. On Linux,
+// `selftest packaged` also runs a fake app whose launcher installs it and exits,
+// as the real one does: the run must follow the installed copy, in its own home.
 //
 // The Windows CI build failed this check with "more than one .tar.zst": a
 // Windows build holds its installer, GGUF Trainer-Setup.tar.zst, at the top
@@ -15,6 +17,7 @@ import {
   builtApp,
   launcherIn,
   pickArchive,
+  processesIn,
   stableBuild,
   walk,
 } from "../app/scripts/check-bundle.ts";
@@ -140,6 +143,65 @@ try {
   for (const [name, files, want] of apps) {
     const got = lookup(files);
     check(name, typeof want === "string" ? got === want : want.test(got), got);
+  }
+
+  console.log("\n=== selftest packaged, with an app that installs itself ===\n");
+  if (process.platform !== "linux") {
+    console.log("  skipped: only the Linux launcher installs the app");
+  } else {
+    const selftest = path.join(import.meta.dir, "../app/scripts/selftest.ts");
+    /** Run `selftest packaged` on a fake Linux app whose installed copy runs `body`. */
+    function fakeRun(body: string) {
+      const app = path.join(tmp, String(seq++), "GGUFTrainer");
+      fs.mkdirSync(path.join(app, "bin"), { recursive: true });
+      // As the real launcher does: install into $XDG_DATA_HOME (by default
+      // ~/.local/share), start the installed copy in a session of its own, and exit.
+      fs.writeFileSync(
+        path.join(app, "bin/launcher"),
+        `#!/bin/sh\nd="\${XDG_DATA_HOME:-$HOME/.local/share}/gguf-trainer-fake-app"\n` +
+          `mkdir -p "$d" && cp "$(dirname "$0")/app" "$d/app" || exit 1\n` +
+          `setsid "$d/app" </dev/null >/dev/null 2>&1 &\n`,
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(app, "bin/app"),
+        `#!/bin/sh\nr="$GGUF_TRAINER_APP_SELFTEST"\necho "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\"}}" >> "$r"\nsleep 2\n${body}\n`,
+        { mode: 0o755 },
+      );
+      const t0 = Date.now();
+      const run = Bun.spawnSync([process.execPath, selftest, "packaged", app], {
+        env: { ...Bun.env, TMPDIR: tmp },
+        timeout: 60_000,
+      });
+      const out = run.stdout.toString();
+      const scratch = path.dirname(out.match(/^results: (.*)$/m)?.[1] ?? "");
+      const start = JSON.parse(out.match(/^started: (.*)$/m)?.[1] ?? "{}");
+      return { code: run.exitCode, out, ms: Date.now() - t0, left: processesIn(scratch), start };
+    }
+
+    const done = fakeRun(
+      `echo '{"step":{"id":"a","name":"after the launcher","pass":true,"evidence":"-"}}' >> "$r"\n` +
+        `echo '{"done":true}' >> "$r"`,
+    );
+    check(
+      "the run waits for the installed copy, past the launcher's exit",
+      done.code === 0 && done.out.includes("PASS a. after the launcher") &&
+        done.out.includes("1 passed, 0 failed"),
+      `exit ${done.code}: ${done.out.trim().split("\n").at(-1)}`,
+    );
+    check(
+      "it installs into the run's own home folder, not the user's",
+      [done.start.home, done.start.app].every((p) => `${p}`.startsWith(`${tmp}/`)),
+      JSON.stringify(done.start),
+    );
+    check("nothing from the run is left running", done.left.length === 0, `${done.left}`);
+
+    const died = fakeRun("exit 1");
+    check(
+      "an installed copy that ends without finishing ends the run",
+      died.code === 1 && died.out.includes("did not finish") && died.ms < 30_000,
+      `exit ${died.code} after ${died.ms} ms`,
+    );
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
