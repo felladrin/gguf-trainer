@@ -201,8 +201,11 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    trains from step N + 1, and logs, scores (`--eval-every`) and checkpoints at the steps the
    uninterrupted run does. With the same flags, on the same machine and adapter, it ends byte for
    byte where the uninterrupted run ends, GGUF and `.optstate` (`tests/resume-bit-exact.ts`, for
-   `pretrain` and `finetune`). Checkpoints from older versions resume the same way, since
-   `[ckpt @ N]` always held N + 1 steps; before v3.0.0, a resume trained step N a second time.
+   `pretrain` and `finetune`). A checkpoint from an older version resumes the same way, from step
+   N + 1. Before v3.0.0 a resume trained step N a second time, so `[ckpt @ N]` holds N + 1 steps
+   only when its run was never resumed. One written after older resumes holds one step more for
+   each (the step each repeated) and keeps it: its resume ends that many optimizer updates ahead
+   of the uninterrupted run, not byte for byte where it ends.
 7. **`--seq-len` must fit `--max-seq`,** checked before the GPU is requested, and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.
