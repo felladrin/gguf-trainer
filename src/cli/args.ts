@@ -282,7 +282,8 @@ function flagLine(f: Flag): string {
     f.default !== undefined ? `default: ${f.default}` : "",
     f.required ? "REQUIRED" : "",
   ].filter(Boolean).join(". ");
-  return `${head.padEnd(34)}${head.length > 34 ? `\n${" ".repeat(34)}` : ""}${tail}`;
+  // A head that would leave fewer than two spaces before its text takes its own line.
+  return head.length <= 32 ? `${head.padEnd(34)}${tail}` : `${head}\n${" ".repeat(34)}${tail}`;
 }
 
 export function helpFor(cmd: Command, bin: string): string {
