@@ -330,6 +330,13 @@ details.advanced > summary {
   background: color-mix(in srgb, var(--bad) 12%, transparent);
 }
 
+/* A training step's dry run, beside its Run button. */
+.preflight .checks {
+  list-style: none;
+  margin: var(--s2) 0;
+  padding: 0;
+}
+
 .failure-fix dl {
   display: grid;
   grid-template-columns: max-content 1fr;

@@ -4,6 +4,7 @@
 import type { FailureRow } from "./failures.ts";
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
+import type { PreflightResult } from "./preflight.ts";
 import type { ModelFile } from "./models.ts";
 import type { Preset, RecipeState } from "./recipes.ts";
 import type { ScoreRead } from "./compare.ts";
@@ -81,6 +82,11 @@ export type AppRPC = {
         params: { args: string[] };
         response: { code: number | null; stdout: string; stderr: string };
       };
+      /**
+       * A Train or Fine-tune step's argv as a dry run, a quick query that is not
+       * recorded as a run: with this machine's report it opens no GPU adapter.
+       */
+      preflight: { params: { command: string; argv: string[] }; response: PreflightResult };
       /** Every .gguf under the workspace folder, with its run manifest, for the Models page. */
       listModels: {
         params: {};
