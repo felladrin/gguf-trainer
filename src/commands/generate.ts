@@ -7,6 +7,8 @@
 // 60-token smoke test, useless for serving. Real generation is llama.cpp's job,
 // on an exported GGUF.
 
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Template } from "@huggingface/jinja";
 import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
 import { greedyComplete, SAMPLE_PRESET } from "../eval/generate.ts";
@@ -15,6 +17,7 @@ import { requireGPU } from "../backend/webgpu.ts";
 import { type ChatMessage, DEFAULT_CHAT_TEMPLATE } from "../data/chat.ts";
 import { readGGUFFileHeader } from "../gguf/gguf.ts";
 import { readFileText } from "../io.ts";
+import { STOP_FILE_ENV } from "../train/progress.ts";
 import type { Command, Flag, Values } from "../cli/args.ts";
 import { unreadable, UsageError } from "../cli/args.ts";
 
@@ -90,6 +93,85 @@ export function renderChatPrompt(messages: ChatMessage[], template: string): str
   }
   if (!rendered.trim()) throw new Error("the chat template rendered an empty prompt");
   return rendered;
+}
+
+/** One turn file of a session: the whole conversation so far, and its own --max-tokens if set. */
+export function parseTurn(
+  raw: string,
+  name: string,
+): { messages: ChatMessage[]; maxTokens: number | null } {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(raw);
+  } catch (e) {
+    throw new UsageError(`${name} is not valid JSON: ${(e as Error).message}`);
+  }
+  if (typeof doc !== "object" || doc === null || Array.isArray(doc)) {
+    throw new UsageError(`${name} must be an object: {"messages": [...], "maxTokens": N}`);
+  }
+  const { messages, maxTokens } = doc as Record<string, unknown>;
+  if (maxTokens !== undefined && !(Number.isInteger(maxTokens) && (maxTokens as number) >= 1)) {
+    throw new UsageError(`${name}: maxTokens must be a whole number, 1 or more`);
+  }
+  try {
+    return {
+      messages: parseChatMessages(JSON.stringify(messages ?? null)),
+      maxTokens: (maxTokens as number | undefined) ?? null,
+    };
+  } catch (e) {
+    throw new UsageError(`${name}: ${(e as Error).message}`);
+  }
+}
+
+/** How often a session looks for its next turn file and for its stop file. */
+const SESSION_POLL_MS = 50;
+
+/**
+ * Answer `turn-1.json`, `turn-2.json`, ... in `dir` as they appear, one JSON
+ * line on stdout each, with the model loaded once. A turn file that is not a
+ * conversation gets an `error` line, and the session goes on. The session ends
+ * (exit 0) after `idleSeconds` without a new turn, or once the stop file
+ * exists and every turn already written is answered.
+ */
+async function answerTurns(
+  dir: string,
+  idleSeconds: number,
+  maxNew: number,
+  answer: (messages: ChatMessage[], maxNew: number) => Promise<string>,
+) {
+  const stopFile = process.env[STOP_FILE_ENV] || undefined;
+  console.error(
+    `generate: session in ${dir}: waiting for turn-1.json. It ends after ${idleSeconds} s ` +
+      `without a turn${stopFile ? `, or when ${stopFile} exists` : ""}`,
+  );
+  let last = Date.now();
+  for (let n = 1;;) {
+    const name = `turn-${n}.json`;
+    const path = join(dir, name);
+    if (existsSync(path)) {
+      let line: { turn: number; reply: string } | { turn: number; error: string };
+      try {
+        const turn = parseTurn(readFileSync(path, "utf8"), name);
+        line = { turn: n, reply: await answer(turn.messages, turn.maxTokens ?? maxNew) };
+      } catch (e) {
+        if (!(e instanceof UsageError)) throw e;
+        line = { turn: n, error: e.message };
+      }
+      console.log(JSON.stringify(line));
+      n++;
+      last = Date.now();
+      continue;
+    }
+    if (stopFile && existsSync(stopFile)) {
+      console.error(`generate: ${stopFile} exists: the session ends`);
+      return;
+    }
+    if (Date.now() - last >= idleSeconds * 1000) {
+      console.error(`generate: no turn for ${idleSeconds} s: the session ends`);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, SESSION_POLL_MS));
+  }
 }
 
 async function loadChatMessages(arg: string): Promise<ChatMessage[]> {
@@ -180,10 +262,28 @@ async function run(v: Values) {
   const prompt = v.opt("prompt");
   const messagesArg = v.opt("messages");
   const templatePath = v.opt("template");
+  const session = v.opt("session");
+  const idleSeconds = v.num("idle-seconds");
   const maxNew = v.num("max-tokens");
   const sampler = samplerFromFlags(v);
   const { temperature, topP, topK, repeatPenalty, seed } = sampler;
-  if (!chat) {
+  if (session === undefined && v.given("idle-seconds")) {
+    throw new UsageError("--idle-seconds only applies with --session");
+  }
+  if (!(idleSeconds > 0)) {
+    throw new UsageError(`--idle-seconds must be above 0, got ${idleSeconds}`);
+  }
+  if (session !== undefined) {
+    if (!chat) throw new UsageError("--session only applies with --chat");
+    if (prompt !== undefined || messagesArg !== undefined) {
+      throw new UsageError("--session takes its turns from files, not from --messages or --prompt");
+    }
+    if (v.bool("completion-only")) {
+      throw new UsageError(
+        "--completion-only does not apply to --session, which prints only replies",
+      );
+    }
+  } else if (!chat) {
     if (messagesArg !== undefined) throw new UsageError("--messages only applies with --chat");
     if (templatePath !== undefined) throw new UsageError("--template only applies with --chat");
     if (prompt === undefined) {
@@ -203,15 +303,15 @@ async function run(v: Values) {
 
   let chatMessages: ChatMessage[] | undefined;
   let explicitTemplate: string | undefined;
-  if (chat) {
+  if (chat && session === undefined) {
     chatMessages = messagesArg !== undefined
       ? await loadChatMessages(messagesArg)
       : [{ role: "user", content: prompt! }];
-    if (templatePath !== undefined) {
-      explicitTemplate = await readFileText(templatePath).catch(
-        unreadable(`cannot read --template ${templatePath}`),
-      );
-    }
+  }
+  if (chat && templatePath !== undefined) {
+    explicitTemplate = await readFileText(templatePath).catch(
+      unreadable(`cannot read --template ${templatePath}`),
+    );
   }
   let checkpointTemplate: string | undefined;
   if (chat && explicitTemplate === undefined) {
@@ -222,7 +322,9 @@ async function run(v: Values) {
   const chatChoice = chat
     ? chooseChatTemplate({ explicit: explicitTemplate, checkpoint: checkpointTemplate })
     : undefined;
-  const chatPrompt = chat ? renderChatPrompt(chatMessages!, chatChoice!.template) : undefined;
+  const chatPrompt = chatMessages
+    ? renderChatPrompt(chatMessages, chatChoice!.template)
+    : undefined;
   const { model, tokenizer } = await loadModelFromGGUFFile(path).catch(
     unreadable(`cannot read ${path}`),
   );
@@ -239,8 +341,6 @@ async function run(v: Values) {
   gpu.install();
   gpu.uploadParams(model.params());
   try {
-    const sourceText = chatPrompt ?? prompt!;
-    const promptIds = tokenizer.encode(sourceText);
     const stop = [tokenizer.eosId];
     const samplingRequested = ["temperature", "top-p", "top-k", "repeat-penalty", "seed"]
       .some((name) => v.given(name));
@@ -252,6 +352,20 @@ async function run(v: Values) {
           `repeat-last-n=${SAMPLE_PRESET.repeatLastN}`,
       );
     }
+    if (session !== undefined) {
+      mkdirSync(session, { recursive: true });
+      // Each turn exactly as a one-shot `generate --chat --completion-only`
+      // would answer that conversation: the same render, the same stop, the
+      // same sampler and seed.
+      await answerTurns(session, idleSeconds, maxNew, async (messages, n) => {
+        const turnIds = tokenizer.encode(renderChatPrompt(messages, chatChoice!.template));
+        const out = await greedyComplete(model, gpu, turnIds, n, stop, sampler);
+        return tokenizer.decode(out.slice(turnIds.length));
+      });
+      return;
+    }
+    const sourceText = chatPrompt ?? prompt!;
+    const promptIds = tokenizer.encode(sourceText);
     const ids = await greedyComplete(model, gpu, promptIds, maxNew, stop, sampler);
     const completion = tokenizer.decode(ids.slice(promptIds.length));
     console.log(v.bool("completion-only") ? completion : sourceText + completion);
@@ -279,12 +393,22 @@ For a quality read, pass --repeat-penalty 1.15 (the SAMPLE_PRESET used by
 scripts/eval-completions.sh); add --temperature, --top-p, --top-k and --seed for host-side
 sampling. When any of these is passed, the settings are echoed on stderr, with the seed when
 sampling, so a sample can be reproduced. A small base model can still loop without a repetition penalty.
-There is no KV cache: every token re-forwards the trailing window.`,
+There is no KV cache: every token re-forwards the trailing window.
+
+--chat --session DIR keeps the model loaded and answers turn files instead: write the whole
+conversation so far to DIR/turn-1.json, then turn-2.json and so on, each as
+{"messages": [...], "maxTokens": N} (maxTokens optional, --max-tokens otherwise), and write each
+file whole (a temp file, then a rename). Each answer is one JSON line on stdout,
+{"turn": N, "reply": "..."}, the same text a one-shot --completion-only run gives for that
+conversation, or {"turn": N, "error": "..."} for a file that is not one. The session ends with
+exit 0 after --idle-seconds without a new turn, or when the GGUF_TRAINER_STOP_FILE file exists
+and the turns already written are answered. The desktop app's Chat page runs one per model.`,
   examples: [
     'generate --model model.gguf --prompt "Once upon a time, there was a little"',
     'generate --model model.gguf --prompt "The capital of France is" --max-tokens 40',
     'generate --model instruct.gguf --chat --prompt "Who are you?"',
     "generate --model instruct.gguf --chat --messages conversation.json --max-tokens 80",
+    "generate --model instruct.gguf --chat --session chat-session --idle-seconds 600",
     'generate --model model.gguf --prompt "Once upon a time" --temperature 0.7 --top-p 0.9 ' +
     "--top-k 40 --repeat-penalty 1.15 --seed 42",
   ],
@@ -324,6 +448,20 @@ There is no KV cache: every token re-forwards the trailing window.`,
       path: "file-in",
       describe:
         "a chat template file (the .template.txt chat-corpus wrote) to use instead of the checkpoint's; needs --chat",
+    },
+    {
+      name: "session",
+      type: "string",
+      placeholder: "DIR",
+      path: "dir-out",
+      describe:
+        "keep the model loaded and answer each turn-N.json written into DIR, one JSON line per reply; needs --chat",
+    },
+    {
+      name: "idle-seconds",
+      type: "number",
+      default: 300,
+      describe: "end a --session after this many seconds without a new turn",
     },
     {
       name: "max-tokens",
