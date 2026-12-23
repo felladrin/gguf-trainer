@@ -14,6 +14,13 @@ import { assertCorpusFitsVocab, type TokenSource } from "../data/tokens.ts";
 import type { GGUFHeader } from "../gguf/gguf.ts";
 import type { Architecture, ModelConfig } from "../model/arch.ts";
 import {
+  type AdapterId,
+  parseManifest,
+  type RateKey,
+  type RunManifest,
+  type RunRate,
+} from "./manifest.ts";
+import {
   type Budget,
   type BudgetLimits,
   type BudgetMeasured,
@@ -178,6 +185,135 @@ export function findBenchRow(
   ) ?? null;
 }
 
+/** What decides a run's speed, as the run records it and the dry run looks it up. */
+export function rateKey(
+  // oxlint-disable-next-line typescript/no-explicit-any
+  arch: Architecture<any>,
+  cfg: ModelConfig & { headDim: number },
+  o: Pick<
+    RateKey,
+    "seqLen" | "batch" | "lossChunk" | "reclaim" | "recompute" | "loraRank" | "gradRank"
+  >,
+): RateKey {
+  return {
+    arch: arch.name,
+    hidden: cfg.hiddenSize,
+    layers: cfg.nLayers,
+    headDim: cfg.headDim,
+    vocab: cfg.vocabSize,
+    params: arch.paramCount(cfg),
+    seqLen: o.seqLen,
+    batch: o.batch,
+    lossChunk: o.lossChunk,
+    reclaim: o.reclaim,
+    recompute: o.recompute,
+    loraRank: o.loraRank,
+    gradRank: o.gradRank,
+  };
+}
+
+const KEY_NAMES: Record<keyof RateKey, string> = {
+  arch: "--arch",
+  hidden: "--hidden",
+  layers: "--layers",
+  headDim: "--head-dim",
+  vocab: "vocab",
+  params: "parameter count",
+  seqLen: "--seq-len",
+  batch: "--batch",
+  lossChunk: "--loss-chunk",
+  reclaim: "--reclaim",
+  recompute: "--recompute",
+  loraRank: "--lora-rank",
+  gradRank: "--grad-rank",
+};
+const keyValue = (
+  x: string | number | boolean,
+) => (typeof x === "boolean" ? (x ? "on" : "off") : x);
+
+export type RunRateMatch =
+  | { kind: "match"; manifest: string; rate: RunRate }
+  | { kind: "none"; why: string };
+
+/**
+ * The newest finished run on this adapter with exactly this key, from the manifests
+ * --rate-from names, or why none qualifies. A run on another adapter, or with any key
+ * field different, is never used: a wrong rate is worse than none, and the bench row
+ * is the fallback.
+ */
+export function findRunRate(
+  manifests: { path: string; manifest: RunManifest }[],
+  adapter: AdapterId | null,
+  key: RateKey,
+): RunRateMatch {
+  const runs = manifests.flatMap((m) => m.manifest.runs.map((entry) => ({ path: m.path, entry })));
+  const rated = runs
+    .filter((r) => r.entry.rate !== undefined)
+    // ISO 8601 times in UTC sort as text.
+    .sort((a, b) => b.entry.rate!.ended.localeCompare(a.entry.rate!.ended));
+  const of = `none of the ${runs.length} run${runs.length === 1 ? "" : "s"} in --rate-from matched`;
+  if (adapter === null) {
+    return { kind: "none", why: `${of}: no adapter opened to compare them with` };
+  }
+  // Newest first, so the first of each kind is the one the reason names.
+  const otherAdapter: string[] = [];
+  const otherKey: string[] = [];
+  for (const { path, entry } of rated) {
+    const a = entry.machine.adapter;
+    if (
+      a?.description !== adapter.description || a.vendor !== adapter.vendor ||
+      a.architecture !== adapter.architecture
+    ) {
+      otherAdapter.push(a?.description ?? "none recorded");
+      continue;
+    }
+    const k = entry.rate!.key;
+    const diff = (Object.keys(KEY_NAMES) as (keyof RateKey)[]).find((f) => k[f] !== key[f]);
+    if (diff === undefined) return { kind: "match", manifest: path, rate: entry.rate! };
+    otherKey.push(`${KEY_NAMES[diff]} ${keyValue(k[diff])}, this run ${keyValue(key[diff])}`);
+  }
+  const parts = [
+    ...(runs.length > rated.length ? [`${runs.length - rated.length} recorded no rate`] : []),
+    ...(otherAdapter.length > 0
+      ? [`${otherAdapter.length} ran on another adapter (the newest on ${otherAdapter[0]})`]
+      : []),
+    ...(otherKey.length > 0
+      ? [`${otherKey.length} had another shape or flags (the newest: ${otherKey[0]})`]
+      : []),
+  ];
+  return { kind: "none", why: `${of}: ${parts.join("; ")}` };
+}
+
+/**
+ * The plan line's ETA: at the newest matching finished run's rate, else at the bench
+ * row's, else none, saying why. Always labeled an estimate, and always naming its source.
+ */
+export function planEta(
+  tokens: number,
+  o: { run: RunRateMatch | null; row: BenchRow | null; benchReport: boolean },
+): string {
+  if (o.run?.kind === "match") {
+    const r = o.run.rate;
+    const ended = `${r.ended.slice(0, 16).replace("T", " ")} UTC`;
+    return `ETA ${formatDuration(tokens / r.tokensPerSecond)} (estimate, at ` +
+      `${r.tokensPerSecond.toFixed(0)} tok/s, measured over ${r.toStep - r.fromStep} steps by ` +
+      `the run in ${o.run.manifest} that ended ${ended})`;
+  }
+  const why = o.run ? [o.run.why] : [];
+  const rate = o.row?.measured?.tokPerSec;
+  if (rate) {
+    return [
+      `ETA ${formatDuration(tokens / rate)} (estimate, at the bench report's ` +
+      `${rate.toFixed(0)} tok/s, measured at batch 1)`,
+      ...why,
+    ].join("; ");
+  }
+  if (o.benchReport) why.push("the bench report has no measured row for this shape");
+  return why.length > 0 ? `no ETA: ${why.join("; ")}` : "no ETA: no measured rate (pass " +
+    "--rate-from with finished runs' <out>.run.json, or --bench-report with " +
+    "`bench --suite shapes --json` output)";
+}
+
 /** The corpus as the run will read it, or the raw text it would tokenize first. */
 export type PreflightData =
   | { tokens: TokenSource; path: string; mask: string | undefined }
@@ -204,6 +340,8 @@ export interface PreflightInput {
   keepCheckpoints: boolean;
   checkpointEvery: number;
   benchReport: string | undefined;
+  /** --rate-from: run manifests whose finished runs may give the ETA; null when not given. */
+  rateFrom: string[] | null;
 }
 
 /** Run every check and print one line each. The caller refuses the run if any failed. */
@@ -285,13 +423,34 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
     }
   }
 
+  const manifests: { path: string; manifest: RunManifest }[] = [];
+  for (const path of p.rateFrom ?? []) {
+    try {
+      manifests.push({ path, manifest: parseManifest(readFileSync(path, "utf8"), path) });
+    } catch (e) {
+      add({
+        name: "rate-from",
+        status: "FAIL",
+        detail: `cannot use ${path}: ${(e as Error).message}`,
+        fix: "pass the <out>.run.json files that training runs write",
+      });
+    }
+  }
+
   let limits: BudgetLimits | null = null;
+  let adapter: AdapterId | null = null;
   try {
     const gpu = await requireGPU("the preflight");
     limits = {
       maxStorageBufferBindingSize: gpu.caps.maxStorageBufferBindingSize,
       maxBufferSize: gpu.caps.maxBufferSize,
       memoryBytes: totalmem(),
+    };
+    // As the run's manifest records it (initWebGPU's noteAdapter).
+    adapter = {
+      description: gpu.adapterName,
+      vendor: gpu.caps.vendor,
+      architecture: gpu.caps.architecture,
     };
     gpu.destroy();
   } catch (e) {
@@ -353,13 +512,11 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
   const epochs = "tokens" in p.data
     ? `, ${(tokens / p.data.tokens.length).toFixed(2)} epochs of ${p.data.tokens.length}`
     : "";
-  const rate = row?.measured?.tokPerSec;
-  const eta = rate
-    ? `ETA ${formatDuration(tokens / rate)} (estimate, at the bench report's ` +
-      `${rate.toFixed(0)} tok/s, measured at batch 1)`
-    : p.benchReport
-    ? "no ETA: the bench report has no measured row for this shape"
-    : "no ETA: no measured rate (pass --bench-report with `bench --suite shapes --json` output)";
+  const eta = planEta(tokens, {
+    run: p.rateFrom === null ? null : findRunRate(manifests, adapter, rateKey(arch, cfg, p)),
+    row,
+    benchReport: !!p.benchReport,
+  });
   add({
     name: "plan",
     status: "INFO",

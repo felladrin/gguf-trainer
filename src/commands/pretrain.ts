@@ -103,7 +103,8 @@ import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
 import { cardPath } from "../data/card.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
-import { preflight, type PreflightData } from "../train/preflight.ts";
+import { preflight, type PreflightData, rateKey } from "../train/preflight.ts";
+import { noteRate } from "../train/manifest.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
@@ -475,6 +476,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   if (v.given("bench-report") && !v.bool("dry-run")) {
     die("--bench-report does nothing without --dry-run");
   }
+  if (v.given("rate-from") && !v.bool("dry-run")) {
+    die("--rate-from does nothing without --dry-run");
+  }
   const lossChunk = v.num("loss-chunk");
   // A fractional width would reach WGSL as `const N: u32 = 8192.5u;` and fail as
   // a shader-compile error rather than a usage error.
@@ -595,6 +599,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         keepCheckpoints: v.bool("keep-checkpoints"),
         checkpointEvery: ckptEvery,
         benchReport: v.opt("bench-report"),
+        rateFrom: v.given("rate-from") ? v.str("rate-from").split(",") : null,
       }).finally(() => stop.dispose());
       const failed = checks.filter((c) => c.status === "FAIL").length;
       // The JSON Lines run's result: the checks themselves, written whether or not they pass.
@@ -1215,7 +1220,32 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   src.close();
   if (heldOut !== src) heldOut?.close();
   injectSource?.close();
+  // Recorded in the run manifest when the run ends or stops on a checkpoint, for a
+  // later --dry-run --rate-from: the same mean the --json result reports.
+  const recordRate = (toStep: number, seconds: number, tokensPerSecond: number) =>
+    noteRate({
+      tokensPerSecond,
+      fromStep: startStep,
+      toStep,
+      seconds,
+      ended: new Date().toISOString(),
+      key: rateKey(arch, cfg, {
+        seqLen,
+        batch,
+        lossChunk,
+        reclaim: flags.has("reclaim"),
+        recompute: flags.has("recompute"),
+        loraRank,
+        gradRank,
+      }),
+    });
   if (stop.savedAt !== null) {
+    const el = (Date.now() - t0) / 1000;
+    recordRate(
+      stop.savedAt,
+      el,
+      ((stop.savedAt - startStep) * tokensPerStep) / Math.max(1, el),
+    );
     stop.dispose();
     console.log(
       `Stopped on request after step ${stop.savedAt}. Resume with --resume ${outPath} ` +
@@ -1273,6 +1303,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const g = await readGGUFFileHeader(outPath);
   const wroteArch = g.metadata.get("general.architecture");
   if (wroteArch !== arch.name) die(`exported arch ${wroteArch} != ${arch.name}`);
+  recordRate(steps, summary.seconds, summary.tokensPerSecond);
   console.log(
     `\nWrote ${outPath} (${(bytes / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
       `${arch.name} ✓, ctx ${cfg.maxSeq})${
@@ -1327,6 +1358,13 @@ const SHARED_FLAGS: Flag[] = [
     placeholder: "FILE",
     describe:
       "with --dry-run: `bench --suite shapes --json` output, for the measured rate (an ETA) and memory of this shape",
+  },
+  {
+    name: "rate-from",
+    type: "string",
+    placeholder: "FILE[,FILE]",
+    describe:
+      "with --dry-run: run manifests (<out>.run.json), comma-separated; the ETA uses the newest finished run in them on this adapter with the same shape, --batch, --seq-len, --loss-chunk, --reclaim, --recompute, --lora-rank and --grad-rank, before the --bench-report row",
   },
   {
     name: "json",

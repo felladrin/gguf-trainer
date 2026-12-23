@@ -47,8 +47,54 @@ export interface RunEntry {
     arch: string;
     release: string;
     /** Filled when the command opens a GPU adapter; null for one that never does. */
-    adapter: { description: string; vendor: string; architecture: string } | null;
+    adapter: AdapterId | null;
   };
+  /**
+   * A training run's measured rate, written when it ends or stops on request after a
+   * checkpoint. Absent for other commands, a run that ended before its first checkpoint,
+   * and manifests written before the field existed.
+   */
+  rate?: RunRate;
+}
+
+export interface AdapterId {
+  description: string;
+  vendor: string;
+  architecture: string;
+}
+
+/**
+ * What a training run's speed depends on. A finished run's rate stands in for a new
+ * run's only when every field is equal (src/train/preflight.ts, findRunRate); the
+ * parameter count stands in for the shape fields no flag here names (KV heads, FFN
+ * width), as it does for a bench row.
+ */
+export interface RateKey {
+  arch: string;
+  hidden: number;
+  layers: number;
+  headDim: number;
+  vocab: number;
+  params: number;
+  seqLen: number;
+  batch: number;
+  lossChunk: number;
+  reclaim: boolean;
+  recompute: boolean;
+  loraRank: number;
+  gradRank: number;
+}
+
+export interface RunRate {
+  /** The steps it trained, (fromStep, toStep], times batch and sequence length, over `seconds`. */
+  tokensPerSecond: number;
+  fromStep: number;
+  toStep: number;
+  /** Wall time of the training loop, its checkpoints and held-out scoring included. */
+  seconds: number;
+  /** When the run ended or stopped (ISO 8601). */
+  ended: string;
+  key: RateKey;
 }
 
 export interface RunManifest {
@@ -362,6 +408,32 @@ export function stampMismatch(entry: RunEntry, root: string): string | null {
   return null;
 }
 
+const RATE_KEY_TYPES: Record<keyof RateKey, "string" | "number" | "boolean"> = {
+  arch: "string",
+  hidden: "number",
+  layers: "number",
+  headDim: "number",
+  vocab: "number",
+  params: "number",
+  seqLen: "number",
+  batch: "number",
+  lossChunk: "number",
+  reclaim: "boolean",
+  recompute: "boolean",
+  loraRank: "number",
+  gradRank: "number",
+};
+
+/** A rate a dry run can divide by: anyone may write a manifest. */
+function validRate(r: RunRate): boolean {
+  const key = r?.key as unknown as Record<string, unknown> | undefined;
+  return Number.isFinite(r?.tokensPerSecond) && r.tokensPerSecond > 0 &&
+    Number.isInteger(r.fromStep) && Number.isInteger(r.toStep) && r.toStep > r.fromStep &&
+    Number.isFinite(r.seconds) && typeof r.ended === "string" &&
+    typeof key === "object" && key !== null &&
+    Object.entries(RATE_KEY_TYPES).every(([k, t]) => typeof key[k] === t);
+}
+
 /** Parse a manifest file's text, refusing anything that is not format 1. */
 export function parseManifest(text: string, path: string): RunManifest {
   let m: RunManifest;
@@ -375,7 +447,8 @@ export function parseManifest(text: string, path: string): RunManifest {
     m.runs.every((e) =>
       typeof e?.command === "string" && strings(e.argv) && strings(e.pathFlags) &&
       strings(e.external) && typeof e.stamps === "object" && e.stamps !== null &&
-      (e.rootUp === null || (Number.isInteger(e.rootUp) && e.rootUp >= 0))
+      (e.rootUp === null || (Number.isInteger(e.rootUp) && e.rootUp >= 0)) &&
+      (e.rate === undefined || validRate(e.rate))
     );
   if (!valid) {
     throw new UsageError(
@@ -393,15 +466,21 @@ export function setActiveManifest(next: { path: string; manifest: RunManifest } 
   active = next;
 }
 
-/** Record the GPU adapter in the running command's manifest entry. */
-export function noteAdapter(description: string, vendor: string, architecture: string): void {
+/** Change the running command's manifest entry, and write the file when its folder exists. */
+function updateActive(fn: (entry: RunEntry) => void): void {
   if (!active) return;
-  active.manifest.runs[active.manifest.runs.length - 1].machine.adapter = {
-    description,
-    vendor,
-    architecture,
-  };
+  fn(active.manifest.runs[active.manifest.runs.length - 1]);
   // A manifest whose folder the run has not made yet is written when it ends.
   if (!existsSync(dirname(active.path))) return;
   writeFileSync(active.path, JSON.stringify(active.manifest, null, 2) + "\n");
+}
+
+/** Record the GPU adapter in the running command's manifest entry. */
+export function noteAdapter(description: string, vendor: string, architecture: string): void {
+  updateActive((e) => (e.machine.adapter = { description, vendor, architecture }));
+}
+
+/** Record a training run's measured rate in its manifest entry. */
+export function noteRate(rate: RunRate): void {
+  updateActive((e) => (e.rate = rate));
 }
