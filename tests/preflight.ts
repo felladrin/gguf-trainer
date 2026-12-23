@@ -285,6 +285,13 @@ check(
   JSON.stringify(flagged),
 );
 check(
+  "with no --rate-from file read, the reason says so instead of an empty one",
+  (() => {
+    const none = findRunRate([], gpuA, rkey);
+    return none.kind === "none" && none.why === "no --rate-from file could be read";
+  })(),
+);
+check(
   "without an adapter to compare, nothing matches, and the reason says so",
   findRunRate([mf("a", entry())], null, rkey).kind === "none",
 );
@@ -663,6 +670,12 @@ try {
       ),
       pf(fromRun.out, "plan"),
     );
+    const spaced = dry("--data", tokens, "--out", out, "--rate-from", ` ${manifestPath(rated)},`);
+    check(
+      "--rate-from parts are trimmed and empty parts dropped, as --data's are",
+      spaced.code === 0 && pf(spaced.out, "plan").includes(`by the run in ${manifestPath(rated)} `),
+      pf(spaced.out, "rate-from") || pf(spaced.out, "plan"),
+    );
     const otherBatch = dry(
       "--data",
       tokens,
@@ -727,7 +740,7 @@ try {
       "a --rate-from file that cannot be read fails its check, exit 1",
       missing.code === 1 &&
         pf(missing.out, "rate-from").startsWith("preflight rate-from: FAIL cannot use ") &&
-        pf(missing.out, "plan") !== "",
+        pf(missing.out, "plan").endsWith("no ETA: no --rate-from file could be read"),
       pf(missing.out, "rate-from"),
     );
   }

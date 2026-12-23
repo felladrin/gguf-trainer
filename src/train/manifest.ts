@@ -480,7 +480,13 @@ export function noteAdapter(description: string, vendor: string, architecture: s
   updateActive((e) => (e.machine.adapter = { description, vendor, architecture }));
 }
 
-/** Record a training run's measured rate in its manifest entry. */
-export function noteRate(rate: RunRate): void {
+/**
+ * Record a training run's measured rate in its manifest entry. A rate that
+ * parseManifest refuses is not written, and the false return says so: the
+ * manifest must stay readable for the run's resume and rerun.
+ */
+export function noteRate(rate: RunRate): boolean {
+  if (!validRate(rate)) return false;
   updateActive((e) => (e.rate = rate));
+  return true;
 }
