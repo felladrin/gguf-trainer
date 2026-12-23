@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { preflightArgs, rateManifests, reportFile } from "../app/src/bun/preflight.ts";
 import { type JobState, newJob } from "../app/src/shared/jobs.ts";
@@ -55,17 +55,25 @@ console.log("the machine report the dry run gets");
     report("r4", "running", 6),
     job("k", "bench", ["--suite", "kernels", "--json"], { status: "succeeded", queuedAt: 9 }),
   ];
-  const all = opsWith(() => true);
-  check(
-    "the newest succeeded report, not a newer failed or running one or another suite",
-    reportFile(runs, "/runs", all) === "/runs/r2/log.out",
-    String(reportFile(runs, "/runs", all)),
-  );
-  check(
-    "no report when its output file is gone",
-    reportFile(runs, "/runs", opsWith((p) => p !== "/runs/r2/log.out")) === null,
-  );
-  check("no report before one succeeded", reportFile(runs.slice(2), "/runs", all) === null);
+  // The app joins with the OS's separators, so check both, whatever this OS is.
+  for (const [os, path] of [["posix", posix], ["win32", win32]] as const) {
+    const ops = (exists: (p: string) => boolean) => ({ ...path, exists });
+    const r2 = path.join("/runs", "r2", "log.out");
+    const all = ops(() => true);
+    check(
+      `${os}: the newest succeeded report, not a newer failed or running one or another suite`,
+      reportFile(runs, "/runs", all) === r2,
+      String(reportFile(runs, "/runs", all)),
+    );
+    check(
+      `${os}: no report when its output file is gone`,
+      reportFile(runs, "/runs", ops((p) => p !== r2)) === null,
+    );
+    check(
+      `${os}: no report before one succeeded`,
+      reportFile(runs.slice(2), "/runs", all) === null,
+    );
+  }
 }
 
 console.log("the finished runs the dry run gets as --rate-from");
