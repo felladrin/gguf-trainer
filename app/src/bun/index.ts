@@ -239,7 +239,11 @@ const rpc = BrowserView.defineRPC<AppRPC>({
           start: { engine: engine.dir, engineSource: engine.source, bun: Bun.version, ...selftest },
         });
         win.webview.executeJavascript(
-          driverSource({ corpus: selftest.corpus, commands: s.commands.map((c) => c.name) }),
+          driverSource({
+            corpus: selftest.corpus,
+            tinyCorpus: selftest.tinyCorpus,
+            commands: s.commands.map((c) => c.name),
+          }),
         );
         setInterval(() => win.webview.executeJavascript(TICK_JS), TICK_MS);
       },
