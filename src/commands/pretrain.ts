@@ -1426,7 +1426,7 @@ const SHARED_FLAGS: Flag[] = [
     type: "number",
     default: 0,
     describe:
-      "resume the step counter and LR schedule here (crash recovery mid-run); 0 starts a new schedule from these weights",
+      "continue the run from the checkpoint printed as [ckpt @ N]: it trains on from step N + 1, on the recorded LR schedule; 0 starts a new schedule from these weights",
   },
   {
     name: "checkpoint-every",
@@ -1559,7 +1559,10 @@ const HOLDOUT_FLAG: Flag = {
 
 const STOP_DETAILS = `Ctrl+C (SIGINT) stops the run cleanly: it finishes the current step, writes a
 checkpoint the same way a scheduled one is written, prints its [ckpt @ N] line and exits
-with code 2. Resume with --resume <out> --start-step N and the same --steps. A stop that
+with code 2. Resume with --resume <out> --start-step N and the same --steps: it trains on
+from step N + 1 and ends where the uninterrupted run would have. A request during the first
+step of a new run is acted on after step 1, since --start-step 0 starts a new schedule and
+could not continue a checkpoint after step 0. A stop that
 lands on the last step, or after it, finishes the run as usual (sample, final export,
 exit 0), since nothing is left to resume. A second Ctrl+C exits at once and keeps the last
 checkpoint that was fully written. Before training starts, a stop exits at once.
@@ -1589,7 +1592,8 @@ compute with the field that differs. Every checkpoint records its run schedule u
 gguf_trainer.run.*; a continuation refuses a different --steps, --start-step, --lr or
 --aux-lr before any compute. An unfinished run resumed without --start-step prints the exact
 flags that continue it; --start-step 0 starts a new schedule from these weights, and a
-finished run starts one without the flag. A mode change on a continuation or an unfinished
+finished run starts one without the flag. A checkpoint written after the last step is a
+finished run: it holds every step. A mode change on a continuation or an unfinished
 resume is refused, and a tokenizer fingerprint mismatch is refused before the GPU adapter.
 Put the checkpoint's .optstate sidecar next to it and the optimizer resumes warm.
 

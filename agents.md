@@ -87,7 +87,7 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **A stop request ends a training run cleanly.** On the first request, `pretrain`,
   `finetune` and `grpo` print a line that starts with `Stop requested`, finish the current step, write a
   checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N`
-  and the same `--steps` (`--updates` for `grpo`, whose step is one update). A stop that lands on the last step, or after it, finishes the run as
+  and the same `--steps` (`--updates` for `grpo`, whose step is one update). `[ckpt @ N]` is written after step N, so the resume trains on from step N + 1 and ends where the uninterrupted run would have (invariant 6). A request during the first step of a new run is acted on after step 1, since a checkpoint after step 0 could not be continued: `--start-step 0` starts a new schedule. A stop that lands on the last step, or after it, finishes the run as
   usual (sample, final export, exit 0): nothing is left to resume. A second request exits at once
   and keeps the last checkpoint that was fully written. A request before training starts exits at
   once, with nothing to save.
@@ -101,12 +101,15 @@ The rest of the docs are consulted, not read. This is when each one earns openin
     current mode instead, cold, and refuses `--no-cold-optimizer` because the other mode's sidecar
     must not be imported;
   - `--start-step` > 0: a continuation, refused (exit 1) before compute if `--start-step`,
-    `--steps`, `--lr` or `--aux-lr` differs, naming the flag and both values;
-  - no `--start-step` on an unfinished run (`run.step < run.steps`): exit 1 naming the exact
+    `--steps`, `--lr` or `--aux-lr` differs, naming the flag and both values, or if the run is
+    finished, pointing at `--start-step 0`;
+  - no `--start-step` on an unfinished run (`run.step + 1 < run.steps`): exit 1 naming the exact
     flags that continue it, plus a line saying `--start-step 0` starts a new schedule from these
     weights;
-  - explicit `--start-step 0`, or a finished run (`run.step == run.steps`): a new run on these
-    weights, printing the recorded schedule in one line for the log;
+  - explicit `--start-step 0`, or a finished run: a new run on these weights, printing the
+    recorded schedule in one line for the log. A run is finished when its weights hold every
+    step: the final export records `run.step == run.steps`, and a checkpoint written after the
+    last step records `run.steps - 1`;
   - on a continuation, differences in `--batch`, `--seq-len`, `--lora-rank`, the data file name
     or size print one line each and continue. A recorded/current tokenizer fingerprint mismatch
     is always refused before the GPU adapter, including a same-size vocab with different merges
@@ -193,7 +196,12 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    step's windows are drawn from the global step, so with the same flags a resumed run trains on
    the batches the uninterrupted run would have, and their loss curves compare step by step. A
    checkpoint from before this rule resumes on different (still random) batches than its own run
-   drew, so that comparison holds only for runs started after it.
+   drew, so that comparison holds only for runs started after it. A resume from `[ckpt @ N]`
+   trains from step N + 1, and logs, scores (`--eval-every`) and checkpoints at the steps the
+   uninterrupted run does. With the same flags, on the same machine and adapter, it ends byte for
+   byte where the uninterrupted run ends, GGUF and `.optstate` (`tests/resume-bit-exact.ts`, for
+   `pretrain` and `finetune`). Checkpoints from older versions resume the same way, since
+   `[ckpt @ N]` always held N + 1 steps; before v3.0.0, a resume trained step N a second time.
 7. **`--seq-len` must fit `--max-seq`,** checked before the GPU is requested, and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.
@@ -483,7 +491,7 @@ bun cli.ts rerun --manifest out/base.gguf.run.json --export docs/measurements/ba
 bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on another machine
 ```
 
-`--root` names the folder the run reads and writes under; it may be left out only when every file is under the manifest's folder. A manifest can come from anyone, so `rerun` checks every comma-separated part of every value of a path-kind flag (from the command's own flag definitions) and refuses, with exit 1 and the flag named: a part that is absolute or climbs out with `..`; a part the manifest does not list in `pathFlags`, unless it is a Hugging Face dataset id (`owner/name`) naming nothing on disk; an output not listed in `pathFlags`; a stamp key outside the root; a value of a code-loading flag (marked `loadsCode` in its definition, as `grpo --reward` is) other than its built-in names, since anything else is imported and `rerun` never loads code a manifest names; and a command this CLI lacks. It also refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. It re-runs the configuration; bit-exact results are not claimed. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it or read a file from outside their folder.
+`--root` names the folder the run reads and writes under; it may be left out only when every file is under the manifest's folder. A manifest can come from anyone, so `rerun` checks every comma-separated part of every value of a path-kind flag (from the command's own flag definitions) and refuses, with exit 1 and the flag named: a part that is absolute or climbs out with `..`; a part the manifest does not list in `pathFlags`, unless it is a Hugging Face dataset id (`owner/name`) naming nothing on disk; an output not listed in `pathFlags`; a stamp key outside the root; a value of a code-loading flag (marked `loadsCode` in its definition, as `grpo --reward` is) other than its built-in names, since anything else is imported and `rerun` never loads code a manifest names; and a command this CLI lacks. It also refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. For `pretrain` and `finetune`, a re-run on the same machine and adapter is bit-exact: the same GGUF and `.optstate` bytes, also when the original was stopped and resumed (`tests/eval-every.ts`, `tests/resume-bit-exact.ts`). On another machine or adapter, and for the other commands, it re-runs the same configuration without that claim: adapters can round differently. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it or read a file from outside their folder.
 
 ### Run the desktop app
 
@@ -585,6 +593,7 @@ line, failing or not, each check as `{name, status, detail, fix?}`.
 | `--resume config mismatch (hidden: built 512 vs checkpoint 640)`                                                          | your architecture flags differ from the checkpoint                                                                                                                  | run `inspect` and copy the flags it prints                                                                                                                                                                                                                                                                                                                                                                 |
 | `--resume schedule mismatch (steps: given 6000 vs checkpoint 5000)` (also `start-step`, `lr`, `aux-lr`)                   | your resume flags differ from the schedule recorded in the checkpoint                                                                                               | run `inspect` and copy its resume flags (invariant 6). For a deliberate new schedule on these weights, pass `--start-step 0` with the new `--steps`; a finished recorded run starts a new run without `--start-step`                                                                                                                                                                                       |
 | `--resume <file> is an unfinished run at step N of M. Continue it with: --steps ... --start-step ...`                     | you resumed an unfinished recorded run without `--start-step`; both a continuation and a new schedule are legitimate                                                | paste the printed flags back, or pass `--start-step 0` to start a new schedule from these weights                                                                                                                                                                                                                                                                                                          |
+| `--resume <file> holds all N steps of its schedule, so there is nothing to continue`                                      | the checkpoint holds every step: a final export, or a checkpoint written after the last step                                                                        | pass `--start-step 0` to start a new schedule from these weights, or resume without `--start-step`                                                                                                                                                                                                                                                                                                         |
 | `--resume mode mismatch (checkpoint pretrain vs current finetune)` (or the reverse)                                       | a continuation or unfinished resume would change the recorded run mode and could import the wrong optimizer sidecar                                                 | use the recorded mode, or pass `--start-step 0` for an explicit cold new run in the current mode; `--no-cold-optimizer` is refused                                                                                                                                                                                                                                                                         |
 | `--resume tokenizer mismatch (checkpoint ... vs current ...)`                                                             | the current tokenizer fingerprint differs from the checkpoint's record, even at the same vocab size                                                                 | reuse the checkpoint's tokenizer byte for byte; rebuild the data with that tokenizer (invariant 1)                                                                                                                                                                                                                                                                                                         |
 | `another run (pid 4242, started 2026-12-13 14:02) is writing <out>` (or `another run on <host> ...`)                      | a run on this `--out` is still running, here or on another host                                                                                                     | stop it first, or pick another `--out`. A run on another host cannot be checked from here: remove `<out>.lock` only once that run is gone                                                                                                                                                                                                                                                                  |
