@@ -10,7 +10,7 @@ I trained [Minueza-3-95M-Base](https://huggingface.co/Felladrin/Minueza-3-95M-Ba
 
 ## Requirements
 
-Bun (CI uses 1.4.5), and one install step: `bun install`. Bun has no WebGPU of its own, so that step fetches it as a native addon: dawn.node, from the [`webgpu`](https://github.com/dawn-gpu/node-webgpu) npm package, built by the Dawn team. On Linux, dawn.node also needs the Vulkan loader. There's no build step.
+Bun (CI uses 1.5.0), and one install step: `bun install`. Bun has no WebGPU of its own, so that step fetches it as a native addon: dawn.node, from the [`webgpu`](https://github.com/dawn-gpu/node-webgpu) npm package, built by the Dawn team. On Linux, dawn.node also needs the Vulkan loader. There's no build step.
 
 Looking for the version that runs on Deno? It's [v1.0.0](https://github.com/felladrin/gguf-trainer/releases/tag/v1.0.0), the code that trained Minueza-3.
 
@@ -32,11 +32,13 @@ bun cli.ts demo     # trains a tiny model on the GPU, exports 3 GGUFs, verifies 
 bun cli.ts help     # every command
 ```
 
-To continue training a published model, with [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) to fetch it:
+To continue training a published model on your own text (`your.txt`), with [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) to fetch it:
 
 ```sh
 hf download Felladrin/Minueza-3-95M-Base --local-dir base/
 bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
+bun cli.ts tokenize --text your.txt --tokenizer base/tokenizer.json --out your
+mkdir -p out
 bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
   --resume base/Minueza-3-95M-Base.F32.gguf \
   --hidden 640 --layers 12 --steps 5000 --seq-len 2048 --batch 8
@@ -85,6 +87,7 @@ What rules a model out, in the order worth checking. **Architecture** first, sin
 Checking one that's not listed takes a single command. Convert it with llama.cpp's `convert_hf_to_gguf.py`, then:
 
 ```sh
+mkdir -p data
 bun cli.ts inspect --model your-base.gguf --dump-tokenizer data/your-base.tokenizer.json
 ```
 
