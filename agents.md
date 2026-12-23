@@ -88,7 +88,7 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **A stop request ends a training run cleanly.** On the first request, `pretrain`,
   `finetune` and `grpo` print a line that starts with `Stop requested`, finish the current step, write a
   checkpoint, print its `[ckpt @ N]` line and exit 2. Resume with `--resume <out> --start-step N`
-  and the same `--steps` (`--updates` for `grpo`, whose step is one update). A stop that lands on the last step, or after it, finishes the run as
+  and the same `--steps` (`--updates` for `grpo`, whose step is one update). `[ckpt @ N]` is written after step N, so the resume trains on from step N + 1 and ends where the uninterrupted run would have (invariant 6). A request during the first step of a new run is acted on after step 1, since a checkpoint after step 0 could not be continued: `--start-step 0` starts a new schedule. A stop that lands on the last step, or after it, finishes the run as
   usual (sample, final export, exit 0): nothing is left to resume. A second request exits at once
   and keeps the last checkpoint that was fully written. A request before training starts exits at
   once, with nothing to save.
@@ -102,12 +102,15 @@ The rest of the docs are consulted, not read. This is when each one earns openin
     current mode instead, cold, and refuses `--no-cold-optimizer` because the other mode's sidecar
     must not be imported;
   - `--start-step` > 0: a continuation, refused (exit 1) before compute if `--start-step`,
-    `--steps`, `--lr` or `--aux-lr` differs, naming the flag and both values;
-  - no `--start-step` on an unfinished run (`run.step < run.steps`): exit 1 naming the exact
+    `--steps`, `--lr` or `--aux-lr` differs, naming the flag and both values, or if the run is
+    finished, pointing at `--start-step 0`;
+  - no `--start-step` on an unfinished run (`run.step + 1 < run.steps`): exit 1 naming the exact
     flags that continue it, plus a line saying `--start-step 0` starts a new schedule from these
     weights;
-  - explicit `--start-step 0`, or a finished run (`run.step == run.steps`): a new run on these
-    weights, printing the recorded schedule in one line for the log;
+  - explicit `--start-step 0`, or a finished run: a new run on these weights, printing the
+    recorded schedule in one line for the log. A run is finished when its weights hold every
+    step: the final export records `run.step == run.steps`, and a checkpoint written after the
+    last step records `run.steps - 1`;
   - on a continuation, differences in `--batch`, `--seq-len`, `--lora-rank`, the data file name
     or size print one line each and continue. A recorded/current tokenizer fingerprint mismatch
     is always refused before the GPU adapter, including a same-size vocab with different merges
@@ -194,7 +197,15 @@ Violating any of these wastes a run. They are checked where possible; a few cann
    step's windows are drawn from the global step, so with the same flags a resumed run trains on
    the batches the uninterrupted run would have, and their loss curves compare step by step. A
    checkpoint from before this rule resumes on different (still random) batches than its own run
-   drew, so that comparison holds only for runs started after it.
+   drew, so that comparison holds only for runs started after it. A resume from `[ckpt @ N]`
+   trains from step N + 1, and logs, scores (`--eval-every`) and checkpoints at the steps the
+   uninterrupted run does. With the same flags, on the same machine and adapter, it ends byte for
+   byte where the uninterrupted run ends, GGUF and `.optstate` (`tests/resume-bit-exact.ts`, for
+   `pretrain` and `finetune`). A checkpoint from an older version resumes the same way, from step
+   N + 1. Before v3.0.0 a resume trained step N a second time, so `[ckpt @ N]` holds N + 1 steps
+   only when its run was never resumed. One written after older resumes holds one step more for
+   each (the step each repeated) and keeps it: its resume ends that many optimizer updates ahead
+   of the uninterrupted run, not byte for byte where it ends.
 7. **`--seq-len` must fit `--max-seq`,** checked before the GPU is requested, and the WebGPU buffer limit caps context through the
    logits, not attention. Attention routes on T: at `T >= 2048` the flash path allocates only a
    per-row logsumexp (`Hq x T` floats), so the `[Hq, T, T]` buffer is allocated only BELOW 2048.
@@ -455,6 +466,16 @@ the checkpoint's `tokenizer.chat_template` metadata, the `.template.txt` from `c
 with `--template`, or the default ChatML template in `src/data/chat.ts` when the checkpoint carries
 none. The template in use is echoed on stderr, and the desktop Chat page names it too.
 
+`--chat --session DIR` loads the model once and answers turn files instead of one conversation:
+write `DIR/turn-1.json`, then `turn-2.json` and so on, each the whole conversation so far as
+`{"messages": [...], "maxTokens": N}` (`maxTokens` optional), written whole (a temp file, then a
+rename). Each answer is one stdout line, `{"turn": N, "reply": "..."}`, the same text a one-shot
+`--completion-only` run gives for that conversation, or `{"turn": N, "error": "..."}` for a file that
+is not one. It ends with exit 0 after `--idle-seconds` without a turn, or when the
+`GGUF_TRAINER_STOP_FILE` file exists, once the turns already written are answered. It writes
+`DIR/answerer.json` when it starts, and refuses a folder that has one (exit 1): a second session
+there would answer the old turn files again and never read a new `turn-1.json`.
+
 ### Publish
 
 ```
@@ -485,7 +506,7 @@ bun cli.ts rerun --manifest out/base.gguf.run.json --export docs/measurements/ba
 bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on another machine
 ```
 
-`--root` names the folder the run reads and writes under; it may be left out only when every file is under the manifest's folder. A manifest can come from anyone, so `rerun` checks every comma-separated part of every value of a path-kind flag (from the command's own flag definitions) and refuses, with exit 1 and the flag named: a part that is absolute or climbs out with `..`; a part the manifest does not list in `pathFlags`, unless it is a Hugging Face dataset id (`owner/name`) naming nothing on disk; an output not listed in `pathFlags`; a stamp key outside the root; a value of a code-loading flag (marked `loadsCode` in its definition, as `grpo --reward` is) other than its built-in names, since anything else is imported and `rerun` never loads code a manifest names; and a command this CLI lacks. It also refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. It re-runs the configuration; bit-exact results are not claimed. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it or read a file from outside their folder.
+`--root` names the folder the run reads and writes under; it may be left out only when every file is under the manifest's folder. A manifest can come from anyone, so `rerun` checks every comma-separated part of every value of a path-kind flag (from the command's own flag definitions) and refuses, with exit 1 and the flag named: a part that is absolute or climbs out with `..`; a part the manifest does not list in `pathFlags`, unless it is a Hugging Face dataset id (`owner/name`) naming nothing on disk; an output not listed in `pathFlags`; a stamp key outside the root; a value of a code-loading flag (marked `loadsCode` in its definition, as `grpo --reward` is) other than its built-in names, since anything else is imported and `rerun` never loads code a manifest names; and a command this CLI lacks. It also refuses when a recorded `.tokens` file's stamp does not match the file found under `--root`. For `pretrain` and `finetune`, a re-run on the same machine and adapter is bit-exact: the same GGUF and `.optstate` bytes, also when the original was stopped and resumed (`tests/eval-every.ts`, `tests/resume-bit-exact.ts`). On another machine or adapter, and for the other commands, it re-runs the same configuration without that claim: adapters can round differently. The app's Run again goes through the same manifest and the same stamp check, and falls back to the job's saved `argv.json` for runs that predate it or read a file from outside their folder.
 
 ### Run the desktop app
 
@@ -501,11 +522,12 @@ into the app (`app/scripts/stage-engine.ts`). A dev build runs the checkout's `c
 app runs the copy inside its bundle.
 
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
-it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
-page and Chat, Cancel and Resume, the run page's section bar and a failed guide step, the Models
-page, a project's notes, a preset), clicking what a person clicks, in a temporary workspace, then
-quits and prints each step's result. It needs a GPU and a display. `packaged` runs the app in
-`build/stable-*`, or the app at the path passed after it.
+it drives its own window through the guides (Check my setup, a tiny model from scratch with its
+dry-run checks and a shape that cannot run, the model page and Chat, Cancel and Resume, the run
+page's section bar and a failed guide step, the Models page, a project's notes, a preset), clicking
+what a person clicks, in a temporary workspace, then quits and prints each step's result. It needs
+a GPU and a display. `packaged` runs the app in `build/stable-*`, or the app at the path passed
+after it.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
@@ -541,6 +563,18 @@ notifies too, as `ended`: the app is not its parent, so its exit code is unknown
 quick queries never notify.
 Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
 
+Its training steps (scratch Train, continue Train, chat Fine-tune) run the step's argv with
+`--dry-run --json` after each field change, as a quick query that is not recorded as a run, and show
+the checks and the plan beside Run (`app/src/bun/preflight.ts`). The app passes the newest
+successful machine report as `--bench-report`, so the dry run opens no GPU adapter while a run holds
+the GPU, and the manifests of its ended training runs as `--rate-from`. A FAIL turns Run off and
+shows its fix; a WARN is a note. A manifest the CLI cannot read only feeds the estimate, so it is a
+note too, and the estimate leaves it out. A report it cannot use would leave the buffer and memory
+checks without limits, so the dry run runs again without it. With no report yet, the dry run opens
+the adapter to read its limits, and the plan has the CLI's own no-ETA line. An `--out` folder the
+run will create is checked at its nearest existing parent. One dry run runs at a time: a newer one
+ends the older, and one still going after 55 s is stopped, under the window's 60 s request limit.
+
 The continue and chat guides open on a .gguf of your own, and offer a download from a public Hugging Face model repo instead: "List the repo's .gguf files" runs `fetch-model --list --json` as a quick query that downloads nothing, and the download itself is a `fetch-model --json` job whose `model` path becomes the guide's model.
 
 Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
@@ -548,9 +582,14 @@ Hardware reality). The
 app starts that job once, at first launch (never in the self-test), and it queues behind a running
 GPU job like every other one; "Measure this machine" runs it again.
 
-Its Chat page keeps the conversation per model session and sends the full turn list to one
-`generate --chat` job per turn, so each turn still loads the model once. The app writes the complete
-conversation to a run input file and passes its path, so a long session does not exceed argv limits.
+Its Chat page keeps the conversation per model and sends the full turn list to one
+`generate --chat --session` job per model, which loads the model once and answers each turn as a
+`turn-<n>.json` file in its run folder, so a long conversation does not exceed argv limits. The
+session ends after `--idle-seconds` without a turn (300 by default), when the page closes, and when
+another GPU job is queued: the app creates its stop file, and it answers the turns already written
+before it exits 0. Cancel stops it like any job. A session's end never notifies. Its run page
+offers "Chat with this model" in place of Run again and Edit and run: a session started from there
+would have no page to send it turns.
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
 
@@ -616,8 +655,16 @@ the one measured over the most steps) on the same adapter, with the same archite
 dim, vocab, parameter count, `--batch`, `--seq-len`, `--loss-chunk`, `--reclaim`, `--recompute`,
 `--lora-rank` and `--grad-rank`, gives the rate, and the plan names its manifest and when it ended.
 Otherwise `--bench-report` gives the rate of its row for this shape, measured at batch 1, and the
-plan says why no run matched. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
-`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
+plan says why no run matched. Given `--bench-report`, the dry run opens no GPU adapter: the report's
+`limits` and `memoryBytes` stand in for the adapter's, and its `adapter` (description, vendor and
+architecture, which `bench --suite shapes --json` records) is the one `--rate-from` matches runs
+against. A report from before that field matches no run, and the plan says to measure again. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
+`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. The
+exception is a corpus too small in bytes: a byte-level token holds at least one byte, so a part of
+b bytes tokenizes to at most b + 1 tokens, and a total under one training window (`--seq-len` + 1
+tokens: the inputs and their next-token targets) fails. A `.tokens` file under one window fails
+the data check too. The run counts the tokens and refuses either one in the same words before it
+asks for the GPU. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
 
@@ -626,6 +673,7 @@ line, failing or not, each check as `{name, status, detail, fix?}`.
 | `--resume config mismatch (hidden: built 512 vs checkpoint 640)`                                                          | your architecture flags differ from the checkpoint                                                                                                                  | run `inspect` and copy the flags it prints                                                                                                                                                                                                                                                                                                                                                                 |
 | `--resume schedule mismatch (steps: given 6000 vs checkpoint 5000)` (also `start-step`, `lr`, `aux-lr`)                   | your resume flags differ from the schedule recorded in the checkpoint                                                                                               | run `inspect` and copy its resume flags (invariant 6). For a deliberate new schedule on these weights, pass `--start-step 0` with the new `--steps`; a finished recorded run starts a new run without `--start-step`                                                                                                                                                                                       |
 | `--resume <file> is an unfinished run at step N of M. Continue it with: --steps ... --start-step ...`                     | you resumed an unfinished recorded run without `--start-step`; both a continuation and a new schedule are legitimate                                                | paste the printed flags back, or pass `--start-step 0` to start a new schedule from these weights                                                                                                                                                                                                                                                                                                          |
+| `--resume <file> holds all N steps of its schedule, so there is nothing to continue`                                      | the checkpoint holds every step: a final export, or a checkpoint written after the last step                                                                        | pass `--start-step 0` to start a new schedule from these weights, or resume without `--start-step`                                                                                                                                                                                                                                                                                                         |
 | `--resume mode mismatch (checkpoint pretrain vs current finetune)` (or the reverse)                                       | a continuation or unfinished resume would change the recorded run mode and could import the wrong optimizer sidecar                                                 | use the recorded mode, or pass `--start-step 0` for an explicit cold new run in the current mode; `--no-cold-optimizer` is refused                                                                                                                                                                                                                                                                         |
 | `--resume tokenizer mismatch (checkpoint ... vs current ...)`                                                             | the current tokenizer fingerprint differs from the checkpoint's record, even at the same vocab size                                                                 | reuse the checkpoint's tokenizer byte for byte; rebuild the data with that tokenizer (invariant 1)                                                                                                                                                                                                                                                                                                         |
 | `another run (pid 4242, started 2026-12-13 14:02) is writing <out>` (or `another run on <host> ...`)                      | a run on this `--out` is still running, here or on another host                                                                                                     | stop it first, or pick another `--out`. A run on another host cannot be checked from here: remove `<out>.lock` only once that run is gone                                                                                                                                                                                                                                                                  |

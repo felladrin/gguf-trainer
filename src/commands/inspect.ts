@@ -18,6 +18,7 @@ import {
   continuationFlags,
   formatF32,
   readRunRecord,
+  runFinished,
   type RunRecordRead,
 } from "../train/run-record.ts";
 import type { Command, Values } from "../cli/args.ts";
@@ -354,8 +355,14 @@ async function modelCard(
     const r = record.record;
     out.push(table([
       ["Mode", r.mode],
-      ["Step", `${n(r.step)} of ${n(r.steps)} (${r.step < r.steps ? "unfinished" : "finished"})`],
-      ["Tokens seen", `${n(r.step * r.batch * r.seqLen)} (step x batch x sequence length)`],
+      ["Step", `${n(r.step)} of ${n(r.steps)} (${runFinished(r) ? "finished" : "unfinished"})`],
+      // A checkpoint's record names the step it was written after, and a final export's the
+      // count, so either way the weights hold min(step + 1, steps) steps.
+      [
+        "Tokens seen",
+        `${n(Math.min(r.step + 1, r.steps) * r.batch * r.seqLen)} ` +
+        "(steps trained x batch x sequence length)",
+      ],
       ["Batch", n(r.batch)],
       ["Sequence length", n(r.seqLen)],
       ["Learning rate", `${formatF32(r.lr)} (aux ${formatF32(r.auxLr)})`],
@@ -470,7 +477,7 @@ export function resumeFlags(g: GGUFInfo): string {
   // An unfinished run also needs its recorded schedule to continue rather than
   // start a new one (agents.md, invariant 6).
   const record = readRunRecord(g);
-  if (record.kind === "record" && record.record.step < record.record.steps) {
+  if (record.kind === "record" && !runFinished(record.record)) {
     parts.push(continuationFlags(record.record));
   }
   return parts.join(" ");

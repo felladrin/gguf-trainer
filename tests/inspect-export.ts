@@ -296,7 +296,9 @@ try {
     check(
       "the training rows are the run record's",
       row(card, "Mode") === "pretrain" && row(card, "Step") === "2,500 of 5,000 (unfinished)" &&
-        row(card, "Tokens seen") === `${n(2500 * 8 * 2048)} (step x batch x sequence length)` &&
+        // The checkpoint after step 2,500 holds 2,501 steps.
+        row(card, "Tokens seen") ===
+          `${n(2501 * 8 * 2048)} (steps trained x batch x sequence length)` &&
         row(card, "Batch") === "8" && row(card, "Sequence length") === "2,048" &&
         row(card, "Learning rate") === "0.01 (aux 0.003)" &&
         row(card, "LoRA rank") === "0 (all weights trained)" &&

@@ -86,7 +86,7 @@ export interface RateKey {
 }
 
 export interface RunRate {
-  /** The steps it trained, (fromStep, toStep], times batch and sequence length, over `seconds`. */
+  /** The steps it trained, [fromStep, toStep), times batch and sequence length, over `seconds`. */
   tokensPerSecond: number;
   fromStep: number;
   toStep: number;

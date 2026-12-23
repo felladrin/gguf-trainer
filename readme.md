@@ -46,7 +46,7 @@ bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
 
 ## Desktop app
 
-A window over the same CLI, with step-by-step guides for the common workflows (the recipes in [agents.md](agents.md)): check your setup, train a new model, continue training, fine-tune for chat, evaluate, and publish. Every step shows the exact command line it runs, and an "Advanced" list has a form for every command. The Chat page keeps the conversation in the session, sends every turn to one `generate --chat` job through a conversation file, and shows whether the checkpoint's own template or the default ChatML template is in use.
+A window over the same CLI, with step-by-step guides for the common workflows (the recipes in [agents.md](agents.md)): check your setup, train a new model, continue training, fine-tune for chat, evaluate, and publish. Every step shows the exact command line it runs, and an "Advanced" list has a form for every command. The Chat page keeps the conversation in the session, sends every turn to one `generate --chat --session` job per model that keeps the model loaded while the page is open, and shows whether the checkpoint's own template or the default ChatML template is in use.
 
 To run it from a checkout, after the `bun install` above:
 

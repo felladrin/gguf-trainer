@@ -12,7 +12,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { main } from "../cli.ts";
 import { gemma3 } from "../src/arch/gemma3.ts";
+import { gpuRuntimeLoadAttempts } from "../src/cli/gpu.ts";
 import { stampTokenFile, tokenBytes, writeTokenFile } from "../src/data/tokens.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
@@ -35,6 +37,7 @@ import {
   formatDuration,
   memoryChecks,
   planEta,
+  reportMachine,
 } from "../src/train/preflight.ts";
 
 let failures = 0;
@@ -154,6 +157,43 @@ try {
   threw = (e as Error).message;
 }
 check("a file that is not a shapes report is refused", threw.includes("no rows"), threw);
+
+// #217: a report stands in for the adapter.
+const machineReport = {
+  device: "GPU A",
+  adapter: { description: "GPU A", vendor: "v", architecture: "x" },
+  limits: { maxStorageBufferBindingSize: 4, maxBufferSize: 8 },
+  memoryBytes: 16,
+  rows: [],
+};
+check(
+  "a report gives the limits, the memory size and the adapter it was measured on",
+  JSON.stringify(reportMachine(machineReport)) ===
+    JSON.stringify({
+      device: "GPU A",
+      limits: { maxStorageBufferBindingSize: 4, maxBufferSize: 8, memoryBytes: 16 },
+      adapter: machineReport.adapter,
+    }),
+  JSON.stringify(reportMachine(machineReport)),
+);
+check(
+  "a report from before bench recorded the adapter's vendor and architecture names none",
+  reportMachine({ ...machineReport, adapter: undefined }).adapter === null,
+);
+const refusesReport = (r: unknown) => {
+  try {
+    reportMachine(r);
+    return "";
+  } catch (e) {
+    return (e as Error).message;
+  }
+};
+check(
+  "a report without limits or a memory size is refused",
+  refusesReport({ ...machineReport, limits: undefined }).includes("no device, adapter limits") &&
+    refusesReport({ ...machineReport, memoryBytes: 0 }) !== "" &&
+    refusesReport({ ...machineReport, limits: { maxBufferSize: 8 } }) !== "",
+);
 
 // The ETA from this machine's finished runs (#218): the run manifests --rate-from names.
 const gpuA: AdapterId = { description: "GPU A", vendor: "v", architecture: "x" };
@@ -429,6 +469,41 @@ try {
   const dry = (...extra: string[]) =>
     cli("pretrain", "--dry-run", "--steps", "10", "--batch", "2", ...shapeFlags, ...extra);
 
+  // A window reads --seq-len inputs and, one token later, their targets: 17 tokens at
+  // --seq-len 16. Each file gets its own sibling tokenizer, as a run requires.
+  const tokenFile = async (name: string, n: number) => {
+    const p = path.join(dir, `${name}.tokens`);
+    fs.writeFileSync(path.join(dir, `${name}.tokenizer.json`), JSON.stringify(tok.export()));
+    await writeTokenFile(p, ids.slice(0, n), bytes);
+    await stampTokenFile(p, tok.export(), tok.vocabSize, bytes);
+    return p;
+  };
+  const t16 = await tokenFile("t16", 16);
+  const t17 = await tokenFile("t17", 17);
+  const short16 = "16 tokens, fewer than the 17 one training window needs at --seq-len 16";
+  const run = (...extra: string[]) =>
+    cli("pretrain", "--steps", "1", "--batch", "1", ...shapeFlags, ...extra);
+  const refused = run("--data", t16, "--out", path.join(dir, "r16.gguf"));
+  check(
+    "a run on fewer tokens than one window is refused before the GPU, naming both counts",
+    refused.code === 1 &&
+      refused.err.includes(
+        `${t16}: ${short16}; pass --seq-len 15 or less, or a larger corpus`,
+      ) && !refused.out.includes("Device:"),
+    `${refused.code}: ${refused.err.trim().split("\n").at(-1)}`,
+  );
+  const tinyRun = path.join(dir, "tiny-run.txt");
+  fs.writeFileSync(tinyRun, "the quick fox\n");
+  const rawRefused = run("--data", tinyRun, "--out", path.join(dir, "rt.gguf"));
+  check(
+    "a .txt run tokenizes, then refuses the same way with the real count",
+    rawRefused.code === 1 &&
+      /tiny-run\.tokens: \d+ tokens, fewer than the 17 one training window needs at --seq-len 16; /
+        .test(rawRefused.err) &&
+      !rawRefused.out.includes("Device:"),
+    `${rawRefused.code}: ${rawRefused.err.trim().split("\n").at(-1)}`,
+  );
+
   const ok = dry("--data", tokens, "--out", out);
   if (/no GPU adapter found/.test(ok.out + ok.err)) {
     if (process.env.GGUF_TRAINER_REQUIRE_GPU === "1") {
@@ -621,6 +696,89 @@ try {
       `${pending.code} ${pf(pending.out, "data")}`,
     );
 
+    const dry16 = dry("--data", t16, "--out", out);
+    check(
+      "fewer tokens than one window fail the data check, with the --seq-len that fits",
+      dry16.code === 1 &&
+        pf(dry16.out, "data") ===
+          `preflight data: FAIL ${t16}: ${short16}; fix: pass --seq-len 15 or less, or a larger corpus`,
+      pf(dry16.out, "data"),
+    );
+    const dry17 = dry("--data", t17, "--out", out);
+    check(
+      "and one window's worth passes",
+      dry17.code === 0 &&
+        pf(dry17.out, "data").startsWith(`preflight data: PASS ${t17}: 17 tokens`),
+      `${dry17.code} ${pf(dry17.out, "data")}`,
+    );
+    const mask16 = path.join(dir, "t16.mask");
+    await writeTokenFile(mask16, new Array(16).fill(1), bytes);
+    const fineShort = cli(
+      "finetune",
+      "--dry-run",
+      "--steps",
+      "10",
+      ...shapeFlags,
+      "--data",
+      t16,
+      "--mask",
+      mask16,
+      "--resume",
+      base,
+      "--out",
+      out,
+    );
+    check(
+      "finetune: the same data check",
+      fineShort.code === 1 &&
+        pf(fineShort.out, "data").startsWith(`preflight data: FAIL ${t16}: ${short16}`),
+      pf(fineShort.out, "data"),
+    );
+    // Untokenized, the bound: a byte-level token holds at least one byte, and the part
+    // gains one end token, so these 14 bytes hold at most 15 tokens.
+    const tinyDry = path.join(dir, "tiny.txt");
+    fs.writeFileSync(tinyDry, "the quick fox\n");
+    const dryTiny = dry("--data", tinyDry, "--out", out);
+    check(
+      "a .txt too small for one window fails before it is tokenized, and writes nothing",
+      dryTiny.code === 1 &&
+        pf(dryTiny.out, "data") ===
+          `preflight data: FAIL ${tinyDry} is not tokenized yet, and holds at most 15 tokens, ` +
+            "fewer than the 17 one training window needs at --seq-len 16; " +
+            "fix: a larger corpus, or a smaller --seq-len" &&
+        !fs.existsSync(path.join(dir, "tiny.tokens")) &&
+        !fs.existsSync(path.join(dir, "tiny.tokenizer.json")),
+      `${dryTiny.code} ${pf(dryTiny.out, "data")}`,
+    );
+    // The parity probe reads min(16, --seq-len) tokens, so a window's worth trains.
+    const t9 = await tokenFile("t9", 9);
+    const edge = cli(
+      "pretrain",
+      "--steps",
+      "1",
+      "--batch",
+      "1",
+      "--hidden",
+      "64",
+      "--layers",
+      "2",
+      "--head-dim",
+      "32",
+      "--seq-len",
+      "8",
+      "--data",
+      t9,
+      "--out",
+      path.join(dir, "edge.gguf"),
+    );
+    check(
+      "9 tokens train at --seq-len 8, one window exactly",
+      edge.code === 0 && fs.existsSync(path.join(dir, "edge.gguf")),
+      `${edge.code}: ${
+        (edge.err + edge.out).trim().split("\n").filter((l) => !l.startsWith("Warning")).at(-1)
+      }`,
+    );
+
     // The verdict #150 reports for a shape is the verdict this pass gives it.
     const report = path.join(dir, "shapes.json");
     const bench = cli(
@@ -666,6 +824,68 @@ try {
         `(estimate, at the bench report's ${custom?.measured?.tokPerSec.toFixed(0)} tok/s`,
       ),
       pf(withReport.out, "plan"),
+    );
+
+    // #217: with a report, the pass opens no adapter, and gives the verdicts the adapter gives.
+    // In-process, so the WebGPU runtime's load counter can say no adapter was asked for.
+    const printed: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => printed.push(a.join(" "));
+    try {
+      await main([
+        "pretrain",
+        "--dry-run",
+        "--steps",
+        "10",
+        "--batch",
+        "2",
+        ...shapeFlags,
+        "--data",
+        tokens,
+        "--out",
+        out,
+        "--bench-report",
+        report,
+      ]);
+    } finally {
+      console.log = log;
+    }
+    const inProcess = printed.join("\n");
+    check(
+      "with a report, the dry run loads no WebGPU runtime and says where its limits came from",
+      gpuRuntimeLoadAttempts() === 0 &&
+        pf(inProcess, "adapter").startsWith(
+          "preflight adapter: INFO limits and memory from the bench report (",
+        ),
+      `${gpuRuntimeLoadAttempts()} loads; ${pf(inProcess, "adapter")}`,
+    );
+    const verdictOf = (out: string, name: string) => pf(out, name).split(" ")[2];
+    check(
+      "and every check gives the verdict the adapter gives",
+      ["data", "buffers", "memory", "disk"].every((n) =>
+        verdictOf(inProcess, n) !== undefined && verdictOf(inProcess, n) === verdictOf(ok.out, n)
+      ),
+      ["data", "buffers", "memory", "disk"].map((n) => `${n} ${verdictOf(inProcess, n)}`).join(
+        ", ",
+      ),
+    );
+    const bigArgs = [
+      "--data",
+      tokens,
+      "--out",
+      out,
+      "--seq-len",
+      "4194304",
+      "--max-seq",
+      "4194304",
+    ];
+    const bigReport = dry(...bigArgs, "--bench-report", report);
+    check(
+      "a shape over the limits fails the same way from the report as from the adapter",
+      bigReport.code === 1 && pf(bigReport.out, "buffers") === pf(big.out, "buffers") &&
+        pf(bigReport.out, "memory") === pf(big.out, "memory") &&
+        pf(bigReport.out, "buffers").includes(": FAIL "),
+      `${pf(bigReport.out, "buffers")} | ${pf(big.out, "buffers")}`,
     );
 
     // #218: a finished run's own rate, from its manifest. A real tiny run of the dry
@@ -769,6 +989,24 @@ try {
             "(the newest on Other GPU)",
         ),
       pf(fromForeign.out, "plan"),
+    );
+    const viaReport = dry(
+      "--data",
+      tokens,
+      "--out",
+      out,
+      "--rate-from",
+      manifestPath(rated),
+      "--bench-report",
+      report,
+    );
+    check(
+      "with a report, its adapter matches the finished run's, and the run's rate wins",
+      viaReport.code === 0 &&
+        pf(viaReport.out, "plan").includes(
+          `measured over 4 steps by the run in ${manifestPath(rated)}`,
+        ),
+      pf(viaReport.out, "plan"),
     );
     const missing = dry(
       "--data",

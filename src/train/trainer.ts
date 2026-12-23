@@ -61,6 +61,25 @@ export function windowMaxStart(length: number, seqLen: number): number {
   return length - seqLen - 1;
 }
 
+/**
+ * Why `length` tokens hold no training window, and the fix, or null when they hold one.
+ * The dry run's data check and the run's refusal print the same words.
+ */
+export function windowShortfall(
+  length: number,
+  seqLen: number,
+): { detail: string; fix: string } | null {
+  if (windowMaxStart(length, seqLen) >= 0) return null;
+  return {
+    detail: `${length} tokens, fewer than the ${
+      seqLen + 1
+    } one training window needs at --seq-len ${seqLen}`,
+    fix: length > 1
+      ? `pass --seq-len ${length - 1} or less, or a larger corpus`
+      : "a larger corpus",
+  };
+}
+
 /** Draw a window start uniformly from `0 .. windowMaxStart(length, seqLen)`. */
 export function sampleWindowStart(length: number, seqLen: number, rng: () => number): number {
   const maxStart = windowMaxStart(length, seqLen);

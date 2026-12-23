@@ -31,7 +31,10 @@ export const RUN_KEYS = {
 
 export interface RunRecord {
   mode: RunMode;
-  /** Global step the weights are at: startStep + localStep, or steps after a finished run. */
+  /**
+   * A checkpoint's own step N, the `[ckpt @ N]` it was written after (so the weights
+   * hold N + 1 steps), or `steps` in a finished run's final export. See runFinished.
+   */
   step: number;
   steps: number;
   lr: number;
@@ -162,6 +165,15 @@ export function formatF32(v: number): string {
   return String(v);
 }
 
+/**
+ * Whether the weights hold every step of the recorded schedule: the final export
+ * records `steps`, and a checkpoint written after the last step records `steps - 1`.
+ * Neither leaves a step to continue, so both start a new run, as case 4 says.
+ */
+export function runFinished(r: RunRecord): boolean {
+  return r.step + 1 >= r.steps;
+}
+
 /** The flags that continue a recorded run exactly (case 3 and inspect). */
 export function continuationFlags(r: RunRecord): string {
   return [
@@ -222,7 +234,7 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
   // a new mode. A mode-changing new run starts cold; same-mode runs keep their
   // existing cold/warm defaults.
   const startsNewRun = (startStepGiven && startStep === 0) ||
-    (!startStepGiven && record.step >= record.steps);
+    (!startStepGiven && runFinished(record));
   if (record.mode !== input.mode && !startsNewRun) {
     return {
       kind: "refuse",
@@ -232,8 +244,16 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
     };
   }
   // Case 2: an explicit positive --start-step is a continuation; refuse a
-  // schedule that differs before any compute.
+  // schedule that differs before any compute, and a run with no step left.
   if (startStepGiven && startStep > 0) {
+    if (runFinished(record)) {
+      return {
+        kind: "refuse",
+        record,
+        message: `--resume ${file} holds all ${record.steps} steps of its schedule, so there is ` +
+          `nothing to continue. Pass --start-step 0 to start a new schedule from these weights.`,
+      };
+    }
     const mismatches: string[] = [];
     if (startStep !== record.step) {
       mismatches.push(`start-step: given ${startStep} vs checkpoint ${record.step}`);
@@ -270,7 +290,7 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
       kind: "continue",
       record,
       lines: [
-        `Run record: ${file} continues at step ${record.step} of ${record.steps} (${
+        `Run record: ${file} continues after step ${record.step} of ${record.steps} (${
           scheduleText(record)
         })`,
       ],
@@ -278,7 +298,7 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
   }
   // Case 3: no --start-step on an unfinished run: both readings are legitimate,
   // so refuse explicitly and print the command that continues it.
-  if (!startStepGiven && record.step < record.steps) {
+  if (!startStepGiven && !runFinished(record)) {
     return {
       kind: "refuse",
       record,
@@ -291,7 +311,7 @@ export function decideRunVerdict(input: VerdictInput): RunVerdict {
   // run on these weights and prints the recorded schedule for the log.
   if (
     (startStepGiven && startStep === 0) ||
-    (!startStepGiven && record.step >= record.steps)
+    (!startStepGiven && runFinished(record))
   ) {
     return {
       kind: "new",

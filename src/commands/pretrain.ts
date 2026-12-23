@@ -105,6 +105,7 @@ import { cardPath } from "../data/card.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
 import { preflight, type PreflightData, rateKey } from "../train/preflight.ts";
 import { noteRate } from "../train/manifest.ts";
+import { windowShortfall } from "../train/trainer.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
@@ -519,6 +520,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     : { kind: "new", record: null, lines: [] };
   if (verdict.kind === "refuse") die(verdict.message);
   if (startStep < 0 || startStep >= steps) die(`--start-step must be in [0, ${steps})`);
+  // --start-step N names [ckpt @ N], which is written after step N, so the run trains on
+  // from step N + 1; 0 is a new schedule. The trainer, the schedule and every step number
+  // this run prints count from firstStep.
+  const firstStep = startStep === 0 ? 0 : startStep + 1;
+  if (firstStep >= steps) {
+    die(
+      `--start-step ${startStep} leaves no step to train: the checkpoint after step ${startStep} ` +
+        `holds all ${steps} steps of its schedule. Pass --start-step 0 to start a new ` +
+        `schedule from its weights.`,
+    );
+  }
   if (
     recorded && recorded.mode !== mode && verdict.kind === "new" &&
     v.given("cold-optimizer") && !v.bool("cold-optimizer")
@@ -581,7 +593,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         seqLen,
         batch,
         steps,
-        startStep,
+        startStep: firstStep,
         lossChunk,
         reclaim: flags.has("reclaim"),
         recompute: flags.has("recompute"),
@@ -656,9 +668,26 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       const vocab = await fileExists(tokenizerPath)
         ? (await sharedTokenizer(tokenizerPath, "")).vocabSize
         : VOCAB;
+      // A byte-level token holds at least one byte, and each document after the first
+      // follows a 13-byte <|endoftext|> that pays for its end token, so a part of b bytes
+      // holds at most b + 1 tokens. Counted only for a corpus under one window in bytes, so a dry run never
+      // reads a large one; the run checks the real count.
+      let mostTokens: number | undefined;
+      const onDisk = inputPaths.reduce(
+        (n, p) => n + (existsSync(p) ? statSync(p).size : Infinity),
+        0,
+      );
+      if (onDisk < seqLen + 1) {
+        mostTokens = 0;
+        for (const p of inputPaths) {
+          mostTokens += new TextEncoder().encode(await readFileText(p)).length + 1;
+        }
+      }
       return dryRun({
         pending: `${inputPath} is not tokenized yet, so the token count, ids and mask are not ` +
           `checked here and vocab ${vocab} is assumed; the run tokenizes it first`,
+        path: inputPath,
+        mostTokens,
       }, vocab);
     }
     let firstCorpus: string | undefined;
@@ -780,6 +809,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     holdout,
   };
   if (dryRun) return dryRun({ tokens: src, path: srcPath, mask: maskPath }, tok.vocabSize);
+  // The dry run's data check, in the same words, before the GPU is requested.
+  const short = windowShortfall(src.length, seqLen);
+  if (short) die(`${srcPath}: ${short.detail}; ${short.fix}`);
   const gpu = await requireGPU("training");
   console.log("Device:");
   for (const line of gpu.describeDevice()) console.log(line);
@@ -864,8 +896,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const scanned = assertCorpusFitsVocab(src, cfg.vocabSize, srcPath);
   console.log(`Vocab fit: ${(scanned / 1e6).toFixed(1)}M tokens under ${cfg.vocabSize} ✓`);
 
-  // Trust gate: GPU forward+loss must match the reference at init.
-  const probeIn = src.window(0, 16), probeTgt = src.window(1, 16);
+  // Trust gate: GPU forward+loss must match the reference at init. At most one window,
+  // which is all the corpus is sure to hold.
+  const probeLen = Math.min(16, seqLen);
+  const probeIn = src.window(0, probeLen), probeTgt = src.window(1, probeLen);
   const refLoss = crossEntropy(model.forward(probeIn), probeTgt).data[0];
   const { gpuLoss, fusedLoss } = await probeGpuLosses(
     gpu,
@@ -967,7 +1001,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       lr: muonLr,
       aux: { lr: auxLr, weightDecay: 0.0, clip: 1.0 },
       seqLen,
-      startStep,
+      startStep: firstStep,
       seed: 4321,
     })
     : new MuonGpu(gpu, groups.muon, groups.aux, {
@@ -1011,7 +1045,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     cooldownSteps: Math.max(1, Math.round(steps * 0.2)),
     minScale: 0.1,
   });
-  const schedule = (localStep: number) => fullSchedule(startStep + localStep);
+  const schedule = (localStep: number) => fullSchedule(firstStep + localStep);
   console.log(
     `Schedule: muon lr ${muonLr}, aux lr ${auxLr}, WSD warmup ${
       Math.round(steps * 0.1)
@@ -1129,7 +1163,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   }
   // The steps this process trains: global steps `steps - loopSteps` to `steps - 1`.
   // The summary's tok/s and the manifest's rate are measured over them.
-  const loopSteps = steps - startStep;
+  const loopSteps = steps - firstStep;
   await trainLMGpuResident(model, gpu, {
     tokens: src,
     supervised,
@@ -1140,7 +1174,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     schedule,
     injectSource,
     injectFrac,
-    injectFromStep: Math.max(0, injectFrom - startStep), // trainer step is local to this segment
+    injectFromStep: Math.max(0, injectFrom - firstStep), // trainer step is local to this segment
     // --reclaim: recycle each micro-batch's activations at the micro-batch
     // boundary so batch>=2 fits at long context (e.g. Phase B seqLen 8192, where
     // it otherwise OOMs). Off unless asked; one GPU fence/micro-batch of overhead.
@@ -1150,7 +1184,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // Each step draws its windows from (TRAIN_SEEDS.batches, global step), so a
     // resumed run sees the data the uninterrupted run would have.
     seed: TRAIN_SEEDS.batches,
-    startStep,
+    startStep: firstStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     evalEvery,
@@ -1158,7 +1192,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // checkpoint records its own step, and --out records the step count.
     onEval: scoreHeldOut &&
       ((localStep) =>
-        scoreHeldOut(startStep + localStep === steps - 1 ? steps : startStep + localStep)),
+        scoreHeldOut(firstStep + localStep === steps - 1 ? steps : firstStep + localStep)),
     shouldStop: () => stop.requested,
     onCheckpoint: async (localStep, stopping) => {
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_STOP=1 so
@@ -1169,7 +1203,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         await new Promise((resolve) => setTimeout(resolve, 60_000));
         throw new Error("test hold expired: the second SIGINT never ended the run");
       }
-      const step = startStep + localStep;
+      const step = firstStep + localStep;
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_CKPT=<step>
       // to have a stop request arrive during that step's scheduled checkpoint,
       // after the step's own stop check: the window where a request on the last
@@ -1210,7 +1244,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       });
     },
     onLog: (localStep, loss, run) => {
-      const step = startStep + localStep;
+      const step = firstStep + localStep;
       losses.push(loss);
       lastLoss = loss;
       const el = (Date.now() - t0) / 1000;
@@ -1462,7 +1496,7 @@ const SHARED_FLAGS: Flag[] = [
     type: "number",
     default: 0,
     describe:
-      "resume the step counter and LR schedule here (crash recovery mid-run); 0 starts a new schedule from these weights",
+      "continue the run from the checkpoint printed as [ckpt @ N]: it trains on from step N + 1, on the recorded LR schedule; 0 starts a new schedule from these weights",
   },
   {
     name: "checkpoint-every",
@@ -1595,7 +1629,10 @@ const HOLDOUT_FLAG: Flag = {
 
 const STOP_DETAILS = `Ctrl+C (SIGINT) stops the run cleanly: it finishes the current step, writes a
 checkpoint the same way a scheduled one is written, prints its [ckpt @ N] line and exits
-with code 2. Resume with --resume <out> --start-step N and the same --steps. A stop that
+with code 2. Resume with --resume <out> --start-step N and the same --steps: it trains on
+from step N + 1 and ends where the uninterrupted run would have. A request during the first
+step of a new run is acted on after step 1, since --start-step 0 starts a new schedule and
+could not continue a checkpoint after step 0. A stop that
 lands on the last step, or after it, finishes the run as usual (sample, final export,
 exit 0), since nothing is left to resume. A second Ctrl+C exits at once and keeps the last
 checkpoint that was fully written. Before training starts, a stop exits at once.
@@ -1625,7 +1662,8 @@ compute with the field that differs. Every checkpoint records its run schedule u
 gguf_trainer.run.*; a continuation refuses a different --steps, --start-step, --lr or
 --aux-lr before any compute. An unfinished run resumed without --start-step prints the exact
 flags that continue it; --start-step 0 starts a new schedule from these weights, and a
-finished run starts one without the flag. A mode change on a continuation or an unfinished
+finished run starts one without the flag. A checkpoint written after the last step is a
+finished run: it holds every step. A mode change on a continuation or an unfinished
 resume is refused, and a tokenizer fingerprint mismatch is refused before the GPU adapter.
 Put the checkpoint's .optstate sidecar next to it and the optimizer resumes warm.
 
