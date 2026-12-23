@@ -475,7 +475,7 @@ recorded" or "unknown", never a default.
 
 ### Share or re-run a run
 
-Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts, or, when the folder of `--out` does not exist yet, when it succeeds (the command's own check for a missing folder must see it missing): the argv, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). A run whose `--resume` names its own `--out` appends an entry; a fresh run, or a `--resume` from another file (a base model, as `grpo` always takes), replaces the file; a `--dry-run` writes none; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
+Every command that writes `--out` or `--out-dir` writes `<out>.run.json` when it starts, or, when the folder of `--out` does not exist yet, when it succeeds (the command's own check for a missing folder must see it missing): the argv, the CLI (`git describe`), Bun and webgpu versions, each `.tokens` input's `.id` stamp, the seed (`--seed`, or the fixed training seeds `TRAIN_SEEDS`), and the machine (platform, OS release, and the GPU adapter once one opens). A `pretrain` or `finetune` run that ends, or stops on request after its checkpoint, adds `rate` to its entry: the `--json` result's `tokensPerSecond`, the steps it was measured over (`fromStep` up to `toStep`, not included: a stop after step N counts step N), the seconds, when it ended, and the shape and flags its speed depends on, which `--dry-run --rate-from` matches. A run whose `--resume` names its own `--out` appends an entry; a fresh run, or a `--resume` from another file (a base model, as `grpo` always takes), replaces the file; a `--dry-run` writes none; a run refused with exit 1 leaves the previous file as it was. The schedule itself stays in the GGUF run record.
 
 It holds no absolute path, home path, environment, token, hostname or user name. Paths are relative to the run's tree root, the nearest folder holding the manifest and the run's files (`rootUp` folders above the manifest), and never contain `..`. A file that would put that root at the filesystem root or above the home folder, such as data in the home folder with the output under `/tmp`, is stored as its file name alone and listed in `external`.
 
@@ -594,8 +594,14 @@ a run finds only after the GPU is requested, or hours in. Those are the corpus i
 shape match, the buffers of invariant 7 and the resident total against the adapter's limits
 (`src/train/memory-budget.ts`, the budget `bench --suite shapes` reports), and free disk for two
 checkpoint pairs. It prints one `preflight <check>: PASS|WARN|FAIL|INFO` line each, with the fix
-on a FAIL, and the plan: tokens, epochs, and an ETA when `--bench-report` gives a measured rate.
-It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
+on a FAIL, and the plan: tokens, epochs, and an ETA when a measured rate is given, labeled an
+estimate and naming its source. `--rate-from` takes run manifests, comma-separated: the newest
+finished run in them (measured for at least 10 s, since the first step compiles the shaders; else
+the one measured over the most steps) on the same adapter, with the same architecture, hidden size, layers, head
+dim, vocab, parameter count, `--batch`, `--seq-len`, `--loss-chunk`, `--reclaim`, `--recompute`,
+`--lora-rank` and `--grad-rank`, gives the rate, and the plan names its manifest and when it ended.
+Otherwise `--bench-report` gives the rate of its row for this shape, measured at batch 1, and the
+plan says why no run matched. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
 `.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
