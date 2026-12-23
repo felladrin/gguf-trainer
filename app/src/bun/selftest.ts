@@ -21,7 +21,11 @@ export interface Selftest {
   workspace: string;
   /** The small .txt the scratch guide trains on, written into the workspace. */
   corpus: string;
-  /** Three words: too few for one training window, so a guide's Train step fails on it. */
+  /**
+   * About 60 tokens, too few for one training window, so a guide's Train step fails on it
+   * when it runs. Its 240 bytes are more than a window, so a dry run that bounds an
+   * untokenized .txt by its bytes still passes it, and the guide leaves Run on.
+   */
   tinyCorpus: string;
 }
 
@@ -48,7 +52,7 @@ export function selftestSetup(results: string | undefined): Selftest | null {
     Array.from({ length: 60_000 }, () => words[Math.floor(next() * words.length)]).join(" "),
   );
   const tinyCorpus = join(workspace, "selftest-tiny.txt");
-  writeFileSync(tinyCorpus, "the cat sat");
+  writeFileSync(tinyCorpus, "the cat sat ".repeat(20));
   writeFileSync(results, "");
   return { results, userData, workspace, corpus, tinyCorpus };
 }
@@ -522,7 +526,7 @@ async function driver(cfg: DriverConfig): Promise<void> {
           evidence: `trained run's bar: ${trained}; Checkpoints lands ${ckpts.below}px below the ` +
             `bar (scrollTop ${ckpts.scrollTop}); Log ${logged.below}px below it (scrollTop ` +
             `${logged.scrollTop}), the bar ${sticky}px from the top of the page area; Overview ` +
-            `back to scrollTop ${overview.scrollTop}. The guide's Train step on 3 words ` +
+            `back to scrollTop ${overview.scrollTop}. The guide's Train step on about 60 tokens ` +
             `${failed ? "failed" : "did not fail"}; its run opened ${
               landed
                 ? `with the Log ${landed.below}px below the bar (scrollTop ${landed.scrollTop}, page ${
