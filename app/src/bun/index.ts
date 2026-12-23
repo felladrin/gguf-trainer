@@ -12,6 +12,7 @@ import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
 import { scanModels } from "./models.ts";
+import { readNotes, writeNotes } from "./notes.ts";
 import { runAgainPlan } from "./run-again.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
@@ -164,6 +165,11 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         return { code, stdout, stderr };
       },
       listModels: async () => ({ workspace, ...(await scanModels(workspace)) }),
+      readNotes: ({ project }) => ({ text: readNotes(workspace, project) }),
+      writeNotes: ({ project, text }) => {
+        writeNotes(workspace, project, text);
+        return { ok: true };
+      },
       listRecipes: () => {
         mkdirSync(recipesDir, { recursive: true });
         return readdirSync(recipesDir)
