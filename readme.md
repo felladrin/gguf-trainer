@@ -32,10 +32,10 @@ bun cli.ts demo     # trains a tiny model on the GPU, exports 3 GGUFs, verifies 
 bun cli.ts help     # every command
 ```
 
-To continue training a published model, with [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) to fetch it:
+To continue training a published model:
 
 ```sh
-hf download Felladrin/Minueza-3-95M-Base --local-dir base/
+bun cli.ts fetch-model --repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf --out-dir base
 bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
 bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
   --resume base/Minueza-3-95M-Base.F32.gguf \
@@ -95,12 +95,14 @@ That prints the architecture, the exact `--resume` flags the checkpoint needs, a
 |                               |                                                                                                                  |
 | :---------------------------- | :--------------------------------------------------------------------------------------------------------------- |
 | `corpus`                      | download and shuffle a pretraining corpus from Hugging Face, with a data card per part                           |
+| `fetch-model`                 | download a GGUF from a public Hugging Face model repo, with its `.optstate` and `tokenizer.json`                 |
 | `preview`                     | print the first documents of a text or `.tokens` corpus, to read before training on it                           |
 | `tokenize`                    | text corpus to binary token stream with an existing tokenizer, plus its data card and an optional held-out tail  |
 | `chat-corpus`                 | chat dataset to SFT tokens, plus an assistant-only loss mask                                                     |
 | `compare-corpora`             | a short run on each of two corpora, to pick one by held-out loss                                                 |
 | `pretrain`                    | train a base model, or continue one with `--resume`                                                              |
 | `finetune`                    | fine-tune on chat data, supervising only the assistant turns                                                     |
+| `grpo`                        | improve a checkpoint with rollouts scored by verifiable rewards                                                  |
 | `rerun`                       | run a job again from its `<out>.run.json` manifest, or export the manifest to share                              |
 | `eval-loss`                   | held-out validation loss on fixed windows                                                                        |
 | `eval-choice`                 | ARC-Challenge / ARC-Easy / HellaSwag / PIQA / perplexity                                                         |

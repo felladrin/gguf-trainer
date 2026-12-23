@@ -1,0 +1,74 @@
+[
+  {
+    "type": "file",
+    "oid": "bc2eaedbc96169e26ffac11fbab49446973e12a4",
+    "size": 1786,
+    "path": ".gitattributes"
+  },
+  {
+    "type": "file",
+    "oid": "bbd92dbab29eccd906586730f0d583239828c721",
+    "size": 380098688,
+    "lfs": {
+      "oid": "9526e8bfa745136130af5b484c1e1cee9b27feccc59f87d2c8a7f902bb07bb58",
+      "size": 380098688,
+      "pointerSize": 134
+    },
+    "xetHash": "7ddeaedf14be21a2480539c6fbb26d437e881ffff66cb41c7920706260042a78",
+    "path": "Minueza-3-95M-Base.F32.gguf"
+  },
+  {
+    "type": "file",
+    "oid": "dedadfbc5dd3480a5bc168b4b68ad217229bc158",
+    "size": 462948276,
+    "lfs": {
+      "oid": "9d6f2cfa740794c31ba6f844207c3dca26041c1d66185ffccfa3ec09c70fa3ef",
+      "size": 462948276,
+      "pointerSize": 134
+    },
+    "xetHash": "cec481938a9ef57205dd44233331dd7cae2d4240d5869ea4ae2888ed87446c8e",
+    "path": "Minueza-3-95M-Base.F32.gguf.optstate"
+  },
+  {
+    "type": "file",
+    "oid": "1a6e87b41f1f6f53a3915c7aa8e6fdbf7b2e81c3",
+    "size": 54569088,
+    "lfs": {
+      "oid": "93d08326391a807d68cace199bcb0d7ec502e35de136fd589192d96b7b5c4a41",
+      "size": 54569088,
+      "pointerSize": 133
+    },
+    "xetHash": "e58f844490b5752a4655c113de9cc0d643c879a84783b094db164649478350fb",
+    "path": "Minueza-3-95M-Base.Q4_0.gguf"
+  },
+  {
+    "type": "file",
+    "oid": "9d3df673e53e222b88849770d9f00a19bd710f2a",
+    "size": 101918848,
+    "lfs": {
+      "oid": "22437324717e974dc56ac809015113d8e3bc5d82fa9610a5b7eb4c226af62a5d",
+      "size": 101918848,
+      "pointerSize": 134
+    },
+    "xetHash": "1fdcbe208d61a9b8d9920d7220e45fa4576c4ee2f3e85a2a120be8dd788dfde9",
+    "path": "Minueza-3-95M-Base.Q8_0.gguf"
+  },
+  {
+    "type": "file",
+    "oid": "ec7d05049e37edb0d3306d0bb915b415557cf223",
+    "size": 22576,
+    "path": "README.md"
+  },
+  {
+    "type": "file",
+    "oid": "f49a4e16e68b128803cc2dcea614603632b04eac",
+    "size": 11356,
+    "path": "license.txt"
+  },
+  {
+    "type": "file",
+    "oid": "08cceb6c6b2e7ce9fe79604ffd8265837265c4c6",
+    "size": 701783,
+    "path": "tokenizer.json"
+  }
+]
