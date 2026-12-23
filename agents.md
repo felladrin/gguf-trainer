@@ -602,7 +602,12 @@ dim, vocab, parameter count, `--batch`, `--seq-len`, `--loss-chunk`, `--reclaim`
 `--lora-rank` and `--grad-rank`, gives the rate, and the plan names its manifest and when it ended.
 Otherwise `--bench-report` gives the rate of its row for this shape, measured at batch 1, and the
 plan says why no run matched. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
-`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
+`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. The
+exception is a corpus too small in bytes: a byte-level token holds at least one byte, so a part of
+b bytes tokenizes to at most b + 1 tokens, and a total under one training window (`--seq-len` + 1
+tokens: the inputs and their next-token targets) fails. A `.tokens` file under one window fails
+the data check too. The run counts the tokens and refuses either one in the same words before it
+asks for the GPU. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
 
