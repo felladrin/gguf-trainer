@@ -188,6 +188,41 @@ try {
   const dry = (...extra: string[]) =>
     cli("pretrain", "--dry-run", "--steps", "10", "--batch", "2", ...shapeFlags, ...extra);
 
+  // A window reads --seq-len inputs and, one token later, their targets: 17 tokens at
+  // --seq-len 16. Each file gets its own sibling tokenizer, as a run requires.
+  const tokenFile = async (name: string, n: number) => {
+    const p = path.join(dir, `${name}.tokens`);
+    fs.writeFileSync(path.join(dir, `${name}.tokenizer.json`), JSON.stringify(tok.export()));
+    await writeTokenFile(p, ids.slice(0, n), bytes);
+    await stampTokenFile(p, tok.export(), tok.vocabSize, bytes);
+    return p;
+  };
+  const t16 = await tokenFile("t16", 16);
+  const t17 = await tokenFile("t17", 17);
+  const short16 = "16 tokens, fewer than the 17 one training window needs at --seq-len 16";
+  const run = (...extra: string[]) =>
+    cli("pretrain", "--steps", "1", "--batch", "1", ...shapeFlags, ...extra);
+  const refused = run("--data", t16, "--out", path.join(dir, "r16.gguf"));
+  check(
+    "a run on fewer tokens than one window is refused before the GPU, naming both counts",
+    refused.code === 1 &&
+      refused.err.includes(
+        `${t16}: ${short16}; pass --seq-len 15 or less, or a larger corpus`,
+      ) && !refused.out.includes("Device:"),
+    `${refused.code}: ${refused.err.trim().split("\n").at(-1)}`,
+  );
+  const tinyRun = path.join(dir, "tiny-run.txt");
+  fs.writeFileSync(tinyRun, "the quick fox\n");
+  const rawRefused = run("--data", tinyRun, "--out", path.join(dir, "rt.gguf"));
+  check(
+    "a .txt run tokenizes, then refuses the same way with the real count",
+    rawRefused.code === 1 &&
+      /tiny-run\.tokens: \d+ tokens, fewer than the 17 one training window needs at --seq-len 16; /
+        .test(rawRefused.err) &&
+      !rawRefused.out.includes("Device:"),
+    `${rawRefused.code}: ${rawRefused.err.trim().split("\n").at(-1)}`,
+  );
+
   const ok = dry("--data", tokens, "--out", out);
   if (/no GPU adapter found/.test(ok.out + ok.err)) {
     if (process.env.GGUF_TRAINER_REQUIRE_GPU === "1") {
@@ -379,6 +414,89 @@ try {
         !fs.existsSync(path.join(dir, "raw.tokens")) &&
         !fs.existsSync(path.join(dir, "raw.tokenizer.json")),
       `${pending.code} ${pf(pending.out, "data")}`,
+    );
+
+    const dry16 = dry("--data", t16, "--out", out);
+    check(
+      "fewer tokens than one window fail the data check, with the --seq-len that fits",
+      dry16.code === 1 &&
+        pf(dry16.out, "data") ===
+          `preflight data: FAIL ${t16}: ${short16}; fix: pass --seq-len 15 or less, or a larger corpus`,
+      pf(dry16.out, "data"),
+    );
+    const dry17 = dry("--data", t17, "--out", out);
+    check(
+      "and one window's worth passes",
+      dry17.code === 0 &&
+        pf(dry17.out, "data").startsWith(`preflight data: PASS ${t17}: 17 tokens`),
+      `${dry17.code} ${pf(dry17.out, "data")}`,
+    );
+    const mask16 = path.join(dir, "t16.mask");
+    await writeTokenFile(mask16, new Array(16).fill(1), bytes);
+    const fineShort = cli(
+      "finetune",
+      "--dry-run",
+      "--steps",
+      "10",
+      ...shapeFlags,
+      "--data",
+      t16,
+      "--mask",
+      mask16,
+      "--resume",
+      base,
+      "--out",
+      out,
+    );
+    check(
+      "finetune: the same data check",
+      fineShort.code === 1 &&
+        pf(fineShort.out, "data").startsWith(`preflight data: FAIL ${t16}: ${short16}`),
+      pf(fineShort.out, "data"),
+    );
+    // Untokenized, the bound: a byte-level token holds at least one byte, and the part
+    // gains one end token, so these 14 bytes hold at most 15 tokens.
+    const tinyDry = path.join(dir, "tiny.txt");
+    fs.writeFileSync(tinyDry, "the quick fox\n");
+    const dryTiny = dry("--data", tinyDry, "--out", out);
+    check(
+      "a .txt too small for one window fails before it is tokenized, and writes nothing",
+      dryTiny.code === 1 &&
+        pf(dryTiny.out, "data") ===
+          `preflight data: FAIL ${tinyDry} is not tokenized yet, and holds at most 15 tokens, ` +
+            "fewer than the 17 one training window needs at --seq-len 16; " +
+            "fix: a larger corpus, or a smaller --seq-len" &&
+        !fs.existsSync(path.join(dir, "tiny.tokens")) &&
+        !fs.existsSync(path.join(dir, "tiny.tokenizer.json")),
+      `${dryTiny.code} ${pf(dryTiny.out, "data")}`,
+    );
+    // The parity probe reads min(16, --seq-len) tokens, so a window's worth trains.
+    const t9 = await tokenFile("t9", 9);
+    const edge = cli(
+      "pretrain",
+      "--steps",
+      "1",
+      "--batch",
+      "1",
+      "--hidden",
+      "64",
+      "--layers",
+      "2",
+      "--head-dim",
+      "32",
+      "--seq-len",
+      "8",
+      "--data",
+      t9,
+      "--out",
+      path.join(dir, "edge.gguf"),
+    );
+    check(
+      "9 tokens train at --seq-len 8, one window exactly",
+      edge.code === 0 && fs.existsSync(path.join(dir, "edge.gguf")),
+      `${edge.code}: ${
+        (edge.err + edge.out).trim().split("\n").filter((l) => !l.startsWith("Warning")).at(-1)
+      }`,
     );
 
     // The verdict #150 reports for a shape is the verdict this pass gives it.

@@ -104,6 +104,7 @@ import type { TokenSource } from "../data/tokens.ts";
 import { cardPath } from "../data/card.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
 import { preflight, type PreflightData } from "../train/preflight.ts";
+import { windowShortfall } from "../train/trainer.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
@@ -649,9 +650,26 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       const vocab = await fileExists(tokenizerPath)
         ? (await sharedTokenizer(tokenizerPath, "")).vocabSize
         : VOCAB;
+      // A byte-level token holds at least one byte, and each document after the first
+      // follows a 13-byte <|endoftext|> that pays for its end token, so a part of b bytes
+      // holds at most b + 1 tokens. Counted only for a corpus under one window in bytes, so a dry run never
+      // reads a large one; the run checks the real count.
+      let mostTokens: number | undefined;
+      const onDisk = inputPaths.reduce(
+        (n, p) => n + (existsSync(p) ? statSync(p).size : Infinity),
+        0,
+      );
+      if (onDisk < seqLen + 1) {
+        mostTokens = 0;
+        for (const p of inputPaths) {
+          mostTokens += new TextEncoder().encode(await readFileText(p)).length + 1;
+        }
+      }
       return dryRun({
         pending: `${inputPath} is not tokenized yet, so the token count, ids and mask are not ` +
           `checked here and vocab ${vocab} is assumed; the run tokenizes it first`,
+        path: inputPath,
+        mostTokens,
       }, vocab);
     }
     let firstCorpus: string | undefined;
@@ -773,6 +791,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     holdout,
   };
   if (dryRun) return dryRun({ tokens: src, path: srcPath, mask: maskPath }, tok.vocabSize);
+  // The dry run's data check, in the same words, before the GPU is requested.
+  const short = windowShortfall(src.length, seqLen);
+  if (short) die(`${srcPath}: ${short.detail}; ${short.fix}`);
   const gpu = await requireGPU("training");
   console.log("Device:");
   for (const line of gpu.describeDevice()) console.log(line);
@@ -857,8 +878,10 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const scanned = assertCorpusFitsVocab(src, cfg.vocabSize, srcPath);
   console.log(`Vocab fit: ${(scanned / 1e6).toFixed(1)}M tokens under ${cfg.vocabSize} ✓`);
 
-  // Trust gate: GPU forward+loss must match the reference at init.
-  const probeIn = src.window(0, 16), probeTgt = src.window(1, 16);
+  // Trust gate: GPU forward+loss must match the reference at init. At most one window,
+  // which is all the corpus is sure to hold.
+  const probeLen = Math.min(16, seqLen);
+  const probeIn = src.window(0, probeLen), probeTgt = src.window(1, probeLen);
   const refLoss = crossEntropy(model.forward(probeIn), probeTgt).data[0];
   const { gpuLoss, fusedLoss } = await probeGpuLosses(
     gpu,
