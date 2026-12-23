@@ -512,11 +512,11 @@ the run at its Log.
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. The self-test passes on Linux for the dev app
-(under Xvfb). The packaged Linux build opens, but `selftest packaged` stops after step a there: its
-launcher installs the app under `~/.local/share` (and a shortcut on the Desktop), starts that copy
-as a separate process and exits, and the script takes the exit for the app's. The Windows build is
-built in CI, where its bundled engine runs, but has not been opened; macOS arm64 was last verified
-with v2.0.0.
+and the packaged build (under Xvfb). The packaged Linux launcher installs the app under
+`~/.local/share`, starts that copy in a session of its own and exits, so `selftest packaged` runs it
+with HOME in its temporary folder and follows the processes that run from there. The Windows build
+is built in CI, where its bundled engine runs, but has not been opened; macOS arm64 was last
+verified with v2.0.0.
 When a job that ran at least a minute ends, whatever the outcome, the app shows a desktop notification
 (Electrobun's `Utils.showNotification`, which runs `notify-send` on Linux) with the command, the outcome
 and the file name of its `--out`. A failed job's notification adds the meaning of its row in "When
