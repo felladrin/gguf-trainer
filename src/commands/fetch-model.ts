@@ -83,21 +83,18 @@ export async function fetchModelFiles(
   };
 }
 
-async function run(v: Values) {
+/** The command. `hub` is for a test that serves a repo locally. */
+export async function fetchModel(v: Values, hub?: string) {
   const json = v.bool("json");
   // With --json, stdout holds only the document.
   const say = json ? console.error : console.log;
-  // No default: a --list writes nothing, and without --out-dir it also gets no
-  // run manifest (src/cli/run-manifest.ts records every command that has one).
-  const outDir = v.opt("out-dir");
-  if (!v.bool("list") && !outDir) throw new UsageError("--out-dir is required to download");
   let id: string;
   try {
     id = resolveModelRepo(v.str("repo"));
   } catch (e) {
     throw new UsageError((e as Error).message);
   }
-  const tree = await fetchModelTree(id);
+  const tree = await fetchModelTree(id, hub);
   if (!tree) {
     throw new UsageError(
       `no public model repo ${id} on Hugging Face: it does not exist, or it is private or gated ` +
@@ -117,8 +114,12 @@ async function run(v: Values) {
     return;
   }
   if ("error" in sel) throw new UsageError(sel.error);
+  // No default: a --list writes nothing, and without --out-dir it also gets no
+  // run manifest (src/cli/run-manifest.ts records every command that has one).
+  const outDir = v.opt("out-dir");
+  if (!outDir) throw new UsageError("--out-dir is required to download");
 
-  const result = await fetchModelFiles(id, sel, outDir!, say);
+  const result = await fetchModelFiles(id, sel, outDir, say, hub);
   if (json) {
     console.log(JSON.stringify(result, null, 2));
     return;
@@ -184,5 +185,5 @@ safetensors checkpoint) exits 1: convert it with llama.cpp's convert_hf_to_gguf.
       describe: "print one JSON document on stdout (the progress goes to stderr)",
     },
   ],
-  run: run,
+  run: (v) => fetchModel(v),
 };

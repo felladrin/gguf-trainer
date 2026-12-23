@@ -14,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, UsageError } from "../src/cli/args.ts";
-import { fetchModelCommand, fetchModelFiles } from "../src/commands/fetch-model.ts";
+import { fetchModel, fetchModelCommand, fetchModelFiles } from "../src/commands/fetch-model.ts";
 import { outputOf } from "../src/train/manifest.ts";
 import {
   downloadModelFile,
@@ -278,6 +278,7 @@ const server = Bun.serve({
     if (url.pathname === "/api/models/o/n/tree/main") return Response.json(tree);
     // The Hub answers 401 for a repo that does not exist, or that is private or gated.
     if (url.pathname === "/api/models/p/q/tree/main") return new Response("no", { status: 401 });
+    if (url.pathname === "/api/models/f/m/tree/main") return Response.json(minueza);
     if (url.pathname === "/api/models/e/e/tree/main") return new Response("down", { status: 500 });
     const m = url.pathname.match(/^\/o\/n\/resolve\/main\/(.+)$/);
     const name = m ? decodeURIComponent(m[1]) : "";
@@ -317,6 +318,27 @@ try {
     down = (e as Error).message;
   }
   check("any other failed answer is an error, not a missing repo", /500/.test(down), down);
+
+  const refusal = async (argv: string[]) => {
+    try {
+      await fetchModel(parse(fetchModelCommand, argv), hub);
+      return "no error";
+    } catch (e) {
+      return e instanceof UsageError ? e.message : `not a usage error: ${String(e)}`;
+    }
+  };
+  const noFile = await refusal(["--repo", "f/m"]);
+  check(
+    "without --file or --out-dir, the command answers with the repo's list first",
+    /^f\/m has 3 \.gguf files: pass one with --file\./.test(noFile),
+    noFile.split("\n")[0],
+  );
+  const noDir = await refusal(["--repo", "f/m", "--file", "Minueza-3-95M-Base.Q4_0.gguf"]);
+  check(
+    "a named file with no --out-dir asks for it, before any download",
+    noDir === "--out-dir is required to download",
+    noDir,
+  );
 
   const sel = selectModelFiles("o/n", tree);
   if ("error" in sel) throw new Error(sel.error);
