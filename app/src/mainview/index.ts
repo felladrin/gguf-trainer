@@ -19,6 +19,7 @@ import { renderCommand } from "./views/command.ts";
 import { renderCompare } from "./views/compare.ts";
 import { autoStartMachineReport, openModelPicker, renderHome } from "./views/home.ts";
 import { renderModel } from "./views/model.ts";
+import { renderModels } from "./views/models.ts";
 import { renderNewRecipe, renderRecipe } from "./views/recipe.ts";
 import { progressBar, renderRun, statusText } from "./views/run.ts";
 
@@ -34,6 +35,8 @@ setRenderer((v: View, main) => {
       return renderRun(v.id, main, v.section);
     case "compare":
       return renderCompare(main);
+    case "models":
+      return renderModels(main);
     case "command":
       return renderCommand(v.name, v.values, main);
     case "model":
@@ -73,6 +76,7 @@ function renderSidebar() {
 
   $("top-nav").replaceChildren(
     navItem("Home", v.kind === "home", () => go({ kind: "home" })),
+    navItem("Models", v.kind === "models", () => go({ kind: "models" })),
     navItem("Open a model…", v.kind === "model", () => void openModelPicker()),
     navItem("Compare evals", v.kind === "compare", () => go({ kind: "compare" })),
   );

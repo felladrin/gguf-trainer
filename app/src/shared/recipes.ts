@@ -45,7 +45,27 @@ export interface JobStep extends BaseStep {
   /** Flags the recipe sets and nobody may edit, with the reason shown beside them. */
   locked?: (ctx: RecipeCtx) => { argv: string[]; reason: string } | null;
   /** Instead of running the command, the user can hand in a file of their own. */
-  alternative?: { label: string; pathKind: PathKind; output: string; placeholder: string };
+  alternative?: {
+    label: string;
+    /** The file field's label and the help line under it. */
+    fieldLabel: string;
+    help: string;
+    pathKind: PathKind;
+    output: string;
+    placeholder: string;
+    /** The step opens on the own file, with the command as the other choice. */
+    first?: boolean;
+  };
+  /**
+   * A list to pick one flag's value from, read by a quick query (runQuick) that
+   * writes nothing: the .gguf files of a model repo, for fetch-model's --file.
+   */
+  choose?: {
+    flag: string;
+    label: string;
+    argv: (values: FormValues) => string[];
+    choices: (stdout: string) => { value: string; label: string }[];
+  };
   /** What this step hands to later steps, from its values and its stdout. */
   outputs?: (values: FormValues, stdout: string[]) => Outputs;
   /** After the step: a reason to stop the recipe here, or null to go on. */
@@ -232,6 +252,8 @@ function textStep(): JobStep {
     prefill: (c) => ({ out: `${c.project}/corpus/corpus.txt` }),
     alternative: {
       label: "Use my own .txt file",
+      fieldLabel: "Text file (.txt)",
+      help: "Documents inside it can be separated by <|endoftext|> lines.",
       pathKind: "file-in",
       output: "text",
       placeholder: "PATH",
@@ -280,6 +302,71 @@ function inspectStep(
     gate,
   };
 }
+
+/** The `fetch-model --list --json` query for a repo, which downloads nothing. */
+export const ggufListArgv = (repo: string) => ["fetch-model", "--repo", repo, "--list", "--json"];
+
+/** The choices in what `fetch-model --list --json` printed: each .gguf with its size. */
+export function ggufChoices(stdout: string): { value: string; label: string }[] {
+  const doc = JSON.parse(stdout) as {
+    ggufs: { file: string; bytes: number; optstateBytes: number | null }[];
+  };
+  const mb = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
+  return doc.ggufs.map((g) => ({
+    value: g.file,
+    label: `${g.file}, ${mb(g.bytes)}${
+      g.optstateBytes === null ? "" : `, with its optimizer state (${mb(g.optstateBytes)})`
+    }`,
+  }));
+}
+
+/** The model file `fetch-model --json` downloaded, from the document it printed. */
+export function fetchedModel(stdout: string[]): string {
+  const text = stdout.join("\n");
+  const start = text.indexOf("{");
+  if (start < 0) throw new Error("fetch-model printed no JSON");
+  const model = (JSON.parse(text.slice(start)) as { model?: unknown }).model;
+  if (typeof model !== "string") throw new Error("fetch-model's JSON names no model");
+  return model;
+}
+
+/**
+ * The first step of the continue and chat guides: a .gguf of your own, or one
+ * that fetch-model downloads from a Hugging Face model repo. The opposite of
+ * the text step, where the own file is the other choice.
+ */
+const modelStep = (title: string, purpose: string): JobStep => ({
+  kind: "job",
+  id: "base",
+  title,
+  purpose,
+  note:
+    'The download works for public repos that already hold a .gguf. A safetensors checkpoint needs llama.cpp\'s convert_hf_to_gguf.py first (agents.md, "Fine-tune a downloaded checkpoint").',
+  command: "fetch-model",
+  main: () => ["repo", "file"],
+  prefill: (c) => ({
+    repo: "Felladrin/Minueza-3-95M-Base",
+    file: "Minueza-3-95M-Base.F32.gguf",
+    "out-dir": `${c.project}/base`,
+    json: true,
+  }),
+  alternative: {
+    label: "Use my own .gguf file",
+    fieldLabel: "Model file (.gguf)",
+    help: "Pick the file, or type its path.",
+    pathKind: "file-in",
+    output: "base",
+    placeholder: "PATH",
+    first: true,
+  },
+  choose: {
+    flag: "file",
+    label: "List the repo's .gguf files",
+    argv: (v) => ggufListArgv(val(v, "repo")),
+    choices: ggufChoices,
+  },
+  outputs: (_v, stdout) => ({ base: fetchedModel(stdout) }),
+});
 
 const pickModel = (title: string, purpose: string): PickStep => ({
   kind: "pick",
@@ -356,7 +443,7 @@ export function recipes(): Recipe[] {
       blurb: "Train a model you already have on more text, keeping its shape and its vocabulary.",
       project: true,
       steps: [
-        pickModel(
+        modelStep(
           "Pick the model",
           "The GGUF to continue. Its optimizer state (.optstate) is used too when it sits beside the file.",
         ),
@@ -411,7 +498,7 @@ export function recipes(): Recipe[] {
       blurb: "Teach a base model to follow a conversation, from a chat dataset.",
       project: true,
       steps: [
-        pickModel(
+        modelStep(
           "Pick the base model",
           "The GGUF to fine-tune. Its vocabulary has to carry the ChatML tokens.",
         ),

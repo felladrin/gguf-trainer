@@ -11,6 +11,7 @@ import { parseFailureTable } from "../shared/failures.ts";
 import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
+import { scanModels } from "./models.ts";
 import { listPresets, savePreset } from "./presets.ts";
 import { runAgainPlan } from "./run-again.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
@@ -164,6 +165,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         ]);
         return { code, stdout, stderr };
       },
+      listModels: async () => ({ workspace, ...(await scanModels(workspace)) }),
       listPresets: () => ({ dir: presetsDir, files: listPresets(presetsDir) }),
       savePreset: ({ preset, replace }) => savePreset(presetsDir, preset, replace),
       listRecipes: () => {

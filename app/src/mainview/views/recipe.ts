@@ -45,7 +45,10 @@ async function start(
     ? stateFromPreset(recipe, preset, newId(), project, Date.now())
     : newRecipeState(newId(), recipe, project, Date.now());
   // Opened from the model page: the model is already picked.
-  if (outputs?.base && recipe.steps[0]?.kind === "pick") {
+  const first = recipe.steps[0];
+  const takesFile = first?.kind === "pick" ||
+    (first?.kind === "job" && first.alternative?.output === "base");
+  if (outputs?.base && takesFile) {
     s = completeStep(recipe, s, 0, { file: outputs.base }, Date.now());
   }
   await saveRecipe(s);
@@ -369,7 +372,8 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     const cmd = schema.commands.find((c) => c.name === step.command)!;
     const ctx = ctxOf(cur, schema);
     const edits: FormValues = { ...st.values };
-    let useAlt = st.alternative !== undefined;
+    let useAlt = st.alternative !== undefined ||
+      (st.jobId === undefined && step.alternative?.first === true);
     let altPath = st.alternative ?? "";
     const preview = el("code", { className: "command-line" });
     const budgetBox = el("p", { className: "note mono" });
@@ -470,6 +474,61 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
         : null,
     );
 
+    // A flag's value picked from a list (fetch-model's .gguf files), read by a
+    // quick query that writes nothing.
+    if (step.choose) {
+      const ch = step.choose;
+      const list = el("div", { className: "choices", role: "radiogroup" });
+      const status = el("span", { className: "form-error", role: "alert" });
+      const show = button(ch.label, async () => {
+        status.textContent = "";
+        show.disabled = true;
+        try {
+          const r = await rpc.request.runQuick({ args: ch.argv(current().values) });
+          if (r.code !== 0) {
+            list.replaceChildren();
+            status.textContent = (r.stderr || r.stdout).trim();
+            return;
+          }
+          list.replaceChildren(
+            ...ch.choices(r.stdout).map((c, i) => {
+              const radio = el("input", {
+                type: "radio",
+                name: `choose-${step.id}`,
+                id: `choose-${step.id}-${i}`,
+                checked: c.value === current().values[ch.flag],
+              });
+              radio.onchange = () => {
+                edits[ch.flag] = c.value;
+                const input = jobBody.querySelector<HTMLInputElement>(`input[id^="f-${ch.flag}-"]`);
+                if (input) input.value = c.value;
+                refresh();
+              };
+              return el(
+                "label",
+                { className: "choice compact", htmlFor: radio.id },
+                radio,
+                el("span", { className: "choice-title", textContent: c.label }),
+              );
+            }),
+          );
+        } catch (e) {
+          status.textContent = (e as Error).message;
+        } finally {
+          show.disabled = false;
+        }
+      });
+      jobBody.insertBefore(
+        el(
+          "div",
+          { className: "section" },
+          el("div", { className: "actions-row" }, show, status),
+          list,
+        ),
+        jobBody.children[1] ?? null,
+      );
+    }
+
     let altBox: HTMLElement | null = null;
     if (step.alternative) {
       const alt = step.alternative;
@@ -494,10 +553,9 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
           el("span", { className: "choice-title", textContent: label }),
         );
       };
-      modes.append(
-        opt("cmd", `Download with ${step.command}`, !useAlt),
-        opt("alt", alt.label, useAlt),
-      );
+      const cmdOpt = opt("cmd", `Download with ${step.command}`, !useAlt);
+      const altOpt = opt("alt", alt.label, useAlt);
+      modes.append(...(alt.first ? [altOpt, cmdOpt] : [cmdOpt, altOpt]));
       const f = field(
         {
           ...fieldFor({
@@ -511,8 +569,8 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
             placeholder: alt.placeholder,
             path: alt.pathKind,
           }),
-          label: "Text file (.txt)",
-          help: "Documents inside it can be separated by <|endoftext|> lines.",
+          label: alt.fieldLabel,
+          help: alt.help,
         },
         altPath,
         (v) => (altPath = String(v)),
@@ -573,7 +631,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     runButton.disabled = run?.status === "running" || run?.status === "queued";
     runButton.onclick = async () => {
       if (useAlt) {
-        if (!altPath.trim()) return void (error.textContent = "Pick your .txt file first.");
+        if (!altPath.trim()) return void (error.textContent = "Pick the file first.");
         await update(completeStep(recipe, cur, index, { file: altPath.trim() }, Date.now()));
         return;
       }

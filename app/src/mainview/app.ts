@@ -15,6 +15,7 @@ export type View =
   | { kind: "recipe"; id: string }
   | { kind: "run"; id: string; section?: RunSection }
   | { kind: "compare" }
+  | { kind: "models" }
   | { kind: "command"; name: string; values?: FormValues }
   | { kind: "model"; path: string }
   | { kind: "chat"; model: string };
