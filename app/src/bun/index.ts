@@ -166,9 +166,12 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         if (!job) return { ok: false, reason: `no run ${id}` };
         return runAgainPlan(job, (await schema).commands.find((c) => c.name === job.command));
       },
-      startChatJob: async ({ model, messages, maxTokens }) => ({
-        id: (await (await runner).startChat(model, messages, maxTokens)).id,
-      }),
+      sendChatTurn: async ({ model, messages, maxTokens }) =>
+        (await runner).chatTurn(model, messages, maxTokens),
+      endChat: async ({ model }) => {
+        (await runner).endChat(model);
+        return { ok: true };
+      },
       cancelJob: async ({ id }) => ({ ok: (await runner).cancel(id) }),
       listRuns: async () => (await runner).list(),
       getRunLog: async ({ id, tail }) => (await runner).log(id, tail),

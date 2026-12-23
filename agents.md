@@ -455,6 +455,16 @@ the checkpoint's `tokenizer.chat_template` metadata, the `.template.txt` from `c
 with `--template`, or the default ChatML template in `src/data/chat.ts` when the checkpoint carries
 none. The template in use is echoed on stderr, and the desktop Chat page names it too.
 
+`--chat --session DIR` loads the model once and answers turn files instead of one conversation:
+write `DIR/turn-1.json`, then `turn-2.json` and so on, each the whole conversation so far as
+`{"messages": [...], "maxTokens": N}` (`maxTokens` optional), written whole (a temp file, then a
+rename). Each answer is one stdout line, `{"turn": N, "reply": "..."}`, the same text a one-shot
+`--completion-only` run gives for that conversation, or `{"turn": N, "error": "..."}` for a file that
+is not one. It ends with exit 0 after `--idle-seconds` without a turn, or when the
+`GGUF_TRAINER_STOP_FILE` file exists, once the turns already written are answered. It writes
+`DIR/answerer.json` when it starts, and refuses a folder that has one (exit 1): a second session
+there would answer the old turn files again and never read a new `turn-1.json`.
+
 ### Publish
 
 ```
@@ -555,9 +565,14 @@ Hardware reality). The
 app starts that job once, at first launch (never in the self-test), and it queues behind a running
 GPU job like every other one; "Measure this machine" runs it again.
 
-Its Chat page keeps the conversation per model session and sends the full turn list to one
-`generate --chat` job per turn, so each turn still loads the model once. The app writes the complete
-conversation to a run input file and passes its path, so a long session does not exceed argv limits.
+Its Chat page keeps the conversation per model and sends the full turn list to one
+`generate --chat --session` job per model, which loads the model once and answers each turn as a
+`turn-<n>.json` file in its run folder, so a long conversation does not exceed argv limits. The
+session ends after `--idle-seconds` without a turn (300 by default), when the page closes, and when
+another GPU job is queued: the app creates its stop file, and it answers the turns already written
+before it exits 0. Cancel stops it like any job. A session's end never notifies. Its run page
+offers "Chat with this model" in place of Run again and Edit and run: a session started from there
+would have no page to send it turns.
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
 

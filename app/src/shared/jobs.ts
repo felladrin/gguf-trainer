@@ -205,6 +205,10 @@ export function jobsToStart(jobs: JobState[]): string[] {
  */
 export const savesOnStop = (command: string) => command === "pretrain" || command === "finetune";
 
+/** A chat session (`generate --chat --session`): one job that answers a model's chat turns until it ends. */
+export const isChatSession = (s: Pick<JobState, "command" | "argv">) =>
+  s.command === "generate" && s.argv.includes("--session");
+
 /**
  * Whether a stop request reached a job that is now saving a checkpoint and will
  * exit by itself, as its stop line in its output says. A run adopted from an
@@ -241,10 +245,12 @@ export const NOTIFY_AFTER_MS = 60_000;
  */
 export function shouldNotify(
   from: JobStatus,
-  to: Pick<JobState, "status" | "startedAt" | "endedAt">,
+  to: Pick<JobState, "status" | "startedAt" | "endedAt" | "command" | "argv">,
   selftest: boolean,
 ): boolean {
-  if (selftest || from !== "running" || !ended(to)) return false;
+  // A chat session ends on idle, on leaving the Chat page and when another GPU
+  // job is queued: an end the page shows, never news.
+  if (selftest || from !== "running" || !ended(to) || isChatSession(to)) return false;
   if (to.startedAt === null || to.endedAt === null) return false;
   return to.endedAt - to.startedAt >= NOTIFY_AFTER_MS;
 }
