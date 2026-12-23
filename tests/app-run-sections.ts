@@ -64,6 +64,9 @@ class FakeElement {
   scrollIntoView(o: { behavior: string }) {
     scrolls.push(`${this.id} ${o.behavior}`);
   }
+  scrollTo(o: { top: number; behavior: string }) {
+    scrolls.push(`${this.tag} to ${o.top} ${o.behavior}`);
+  }
 }
 function el(tag: string, props: Record<string, unknown> = {}, ...kids: unknown[]) {
   const n = new FakeElement(tag);
@@ -191,6 +194,15 @@ const logButton = bar(train.page).children.find((b) => (b as FakeElement).textCo
 check(
   "a click on Log scrolls the log section into view, smoothly",
   scrolls.join("; ") === "run-log smooth",
+  scrolls.join("; "),
+);
+const overviewButton = bar(train.page).children.find((b) =>
+  (b as FakeElement).textContent === "Overview"
+);
+(overviewButton as FakeElement).onclick?.();
+check(
+  "a click on Overview scrolls the page back to its top, not to just under the bar",
+  scrolls.join("; ") === "run-log smooth; main to 0 smooth",
   scrolls.join("; "),
 );
 

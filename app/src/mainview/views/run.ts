@@ -108,8 +108,11 @@ export function renderRun(id: string, main: HTMLElement, section?: RunSection): 
   // every section stays on the page; the bar only scrolls to one.
   const bar = el("nav", { className: "section-bar", ariaLabel: "Sections of this run" });
   const has = { loss: false, checkpoints: false, battery: false };
+  // Overview is the page's top, the bar included; any other section stops below the bar.
   const jump = (s: RunSection, behavior: ScrollBehavior) =>
-    boxes[s].scrollIntoView({ behavior, block: "start" });
+    s === "overview"
+      ? main.scrollTo({ top: 0, behavior })
+      : boxes[s].scrollIntoView({ behavior, block: "start" });
   const renderBar = () =>
     bar.replaceChildren(
       ...runSections(has).map((s) =>
