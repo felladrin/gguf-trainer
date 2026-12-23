@@ -12,6 +12,7 @@ import { manifestPath } from "../../../src/train/manifest.ts";
 import { type PathOps, resolveArgvPaths } from "../shared/argv.ts";
 import type { JobState } from "../shared/jobs.ts";
 import { latestReportJob } from "../shared/machine-report.ts";
+import { parsePreflight, type PreflightResult } from "../shared/preflight.ts";
 import type { CliCommand } from "../shared/schema.ts";
 
 export const PREFLIGHT_COMMANDS = ["pretrain", "finetune"];
@@ -77,4 +78,86 @@ export function preflightArgs(
     ...(where.report ? ["--bench-report", where.report] : []),
     ...(where.manifests.length > 0 ? ["--rate-from", where.manifests.join(",")] : []),
   ];
+}
+
+/** What a dry run printed. */
+export interface DryRunOutput {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** A dry run's process, as far as latestOnly needs it (a Bun.spawn subprocess). */
+export interface DryRunChild {
+  stdout: ReadableStream<Uint8Array>;
+  stderr: ReadableStream<Uint8Array>;
+  exited: Promise<number | null>;
+  kill(): void;
+}
+
+/**
+ * Runs one dry run at a time. A newer request ends the older one, whose answer the
+ * window drops anyway, and a dry run still going after `ms` is ended: the window
+ * stops waiting at its request limit, and an adapter open can hang. Without this,
+ * each field change could leave one more process running.
+ */
+export function latestOnly(
+  spawn: (args: string[]) => Promise<DryRunChild>,
+  ms: number,
+): (args: string[]) => Promise<DryRunOutput> {
+  let latest = 0;
+  let current: DryRunChild | null = null;
+  return async (args) => {
+    const mine = ++latest;
+    current?.kill();
+    const child = await spawn(args);
+    // A newer request came while this one was starting.
+    if (mine !== latest) child.kill();
+    else current = child;
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      child.kill();
+    }, ms);
+    try {
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      const stopped = late
+        ? `\nerror: the dry run took over ${ms / 1000} s, so it was stopped`
+        : "";
+      return { code, stdout, stderr: stderr + stopped };
+    } finally {
+      clearTimeout(timer);
+      if (current === child) current = null;
+    }
+  };
+}
+
+/**
+ * The dry run, with this machine's report when there is one. The CLI checks the
+ * buffers and the memory against the report's limits, so a report it cannot use
+ * would leave those checks out. Then the dry run runs again without the report,
+ * opening the adapter as it does before the first report, and the report's
+ * problem becomes a note.
+ */
+export async function dryRun(
+  argsWith: (report: string | null) => string[],
+  report: string | null,
+  run: (args: string[]) => Promise<DryRunOutput>,
+): Promise<PreflightResult> {
+  const first = parsePreflight(await run(argsWith(report)));
+  const bad = "checks" in first
+    ? first.checks.find((c) => c.name === "bench-report" && c.status === "FAIL")
+    : undefined;
+  if (!report || !bad) return first;
+  const again = parsePreflight(await run(argsWith(null)));
+  if (!("checks" in again)) return again;
+  const note = `${bad.detail}; the checks opened the GPU adapter instead`;
+  return {
+    ...again,
+    checks: [...again.checks, { name: "bench-report", status: "WARN", detail: note }],
+  };
 }

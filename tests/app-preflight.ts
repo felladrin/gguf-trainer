@@ -1,5 +1,6 @@
 // The guide's dry run before a Train or Fine-tune step (#217): which machine report
-// and which finished runs the app passes, the argv it runs, and what the step shows.
+// and which finished runs the app passes, the argv it runs, what the step shows,
+// one dry run at a time, and a report the CLI cannot use.
 // The end-to-end part runs the real CLI with a report, so it opens no GPU adapter.
 //
 // Run:  bun --no-install tests/app-preflight.ts
@@ -14,7 +15,14 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { preflightArgs, rateManifests, reportFile } from "../app/src/bun/preflight.ts";
+import {
+  dryRun,
+  type DryRunChild,
+  latestOnly,
+  preflightArgs,
+  rateManifests,
+  reportFile,
+} from "../app/src/bun/preflight.ts";
 import { type JobState, newJob } from "../app/src/shared/jobs.ts";
 import { REPORT_ARGV } from "../app/src/shared/machine-report.ts";
 import { parsePreflight, preflightView } from "../app/src/shared/preflight.ts";
@@ -235,6 +243,170 @@ console.log("what the step shows");
   check("a WARN alone leaves Run on", !warn.blocked && warn.warns.length === 1);
   const err = preflightView({ error: "error: bad" });
   check("no checks leave Run on and say why", !err.blocked && err.error === "error: bad");
+
+  const eta = preflightView({
+    ok: false,
+    checks: [
+      {
+        name: "rate-from",
+        status: "FAIL",
+        detail: "cannot use /w/a.gguf.run.json: JSON Parse error: Unexpected EOF",
+        fix: "pass the <out>.run.json files that training runs write",
+      },
+      { name: "plan", status: "INFO", detail: "1000 tokens; no ETA: x" },
+    ],
+  });
+  check("a --rate-from file the CLI cannot read leaves Run on", !eta.blocked && !eta.fails.length);
+  check(
+    "it is a note with the app's fix, not the CLI's",
+    eta.warns.length === 1 && eta.warns[0].includes("/w/a.gguf.run.json") &&
+      eta.warns[0].includes("The estimate leaves it out") &&
+      eta.warns[0].includes("delete or move") && !eta.warns[0].includes("pass the"),
+    eta.warns[0],
+  );
+  const report = preflightView({
+    ok: false,
+    checks: [{
+      name: "bench-report",
+      status: "FAIL",
+      detail: "cannot use /r/log.out: x",
+      fix: "y",
+    }],
+  });
+  check(
+    "a report FAIL that reaches the step still blocks, with the app's fix",
+    report.blocked && report.fails[0].includes("Measure this machine"),
+    report.fails[0],
+  );
+}
+
+/** A dry run's process that ends only when it is killed or the test ends it. */
+class FakeDryRun implements DryRunChild {
+  killed = false;
+  done = false;
+  private out!: ReadableStreamDefaultController<Uint8Array>;
+  private err!: ReadableStreamDefaultController<Uint8Array>;
+  private exit!: (code: number | null) => void;
+  readonly stdout = new ReadableStream<Uint8Array>({ start: (c) => void (this.out = c) });
+  readonly stderr = new ReadableStream<Uint8Array>({ start: (c) => void (this.err = c) });
+  readonly exited = new Promise<number | null>((r) => void (this.exit = r));
+  end(code: number | null, stdout = ""): void {
+    if (this.done) return;
+    this.done = true;
+    if (stdout) this.out.enqueue(new TextEncoder().encode(stdout));
+    this.out.close();
+    this.err.close();
+    this.exit(code);
+  }
+  kill(): void {
+    if (this.done) return;
+    this.killed = true;
+    this.end(null);
+  }
+}
+
+console.log("one dry run at a time");
+{
+  // A broken kill would hang here, not fail: wait 2 s at most.
+  const within = <T>(p: Promise<T>) => Promise.race([p, Bun.sleep(2000).then(() => null)]);
+  const children: FakeDryRun[] = [];
+  const spawnFake = () => {
+    const c = new FakeDryRun();
+    children.push(c);
+    return Promise.resolve(c);
+  };
+  const hung = await within(latestOnly(spawnFake, 50)(["a"]));
+  const said = parsePreflight(hung ?? { code: null, stdout: "", stderr: "" });
+  check(
+    "a dry run that never ends is stopped at the limit",
+    children[0].killed && hung?.code === null,
+  );
+  check(
+    "and the step says why",
+    "error" in said && said.error.includes("took over 0.05 s"),
+    JSON.stringify(said),
+  );
+
+  const run = latestOnly(spawnFake, 60_000);
+  const older = run(["b"]);
+  await Bun.sleep(1);
+  const newer = run(["c"]);
+  await Bun.sleep(1);
+  const [b, c] = children.slice(1);
+  check("a newer dry run ends the older one", b.killed && !c.killed);
+  check("the older one answers at once", (await within(older))?.code === null);
+  c.end(0, '{"type":"preflight","ok":true,"checks":[]}\n');
+  const out = await newer;
+  check(
+    "the newer one's output passes through",
+    out.code === 0 && out.stdout.includes("preflight"),
+  );
+
+  // No await between them: the first is still starting when the second comes.
+  const starting = run(["d"]);
+  const next = run(["e"]);
+  await Bun.sleep(1);
+  const [d, e] = children.slice(3);
+  check("one still starting when a newer one comes is ended too", d.killed && !e.killed);
+  e.end(0);
+  await Promise.all([starting, next]);
+  check("no dry run is left running", children.length === 5 && children.every((x) => x.done));
+}
+
+console.log("a report the CLI cannot use");
+{
+  const calls: string[][] = [];
+  const printed = (checks: object[], code = 0) => ({
+    code,
+    stdout: `${JSON.stringify({ type: "preflight", ok: code === 0, checks })}\n`,
+    stderr: "",
+  });
+  const fits = [
+    { name: "buffers", status: "PASS", detail: "fits" },
+    { name: "memory", status: "PASS", detail: "fits" },
+  ];
+  const cli = (reportOk: boolean) => (args: string[]) => {
+    calls.push(args);
+    if (!args.includes("--bench-report")) return Promise.resolve(printed(fits));
+    return Promise.resolve(
+      reportOk
+        ? printed([{ name: "adapter", status: "INFO", detail: "from the report" }, ...fits])
+        : printed([{
+          name: "bench-report",
+          status: "FAIL",
+          detail: "cannot use /r/log.out: not JSON",
+          fix: "pass the JSON that `bench --suite shapes --json` prints",
+        }], 1),
+    );
+  };
+  const argsWith = (r: string | null) => ["pretrain", ...(r ? ["--bench-report", r] : [])];
+  const r = await dryRun(argsWith, "/r/log.out", cli(false));
+  const checks = "checks" in r ? r.checks : [];
+  check(
+    "it runs again without the report",
+    calls.length === 2 && !calls[1].includes("--bench-report"),
+    JSON.stringify(calls),
+  );
+  check(
+    "so the buffer and memory checks still run",
+    ["buffers", "memory"].every((n) => checks.some((c) => c.name === n)),
+  );
+  const note = checks.find((c) => c.name === "bench-report");
+  check(
+    "the report's problem is a note",
+    note?.status === "WARN" && note.detail.includes("/r/log.out") &&
+      note.detail.includes("opened the GPU adapter"),
+    note?.detail,
+  );
+  const v = preflightView(r);
+  check(
+    "Run stays on, and the note says what to do in the app",
+    !v.blocked && v.warns.some((w) => w.includes("Measure this machine")),
+    v.warns.join(" | "),
+  );
+  calls.length = 0;
+  await dryRun(argsWith, "/r/log.out", cli(true));
+  check("a report it can use runs once", calls.length === 1);
 }
 
 console.log("end to end: the real CLI with a machine report, no GPU adapter");
@@ -302,6 +474,25 @@ console.log("end to end: the real CLI with a machine report, no GPU adapter");
     "a shape that cannot run blocks Run and says how to fix it",
     view.blocked && view.fails[0]?.includes("Fix:"),
     view.fails.join(" | "),
+  );
+
+  // The check names the app relies on, from the real CLI.
+  const torn = join(fresh, "torn.gguf.run.json");
+  writeFileSync(torn, '{"format": 1, "runs": [');
+  const cut = preflightView(run(preflightArgs(pretrain, tiny, { ...at, manifests: [torn] }, ops)));
+  check(
+    "a manifest cut short by a rewrite leaves Run on and names the file",
+    !cut.blocked && cut.warns.some((w) => w.startsWith("rate-from: ") && w.includes(torn)),
+    cut.warns.join(" | "),
+  );
+  const notJson = join(fresh, "not-a-report.json");
+  writeFileSync(notJson, "not json");
+  const br = run(preflightArgs(pretrain, tiny, { ...at, report: notJson }, ops));
+  const brc = "checks" in br ? br.checks.find((c) => c.name === "bench-report") : undefined;
+  check(
+    "a report it cannot use is the bench-report FAIL the app reruns on",
+    brc?.status === "FAIL",
+    brc?.detail,
   );
 }
 

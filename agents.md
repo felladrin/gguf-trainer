@@ -532,9 +532,12 @@ Its training steps (scratch Train, continue Train, chat Fine-tune) run the step'
 the checks and the plan beside Run (`app/src/bun/preflight.ts`). The app passes the newest
 successful machine report as `--bench-report`, so the dry run opens no GPU adapter while a run holds
 the GPU, and the manifests of its ended training runs as `--rate-from`. A FAIL turns Run off and
-shows its fix; a WARN is a note. With no report yet, the dry run opens the adapter to read its
-limits, and the plan has the CLI's own no-ETA line. An `--out` folder the run will create is checked
-at its nearest existing parent.
+shows its fix; a WARN is a note. A manifest the CLI cannot read only feeds the estimate, so it is a
+note too, and the estimate leaves it out. A report it cannot use would leave the buffer and memory
+checks without limits, so the dry run runs again without it. With no report yet, the dry run opens
+the adapter to read its limits, and the plan has the CLI's own no-ETA line. An `--out` folder the
+run will create is checked at its nearest existing parent. One dry run runs at a time: a newer one
+ends the older, and one still going after 55 s is stopped, under the window's 60 s request limit.
 
 The continue and chat guides open on a .gguf of your own, and offer a download from a public Hugging Face model repo instead: "List the repo's .gguf files" runs `fetch-model --list --json` as a quick query that downloads nothing, and the download itself is a `fetch-model --json` job whose `model` path becomes the guide's model.
 

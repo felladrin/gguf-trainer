@@ -32,6 +32,17 @@ export function parsePreflight(
 }
 
 /**
+ * The fixes of the two inputs the app picks for the dry run, said in the app's
+ * terms: the CLI's fix names a flag. A manifest feeds only the estimate, and the
+ * CLI leaves one it cannot read out of it, so that FAIL does not block Run (a run
+ * on the same --out can be rewriting it at that moment).
+ */
+const APP_FIX: Record<string, string> = {
+  "rate-from": "if this stays, delete or move that file: the app passes only manifests that exist",
+  "bench-report": 'run "Measure this machine" on the home page again',
+};
+
+/**
  * What the step shows: a FAIL with its fix blocks Run, a WARN is a note, the
  * passing checks are a list, and the plan line comes last. A dry run that printed
  * no checks blocks nothing: the run's own error will say what is wrong.
@@ -49,12 +60,17 @@ export function preflightView(r: PreflightResult): {
   }
   const line = (c: PreflightCheck) => `${c.name}: ${c.detail}`;
   const rest = r.checks.filter((c) => c.name !== "plan");
-  const fails = rest.filter((c) => c.status === "FAIL")
-    .map((c) => `${line(c)}. Fix: ${c.fix ?? "change what the message names"}.`);
+  const etaOnly = (c: PreflightCheck) => c.status === "FAIL" && c.name === "rate-from";
+  const fails = rest.filter((c) => c.status === "FAIL" && !etaOnly(c))
+    .map((c) => `${line(c)}. Fix: ${APP_FIX[c.name] ?? c.fix ?? "change what the message names"}.`);
   return {
     blocked: fails.length > 0,
     fails,
-    warns: rest.filter((c) => c.status === "WARN").map(line),
+    warns: rest.filter((c) => c.status === "WARN" || etaOnly(c)).map((c) =>
+      APP_FIX[c.name]
+        ? `${line(c)}${etaOnly(c) ? ". The estimate leaves it out" : ""}. Fix: ${APP_FIX[c.name]}.`
+        : line(c)
+    ),
     passes: rest.filter((c) => c.status === "PASS" || c.status === "INFO")
       .map((c) => `${c.status === "PASS" ? "✓" : "·"} ${line(c)}`),
     plan: r.checks.find((c) => c.name === "plan")?.detail ?? null,

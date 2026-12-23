@@ -14,8 +14,14 @@ import { JobRunner, writeJson } from "./jobs.ts";
 import { scanModels } from "./models.ts";
 import { readNotes, writeNotes } from "./notes.ts";
 import { runAgainPlan } from "./run-again.ts";
-import { PREFLIGHT_COMMANDS, preflightArgs, rateManifests, reportFile } from "./preflight.ts";
-import { parsePreflight } from "../shared/preflight.ts";
+import {
+  dryRun,
+  latestOnly,
+  PREFLIGHT_COMMANDS,
+  preflightArgs,
+  rateManifests,
+  reportFile,
+} from "./preflight.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
 const selftest = selftestSetup(Bun.env.GGUF_TRAINER_APP_SELFTEST);
@@ -80,16 +86,21 @@ async function info(): Promise<AppInfo> {
   };
 }
 
-/** A CLI run in the workspace that is not recorded as a job. */
-async function quick(
-  args: string[],
-): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const proc = Bun.spawn([process.execPath, "--no-install", cli, ...args], {
+/** A CLI process in the workspace that is not recorded as a job. */
+async function spawnQuick(args: string[]) {
+  return Bun.spawn([process.execPath, "--no-install", cli, ...args], {
     cwd: existsSync(workspace) ? workspace : userData,
     env: await env,
     stdout: "pipe",
     stderr: "pipe",
   });
+}
+
+/** A CLI run in the workspace that is not recorded as a job. */
+async function quick(
+  args: string[],
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const proc = await spawnQuick(args);
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -97,6 +108,10 @@ async function quick(
   ]);
   return { code, stdout, stderr };
 }
+
+// Under the window's 60 s request limit (app/src/mainview/app.ts), so the window
+// gets the reason instead of a timeout.
+const runDry = latestOnly(spawnQuick, 55_000);
 
 /** The self-test driver was sent to the window (see selftestReady). */
 let selftestStarted = false;
@@ -182,13 +197,16 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         }
         const runs = (await runner).list();
         const ops = { isAbsolute, join, exists: existsSync, dirname, basename };
-        const args = preflightArgs(cmd, argv, {
+        const where = {
           workspace,
           cwd: existsSync(workspace) ? workspace : userData,
-          report: reportFile(runs, runsDir, ops),
           manifests: rateManifests(runs, ops),
-        }, ops);
-        return parsePreflight(await quick(args));
+        };
+        return await dryRun(
+          (report) => preflightArgs(cmd, argv, { ...where, report }, ops),
+          reportFile(runs, runsDir, ops),
+          runDry,
+        );
       },
       listModels: async () => ({ workspace, ...(await scanModels(workspace)) }),
       readNotes: ({ project }) => ({ text: readNotes(workspace, project) }),
