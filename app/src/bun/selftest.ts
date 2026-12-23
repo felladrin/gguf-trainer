@@ -33,6 +33,8 @@ export function selftestSetup(results: string | undefined): Selftest | null {
   const workspace = join(base, "workspace");
   mkdirSync(userData, { recursive: true });
   mkdirSync(workspace, { recursive: true });
+  // A file inspect cannot read, for the Models page to list with its error.
+  writeFileSync(join(workspace, "broken.gguf"), "not a GGUF file");
   // Plain words in varied order: enough for a vocabulary and a few hundred
   // training windows, small enough that every step takes seconds.
   const words =
@@ -502,6 +504,61 @@ async function driver(cfg: DriverConfig): Promise<void> {
                 })`
                 : "without the Log in view"
             }; its bar: ${failedBar}`,
+        };
+      },
+    ],
+
+    [
+      "i",
+      "Models lists the workspace's files with inspect's facts, and a row opens the model page",
+      async () => {
+        await click("Models", () => buttonNamed("Models", document.getElementById("top-nav")!));
+        const rows = await until("every row's facts", () => {
+          const r = [...main().querySelectorAll(".models tbody tr")];
+          return r.length && r.every((x) => !text(x).includes("…")) ? r : null;
+        }, 60_000);
+        const cells = (r: Element) => [...r.querySelectorAll("td")].map(text);
+        const names = rows.map((r) => cells(r)[0]);
+        const at = (name: string) => names.indexOf(name);
+        const trained = rows[at("selftest/models/selftest.gguf")];
+        const broken = rows[at("broken.gguf")];
+        const t = trained ? cells(trained) : [];
+        const written = trained?.querySelector("td:last-child button");
+        await click("the pretrain link in the row", () => written);
+        const linked = await until(
+          "the run view",
+          () => heading() === "pretrain" && heading(),
+          10_000,
+        )
+          .catch(() => heading());
+        await click("Models", () => buttonNamed("Models", document.getElementById("top-nav")!));
+        await click(
+          "the trained model's row",
+          () =>
+            [...main().querySelectorAll(".models tbody tr")].find((r) =>
+              text(r.querySelector("td")) === "selftest/models/selftest.gguf"
+            ),
+        );
+        const opened = await until(
+          "the model page",
+          () => heading() === "selftest.gguf" && heading(),
+          10_000,
+        )
+          .catch(() => heading());
+        return {
+          pass: !!trained && t[1] === "gemma3" && /^\d/.test(t[2]) && t[3] === "30 of 30" &&
+            /^pretrain/.test(t[6]) && !!broken?.querySelector(".model-error") &&
+            at("selftest/models/long.gguf") < at("selftest/models/selftest.gguf") &&
+            at("selftest/models/selftest.gguf") < at("broken.gguf") && linked === "pretrain" &&
+            opened === "selftest.gguf",
+          evidence:
+            `${rows.length} rows, in order: ${names.join(", ")}; selftest.gguf: ${
+              t.join(" | ")
+            }; ` +
+            `broken.gguf: ${
+              broken ? cells(broken).join(" | ") : "not listed"
+            }; its pretrain link opened ` +
+            `"${linked}"; a click on its row opened "${opened}"`,
         };
       },
     ],
