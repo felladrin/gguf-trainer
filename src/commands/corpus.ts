@@ -6,8 +6,15 @@
 //
 //   - web  (~58%)  allenai/c4 (en): Colossal Cleaned Common Crawl
 //   - text (~18%)  HuggingFaceTB/cosmopedia-100k: synthetic Phi-style textbooks
-//   - code (~14%)  codeparrot/github-code-clean: transfers to general reasoning
+//   - code (~14%)  bigcode/stack-dedup-python-fns: transfers to general reasoning
 //   - math (~10%)  open-web-math/open-web-math: math-dense web
+//
+// The code share is Python alone: the documented Python functions of The Stack v1
+// (dedup), which holds only permissively licensed files. The ungated multi-language
+// code sets checked for it (the-stack-smol-xl, olmo-mix-1124's starcoder, Common
+// Pile's stackv2) are converted to Parquet only in part and sorted by language,
+// and this reader takes shards in order, so a share of one of them would be the
+// first language or two (Ada, Assembly, C).
 //
 // Rationale for a web-dominant blend with code+math+synthetic supplements:
 // OLMo 2 / Dolma, Qwen2.5, Phi ("Textbooks Are All You Need"), and the WSD-decay
@@ -113,7 +120,7 @@ export function sourceBudgets(sources: Source[], targetMB: number): number[] {
 
 // The default blend (weights sum to 1). Each is parquet-served with small enough
 // shards to pull incrementally; the loop stops once a source meets its budget.
-const BLEND: Source[] = [
+export const BLEND: Source[] = [
   { id: "allenai/c4", config: "en", split: "train", field: "text", weight: 0.58 },
   {
     id: "HuggingFaceTB/cosmopedia-100k",
@@ -123,10 +130,10 @@ const BLEND: Source[] = [
     weight: 0.18,
   },
   {
-    id: "codeparrot/github-code-clean",
-    config: "all-mit",
+    id: "bigcode/stack-dedup-python-fns",
+    config: "default",
     split: "train",
-    field: "code",
+    field: "content",
     weight: 0.14,
   },
   {
@@ -138,17 +145,25 @@ const BLEND: Source[] = [
   },
 ];
 
-// Tiny sources (sub-MB shards) for the `smoke` self-test: exercises the full
+// Small sources for the `smoke` self-test: exercises the full
 // fetch -> parse -> extract -> shuffle -> stream-write -> verify path cheaply.
-const SMOKE: Source[] = [
+// The first is one 12 MB shard; the second is the blend's own code source, read
+// by range a row batch at a time, so the self-test also checks that it answers.
+export const SMOKE: Source[] = [
   {
-    id: "bigcode/the-stack-smol-xs",
-    config: "python",
+    id: "bigcode/python-stack-v1-functions-filtered-sc2-subset",
+    config: "default",
     split: "train",
     field: "content",
     weight: 0.5,
   },
-  { id: "bigcode/the-stack-smol-xs", config: "go", split: "train", field: "content", weight: 0.5 },
+  {
+    id: "bigcode/stack-dedup-python-fns",
+    config: "default",
+    split: "train",
+    field: "content",
+    weight: 0.5,
+  },
 ];
 
 function die(msg: string): never {
@@ -194,16 +209,22 @@ async function* parquetRowStream(url: string, field: string): AsyncGenerator<Row
   }
 }
 
-/** Stream cleaned docs for one source, shard by shard. Download position lives
- * in the generator, so consecutive parts continue where the last one stopped
- * and every shard is fetched exactly once. */
-async function* docStream(src: Source): AsyncGenerator<string> {
+/** A source's data file URLs: the Datasets Server's Parquet, or the repo's raw
+ * data files when it has none. */
+async function sourceUrls(src: Source): Promise<string[]> {
   let urls = await fetchParquetUrls(src.id, src.config, src.split);
   if (!urls.length) {
     // Not auto-converted to Parquet: fall back to the repo's raw data files.
     urls = (await fetchRepoDataFiles(src.id, src.split)).map((f) => f.url);
   }
   if (!urls.length) die(`no data files for ${src.id} [${src.config}/${src.split}]`);
+  return urls;
+}
+
+/** Stream cleaned docs for one source, shard by shard. Download position lives
+ * in the generator, so consecutive parts continue where the last one stopped
+ * and every shard is fetched exactly once. */
+async function* docStream(src: Source, urls: string[]): AsyncGenerator<string> {
   for (let s = 0; s < urls.length; s++) {
     const name = urls[s].split("/").pop();
     console.log(`  [${src.id}] shard ${s + 1}/${urls.length} (${name}) …`);
@@ -354,6 +375,20 @@ async function run(v: Values) {
       );
     }
   }
+  // List every source's data files before downloading any, too: a dataset the
+  // Datasets Server will not serve (it answers 501 for one that ships a loading
+  // script) stops the run here, not after the sources before it downloaded.
+  const urlLists: string[][] = [];
+  for (const s of sources) {
+    try {
+      urlLists.push(await sourceUrls(s));
+    } catch (e) {
+      if (e instanceof UsageError) throw e;
+      throw new Error(
+        `cannot list the data files of ${s.id} [${s.config}/${s.split}]: ${(e as Error).message}`,
+      );
+    }
+  }
   const cardSources: CardSource[] = sources.map((s) => ({
     id: s.id,
     config: s.config,
@@ -374,7 +409,7 @@ async function run(v: Values) {
   }
 
   const t0 = Date.now();
-  const gens = sources.map((s) => docStream(s));
+  const gens = sources.map((s, i) => docStream(s, urlLists[i]));
   let totalBytes = 0, totalDocs = 0, totalChars = 0;
   for (let p = 0; p < parts; p++) {
     console.log(`\n--- part ${p + 1}/${parts} ---`);
@@ -427,9 +462,12 @@ started (the download is not pinned to it), --size-mb, --parts, --seed, the date
 part's byte size, SHA-256 and document count. \`tokenize\` carries it into the token file's
 card, and refuses a part whose SHA-256 no longer matches its card.
 
+It reads every source's Hub metadata and lists its data files before the first download,
+so a dataset that cannot be read stops the run before anything is fetched.
+
 The default blend mirrors what open-weight models pretrain on: filtered web as the bulk,
-plus code, math and synthetic textbooks. Use --source to pull from your own list instead:
-a comma-separated list of \`id:config:field[:weight]\` entries, weighted by \`weight / sum\`
+plus Python code, math and synthetic textbooks. Use --source to pull from your own list
+instead: a comma-separated list of \`id:config:field[:weight]\` entries, weighted by \`weight / sum\`
 and shuffled together, so a custom mix goes through the same one shuffle and one data
 card as the built-in blend. A single entry without a weight pulls one dataset, which is
 the right shape for continual pretraining, where you want one corpus's effect isolated.
