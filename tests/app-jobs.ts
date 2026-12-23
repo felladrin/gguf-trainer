@@ -20,7 +20,7 @@ import {
   type Signal,
 } from "../app/src/bun/jobs.ts";
 import { loginShellPath } from "../app/src/bun/shell-path.ts";
-import { type JobState, newJob } from "../app/src/shared/jobs.ts";
+import { type JobState, newJob, NOTIFY_AFTER_MS, shouldNotify } from "../app/src/shared/jobs.ts";
 import {
   checkpointPrune,
   checkpointRowsStale,
@@ -86,6 +86,7 @@ interface FakeOpts {
   alive?: (job: JobState) => boolean;
   /** Whether a process group still has members. Default: none has. */
   groupAlive?: (pgid: number) => boolean;
+  onStatus?: (before: JobState, after: JobState) => void;
 }
 
 function fakeRunner(name: string, o: FakeOpts = {}) {
@@ -103,6 +104,7 @@ function fakeRunner(name: string, o: FakeOpts = {}) {
     workspace: () => path.join(tmp, name, "workspace"),
     onUpdate: () => {},
     onLines: () => {},
+    onStatus: o.onStatus,
     spawn: (argv, { out, err, env }) => {
       if (o.throwFor?.(argv)) throw new Error("spawn refused");
       const c = new FakeChild(spawned.length + 1, argv, out, err, env[STOP_FILE_ENV]!);
@@ -541,6 +543,84 @@ try {
       `${gone.job(g.id).status}: ${gone.job(g.id).note}`,
     );
     gone.runner.shutdown();
+  }
+
+  console.log("a status change reaches onStatus, which decides the notification");
+  {
+    const seen: string[] = [];
+    const notified: string[] = [];
+    const onStatus = (before: JobState, after: JobState) => {
+      seen.push(`${after.command} ${before.status}>${after.status}`);
+      if (shouldNotify(before.status, after, false)) notified.push(after.command);
+    };
+    const { runner, spawned, advance, job } = fakeRunner("notify", { onStatus });
+    const long = await runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    const quick = await runner.start("eval-loss", ["--model", "a.gguf", "--data", "h.tokens"]);
+    advance(NOTIFY_AFTER_MS);
+    // Cancel is reported to the window at once, but the job is still running
+    // until it exits: no transition. (Output lines are never reported.)
+    runner.cancel(long.id);
+    check("the cancel leaves it running", job(long.id).status === "running");
+    spawned[0].exit(2);
+    await settle(() => spawned.length === 2);
+    spawned[1].exit(0);
+    await settle(() => job(quick.id).status === "succeeded");
+    check(
+      "each transition once, in order, with the state before and after",
+      seen.join(", ") ===
+        "pretrain queued>running, pretrain running>cancelled, eval-loss queued>running, eval-loss running>succeeded",
+      seen.join(", "),
+    );
+    check(
+      "the run that took a minute notifies, the quick eval after it does not",
+      notified.join() === "pretrain",
+      notified.join(),
+    );
+    runner.shutdown();
+
+    // An earlier session's runs: the one still going is adopted and notifies
+    // when it ends; the one whose process is gone ended while the app was
+    // closed, and is not news to report at launch.
+    const first = fakeRunner("notify-adopt");
+    await first.runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    await first.runner.start("tokenize", ["--text", "a.txt", "--out", "a"]);
+    const pid = first.spawned[0].pid;
+    first.runner.shutdown();
+    seen.length = 0;
+    notified.length = 0;
+    let running = true;
+    const next = fakeRunner("notify-adopt", { onStatus, alive: (j) => j.pid === pid && running });
+    const closed = next.runner.list().find((j) => j.command === "tokenize")!;
+    check(
+      "nothing is reported for the run that ended while the app was closed",
+      seen.length === 0 && closed.status === "failed" && /app closed/.test(closed.note ?? ""),
+      `${seen.join()} / ${closed.status}: ${closed.note}`,
+    );
+    next.advance(NOTIFY_AFTER_MS);
+    running = false;
+    next.advance(ADOPTED_POLL_MS);
+    check(
+      "the adopted run notifies when it ends, like any other",
+      seen.join() === "pretrain running>ended" && notified.join() === "pretrain",
+      seen.join(),
+    );
+    next.runner.shutdown();
+
+    const boom = fakeRunner("notify-throw", {
+      onStatus: () => {
+        throw new Error("no notifier");
+      },
+    });
+    const a = await boom.runner.start("pretrain", ["--data", "a.tokens", "--out", "a.gguf"]);
+    const b = await boom.runner.start("pretrain", ["--data", "a.tokens", "--out", "b.gguf"]);
+    boom.spawned[0].exit(0);
+    await settle(() => boom.spawned.length === 2);
+    check(
+      "a throw in onStatus is logged, and the next queued job still starts",
+      boom.job(a.id).status === "succeeded" && boom.job(b.id).status === "running",
+      `${boom.job(a.id).status}, ${boom.job(b.id).status}`,
+    );
+    boom.runner.shutdown();
   }
 
   console.log("Windows never adopts: a pid there can belong to anything after a reboot");
