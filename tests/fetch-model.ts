@@ -276,14 +276,18 @@ const server = Bun.serve({
   fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === "/api/models/o/n/tree/main") return Response.json(tree);
+    // The Hub answers 401 for a repo that does not exist, or that is private or gated.
+    if (url.pathname === "/api/models/p/q/tree/main") return new Response("no", { status: 401 });
+    if (url.pathname === "/api/models/e/e/tree/main") return new Response("down", { status: 500 });
     const m = url.pathname.match(/^\/o\/n\/resolve\/main\/(.+)$/);
     const name = m ? decodeURIComponent(m[1]) : "";
     if (!(name in files)) return new Response("no", { status: 404 });
     if (mode[name] === "500") return new Response("down", { status: 500 });
     if (mode[name] !== "cut") return new Response(files[name]);
     // Half the bytes, then the body ends: a transfer cut short without an
-    // error, which only the size check can see. (A stream that fails instead
-    // makes Bun print the server's stack trace into this test's output.)
+    // error. Outside LFS (no sha256 listed) only the size check sees it. (A
+    // stream that fails instead makes Bun print the server's stack trace into
+    // this test's output.)
     const half = files[name].subarray(0, files[name].length >> 1);
     return new Response(
       new ReadableStream({
@@ -302,7 +306,17 @@ const leftovers = (dir: string) => fs.existsSync(dir) ? fs.readdirSync(dir).sort
 try {
   const listed = await fetchModelTree("o/n", hub);
   check("the tree is read from the model API", JSON.stringify(listed) === JSON.stringify(tree));
-  check("a repo the Hub hides (401/404) reads as none", await fetchModelTree("x/y", hub) === null);
+  check(
+    "a repo the Hub hides (401, or 404) reads as none",
+    await fetchModelTree("p/q", hub) === null && await fetchModelTree("x/y", hub) === null,
+  );
+  let down = "";
+  try {
+    await fetchModelTree("e/e", hub);
+  } catch (e) {
+    down = (e as Error).message;
+  }
+  check("any other failed answer is an error, not a missing repo", /500/.test(down), down);
 
   const sel = selectModelFiles("o/n", tree);
   if ("error" in sel) throw new Error(sel.error);
@@ -367,6 +381,22 @@ try {
     );
   }
   mode["m.gguf"] = "whole";
+
+  mode["tokenizer.json"] = "cut";
+  const cutTok = path.join(tmp, "int-tokenizer");
+  let tokErr: unknown = null;
+  try {
+    await fetchModelFiles("o/n", sel, cutTok, quiet, hub);
+  } catch (e) {
+    tokErr = e;
+  }
+  check(
+    "a tokenizer.json (outside LFS, no sha256) cut off halfway fails on its size, and leaves nothing",
+    /tokenizer\.json: got 6 bytes, the repo lists 12/.test(String(tokErr)) &&
+      leftovers(cutTok) === "",
+    `${String(tokErr)}; left: ${leftovers(cutTok)}`,
+  );
+  mode["tokenizer.json"] = "whole";
 
   const bad = path.join(tmp, "bad");
   fs.mkdirSync(bad);
