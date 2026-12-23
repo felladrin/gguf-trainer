@@ -638,7 +638,12 @@ plan says why no run matched. Given `--bench-report`, the dry run opens no GPU a
 `limits` and `memoryBytes` stand in for the adapter's, and its `adapter` (description, vendor and
 architecture, which `bench --suite shapes --json` records) is the one `--rate-from` matches runs
 against. A report from before that field matches no run, and the plan says to measure again. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
-`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
+`.txt` input that is not tokenized yet is a warning and its token checks wait for the run. The
+exception is a corpus too small in bytes: a byte-level token holds at least one byte, so a part of
+b bytes tokenizes to at most b + 1 tokens, and a total under one training window (`--seq-len` + 1
+tokens: the inputs and their next-token targets) fails. A `.tokens` file under one window fails
+the data check too. The run counts the tokens and refuses either one in the same words before it
+asks for the GPU. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
 
