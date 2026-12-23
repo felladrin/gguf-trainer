@@ -81,6 +81,11 @@ const TOKENIZE_SHAPE = {
   tokenCount: "number",
   chars: "number",
   docs: "number",
+  textBytesPerToken: "number",
+  vocabCoverage: "number",
+  // Every special of the tokenizer, here the default one only.
+  specialCounts: { "<|endoftext|>": "number" },
+  duplicateDocs: "number",
   holdout: "null",
   seconds: "number",
 };

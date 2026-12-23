@@ -212,6 +212,14 @@ try {
   const tc = readJSON(cardPath(tokensPath));
   const bpt = tokenBytes(tok.vocabSize);
   const firstDoc = readFileSync(parts[0], "utf8").split("<|endoftext|>")[0].trim();
+  const docTexts = parts.flatMap((p) =>
+    readFileSync(p, "utf8").split("<|endoftext|>").map((d) => d.trim()).filter((d) => d)
+  );
+  const idBytes = readFileSync(tokensPath);
+  const fileIds = Array.from(
+    { length: idBytes.length / bpt },
+    (_, i) => bpt === 2 ? idBytes.readUInt16LE(2 * i) : idBytes.readUInt32LE(4 * i),
+  );
   const want = {
     format: 1,
     kind: "tokens",
@@ -223,6 +231,12 @@ try {
     bytesPerToken: bpt,
     tokenizer: readJSON(`${tokensPath}.id`).tokenizer,
     sample: firstDoc.slice(0, 500),
+    // The diagnostics, worked out again from the parts and the token file.
+    textBytesPerToken: docTexts.reduce((a, d) => a + Buffer.byteLength(d), 0) /
+      (statSync(tokensPath).size / bpt),
+    vocabCoverage: new Set(fileIds).size / tok.vocabSize,
+    specialCounts: { "<|endoftext|>": docTexts.length },
+    duplicateDocs: docTexts.length - new Set(docTexts).size,
     // Beside the token card, so each is named relative to it.
     inputs: parts.map((p, i) => ({
       path: basename(p),
