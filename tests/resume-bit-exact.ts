@@ -24,7 +24,7 @@ import { initWebGPU } from "../src/backend/webgpu.ts";
 import { readOptStateFile } from "../src/backend/muon-gpu.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { readGGUF } from "../src/gguf/gguf.ts";
-import { parseStepLine } from "../src/train/progress.ts";
+import { parseEvalLine, parseStepLine } from "../src/train/progress.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 
 let failures = 0;
@@ -291,6 +291,87 @@ try {
         last.err.includes("--start-step 0") && stepLines(last).length === 0,
       tail(last),
     );
+
+    console.log(
+      "=== a resumed run logs, scores and checkpoints at the uninterrupted run's steps ===",
+    );
+    // 250 steps log every 3rd step; checkpoints and scores every 16th. Held at the
+    // checkpoint of step 96, the run stops after step 97 and resumes from 98, so
+    // cadences counted from the resume's own first step would land on 101, 114, ...
+    // where the uninterrupted run printed and saved nothing.
+    const long = [
+      "pretrain",
+      "--data",
+      "data.tokens",
+      ...shape,
+      "--batch",
+      "1",
+      "--steps",
+      "250",
+      "--checkpoint-every",
+      "16",
+      "--keep-checkpoints",
+      "--eval-every",
+      "16",
+    ];
+    const lu = await cli([...long, "--out", "lu.gguf"]);
+    check("pretrain, 250 steps: exit 0", lu.code === 0, tail(lu));
+    const ls = await cli(
+      [...long, "--out", "ls.gguf"],
+      { GGUF_TRAINER_TEST_HOLD_CKPT: "96" },
+      "test hold: waiting for a stop request",
+    );
+    check(
+      "the same run stops after step 97",
+      ls.code === 2 && ls.out.includes("Stopped on request after step 97."),
+      tail(ls),
+    );
+    const lr = await cli([
+      ...long,
+      "--out",
+      "ls.gguf",
+      "--resume",
+      "ls.gguf",
+      "--start-step",
+      "97",
+    ]);
+    check("its resume: exit 0", lr.code === 0, tail(lr));
+    const luSteps = new Map(stepLines(lu).map((x) => [x.step, x.loss]));
+    const lrSteps = stepLines(lr);
+    check(
+      "it logs its first step, 98, then the uninterrupted run's steps, with the same losses",
+      lrSteps[0]?.step === 98 && lrSteps.length > 2 &&
+        lrSteps.slice(1).every((x) => luSteps.get(x.step) === x.loss),
+      JSON.stringify(lrSteps.slice(0, 4).map((x) => [x.step, x.loss, luSteps.get(x.step)])),
+    );
+    const scores = (r: Done) =>
+      r.out.split("\n").flatMap((l) => {
+        const e = parseEvalLine(l);
+        return e && !e.baseline ? [`${e.step}:${e.loss}`] : [];
+      });
+    const luAfter = scores(lu).filter((x) => Number(x.split(":")[0]) > 97);
+    check(
+      "it scores at the same steps, with the same values",
+      luAfter.length > 2 && JSON.stringify(scores(lr)) === JSON.stringify(luAfter),
+      `${JSON.stringify(scores(lr))} vs ${JSON.stringify(luAfter)}`,
+    );
+    const kept = (stem: string) =>
+      fs.readdirSync(dir).filter((f) => f.startsWith(`${stem}-step`)).map((f) =>
+        Number(/step(\d+)\.gguf$/.exec(f)?.[1])
+      ).sort((a, b) => a - b);
+    const keptDiff = kept("lu").map((k) => {
+      const b = path.join(dir, `ls-step${k}.gguf`);
+      return fs.existsSync(b) ? ggufDifference(path.join(dir, `lu-step${k}.gguf`), b) : "missing";
+    }).find((d) => d !== null);
+    check(
+      "and keeps checkpoints at the same steps, byte-identical",
+      // ls-step97.gguf is the stop's own checkpoint, which the uninterrupted run has no reason to write.
+      kept("lu").length > 8 &&
+        JSON.stringify(kept("ls").filter((k) => k !== 97)) === JSON.stringify(kept("lu")) &&
+        keptDiff === undefined,
+      `${JSON.stringify(kept("ls"))} vs ${JSON.stringify(kept("lu"))}; ${keptDiff ?? ""}`,
+    );
+    await sameAsUninterrupted("the 250-step run", "ls.gguf", "lu.gguf");
 
     console.log("=== a finetune stopped and resumed ===");
     // Supervise every token: the mask's content is not the behavior under test.
