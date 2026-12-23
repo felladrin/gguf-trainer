@@ -349,7 +349,13 @@ async function modelCard(
     out.push(table([
       ["Mode", r.mode],
       ["Step", `${n(r.step)} of ${n(r.steps)} (${runFinished(r) ? "finished" : "unfinished"})`],
-      ["Tokens seen", `${n(r.step * r.batch * r.seqLen)} (step x batch x sequence length)`],
+      // A checkpoint's record names the step it was written after, and a final export's the
+      // count, so either way the weights hold min(step + 1, steps) steps.
+      [
+        "Tokens seen",
+        `${n(Math.min(r.step + 1, r.steps) * r.batch * r.seqLen)} ` +
+        "(steps trained x batch x sequence length)",
+      ],
       ["Batch", n(r.batch)],
       ["Sequence length", n(r.seqLen)],
       ["Learning rate", `${formatF32(r.lr)} (aux ${formatF32(r.auxLr)})`],

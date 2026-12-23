@@ -328,6 +328,20 @@ try {
         card.includes("| Step | 7 of 8 (finished) |"),
       `${resumeLine(ins7)}; ${card.split("\n").find((l) => l.startsWith("| Step |"))}`,
     );
+    // The same weights as the final export, so the same tokens: 8 steps x 1 x 32.
+    await cli(["inspect", "--model", "u.gguf", "--card", "card8.md"]);
+    const tokensRow = (f: string) =>
+      fs.existsSync(path.join(dir, f))
+        ? fs.readFileSync(path.join(dir, f), "utf8").split("\n").find((l) =>
+          l.startsWith("| Tokens seen |")
+        )
+        : undefined;
+    check(
+      "its card counts the tokens of all 8 steps, as the final export's does",
+      tokensRow("card7.md") === "| Tokens seen | 256 (steps trained x batch x sequence length) |" &&
+        tokensRow("card8.md") === tokensRow("card7.md"),
+      `${tokensRow("card7.md")} | ${tokensRow("card8.md")}`,
+    );
     const last = await cli([
       "pretrain",
       ...run,
