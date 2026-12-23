@@ -181,9 +181,10 @@ try {
     ]);
     const firstResumed = b.out.split("\n").map(parseStepLine).find((s) => s !== null)?.step;
     check(
-      // --start-step N, as the stop message says, continues the counter at N.
-      "the resume continues from the saved step, cold, and stops on request again",
-      b.code === 2 && firstResumed === savedAt &&
+      // --start-step N, as the stop message says, names the checkpoint written after
+      // step N, so the counter, the windows and the schedule go on from step N + 1.
+      "the resume continues after the saved step, cold, and stops on request again",
+      b.code === 2 && firstResumed === savedAt + 1 &&
         b.out.includes("--grad-rank: ignoring any optimizer state"),
       `exit ${b.code}, saved ${savedAt}, first resumed step ${firstResumed}: ${last(b.err)}`,
     );

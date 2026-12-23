@@ -515,6 +515,17 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     : { kind: "new", record: null, lines: [] };
   if (verdict.kind === "refuse") die(verdict.message);
   if (startStep < 0 || startStep >= steps) die(`--start-step must be in [0, ${steps})`);
+  // --start-step N names [ckpt @ N], which is written after step N, so the run trains on
+  // from step N + 1; 0 is a new schedule. The trainer, the schedule and every step number
+  // this run prints count from firstStep.
+  const firstStep = startStep === 0 ? 0 : startStep + 1;
+  if (firstStep >= steps) {
+    die(
+      `--start-step ${startStep} leaves no step to train: the checkpoint after step ${startStep} ` +
+        `holds all ${steps} steps of its schedule. Pass --start-step 0 to start a new ` +
+        `schedule from its weights.`,
+    );
+  }
   if (
     recorded && recorded.mode !== mode && verdict.kind === "new" &&
     v.given("cold-optimizer") && !v.bool("cold-optimizer")
@@ -577,7 +588,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         seqLen,
         batch,
         steps,
-        startStep,
+        startStep: firstStep,
         lossChunk,
         reclaim: flags.has("reclaim"),
         recompute: flags.has("recompute"),
@@ -960,7 +971,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       lr: muonLr,
       aux: { lr: auxLr, weightDecay: 0.0, clip: 1.0 },
       seqLen,
-      startStep,
+      startStep: firstStep,
       seed: 4321,
     })
     : new MuonGpu(gpu, groups.muon, groups.aux, {
@@ -1004,7 +1015,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     cooldownSteps: Math.max(1, Math.round(steps * 0.2)),
     minScale: 0.1,
   });
-  const schedule = (localStep: number) => fullSchedule(startStep + localStep);
+  const schedule = (localStep: number) => fullSchedule(firstStep + localStep);
   console.log(
     `Schedule: muon lr ${muonLr}, aux lr ${auxLr}, WSD warmup ${
       Math.round(steps * 0.1)
@@ -1124,13 +1135,13 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     tokens: src,
     supervised,
     seqLen,
-    steps: steps - startStep,
+    steps: steps - firstStep,
     batchPerStep: batch,
     optimizer: opt,
     schedule,
     injectSource,
     injectFrac,
-    injectFromStep: Math.max(0, injectFrom - startStep), // trainer step is local to this segment
+    injectFromStep: Math.max(0, injectFrom - firstStep), // trainer step is local to this segment
     // --reclaim: recycle each micro-batch's activations at the micro-batch
     // boundary so batch>=2 fits at long context (e.g. Phase B seqLen 8192, where
     // it otherwise OOMs). Off unless asked; one GPU fence/micro-batch of overhead.
@@ -1140,7 +1151,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // Each step draws its windows from (TRAIN_SEEDS.batches, global step), so a
     // resumed run sees the data the uninterrupted run would have.
     seed: TRAIN_SEEDS.batches,
-    startStep,
+    startStep: firstStep,
     checkpointEvery: ckptEvery,
     checkpointEveryMs: ckptEveryMs,
     evalEvery,
@@ -1148,7 +1159,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     // checkpoint records its own step, and --out records the step count.
     onEval: scoreHeldOut &&
       ((localStep) =>
-        scoreHeldOut(startStep + localStep === steps - 1 ? steps : startStep + localStep)),
+        scoreHeldOut(firstStep + localStep === steps - 1 ? steps : firstStep + localStep)),
     shouldStop: () => stop.requested,
     onCheckpoint: async (localStep, stopping) => {
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_STOP=1 so
@@ -1159,7 +1170,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         await new Promise((resolve) => setTimeout(resolve, 60_000));
         throw new Error("test hold expired: the second SIGINT never ended the run");
       }
-      const step = startStep + localStep;
+      const step = firstStep + localStep;
       // TEST-ONLY: tests/pretrain-sigint.ts sets GGUF_TRAINER_TEST_HOLD_CKPT=<step>
       // to have a stop request arrive during that step's scheduled checkpoint,
       // after the step's own stop check: the window where a request on the last
@@ -1200,7 +1211,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       });
     },
     onLog: (localStep, loss, run) => {
-      const step = startStep + localStep;
+      const step = firstStep + localStep;
       losses.push(loss);
       lastLoss = loss;
       const el = (Date.now() - t0) / 1000;
@@ -1246,7 +1257,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   };
   {
     const el = (Date.now() - t0) / 1000;
-    const localSteps = steps - startStep;
+    const localSteps = steps - firstStep;
     const tokPerSec = (localSteps * tokensPerStep) / Math.max(1, el);
     const trend = lossTrend(losses);
     const lossPart = trend
