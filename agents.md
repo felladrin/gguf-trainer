@@ -46,8 +46,9 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   input. `2` runtime failure: the work started and could not finish. An unknown flag suggests the
   closest real one.
 - **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout. With
-  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `tokenize`,
-  `eval-loss` and `eval-choice` take it, and the last three move their progress text to stderr.
+  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `fetch-model`,
+  `tokenize`, `eval-loss` and `eval-choice` take it, and the last four move their progress text
+  to stderr.
   Parse the document; do not scrape the text.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. Since #147
@@ -233,8 +234,9 @@ The most common task. Take [Minueza-3-95M-Base](https://huggingface.co/Felladrin
 and train it on more data.
 
 ```
-# 1. Get the model, its optimizer state, and its tokenizer
-hf download Felladrin/Minueza-3-95M-Base --local-dir base/
+# 1. Get the model, its optimizer state, and its tokenizer (--list shows the repo's .gguf files)
+bun cli.ts fetch-model --repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf \
+  --out-dir base
 
 # 2. Find the architecture flags the checkpoint needs. If the file records an unfinished
 #    run, inspect also prints the schedule flags that continue it.
@@ -500,9 +502,9 @@ app runs the copy inside its bundle.
 
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
 it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
-page and Chat, Cancel and Resume, the run page's section bar and a failed guide step), clicking what
-a person clicks, in a temporary workspace, then quits and prints each step's result. It needs a GPU
-and a display.
+page and Chat, Cancel and Resume, the run page's section bar and a failed guide step, the Models
+page), clicking what a person clicks, in a temporary workspace, then quits and prints each step's
+result. It needs a GPU and a display.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
@@ -519,6 +521,8 @@ notifies too, as `ended`: the app is not its parent, so its exit code is unknown
 quick queries never notify.
 Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
 
+The continue and chat guides open on a .gguf of your own, and offer a download from a public Hugging Face model repo instead: "List the repo's .gguf files" runs `fetch-model --list --json` as a quick query that downloads nothing, and the download itself is a `fetch-model --json` job whose `model` path becomes the guide's model.
+
 Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
 Hardware reality). The
 app starts that job once, at first launch (never in the self-test), and it queues behind a running
@@ -529,6 +533,11 @@ Its Chat page keeps the conversation per model session and sends the full turn l
 conversation to a run input file and passes its path, so a long session does not exceed argv limits.
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
+
+Its Models page lists every `.gguf` under the workspace folder, newest first, with each
+`--keep-checkpoints` step file under its run's file. It reads each file's architecture, parameter
+count and run-record step with `inspect --json` as a quick query, not a recorded run, and names the
+command from the `<file>.run.json` beside it. A file `inspect` cannot read is listed with its error.
 
 Its Compare evals page reads the `--json` result every finished `eval-loss` and `eval-choice` run
 recorded (`app/src/shared/compare.ts`); it never runs an eval. One row per checkpoint file and step,
@@ -628,6 +637,7 @@ line, failing or not, each check as `{name, status, detail, fix?}`.
 | `<file> is N bytes and its stamp was written for M`                                                                       | something rewrote or truncated the `.tokens` without restamping it                                                                                                  | rebuild both. Every writer here drops the stamp before writing, so this means the file changed by some other route: an external truncation, an interrupted copy, a restore from backup, or an `.id` moved beside a different file. `docs/correctness.md`, "Catch it when the file opens"                                                                                                                   |
 | `cannot read data card <file>.card.json`                                                                                  | the card beside a corpus part was truncated or hand-edited; `tokenize` reads the parts' cards before encoding                                                       | fix it, or remove it so the token card records the part with `card: null`; rerunning `corpus` writes it again                                                                                                                                                                                                                                                                                              |
 | `cannot read the Hub metadata of <id> for its data card`                                                                  | `corpus` reads each dataset's license and main commit before downloading, and the Hub did not answer                                                                | check the dataset id and the network; nothing was downloaded yet, so rerun when the Hub answers                                                                                                                                                                                                                                                                                                            |
+| `cannot list the data files of <id> [<config>/<split>]`                                                                   | `corpus` lists every source's data files before downloading, and the Datasets Server or the Hub refused the listing, or did not answer it                           | pick another dataset; nothing was downloaded yet. A 501 that says "Dataset scripts are no longer supported" is a dataset that ships a loading script, which the Datasets Server no longer converts to Parquet                                                                                                                                                                                              |
 | `id N at position M is not an integer in [0,V)`                                                                           | the `.tokens` file was built with a different vocab than the checkpoint, caught on the input side                                                                   | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. This fires one step before the target check, since the inputs reach the embedding table first. Before it, the reference returned a NaN row and the GPU a row of zeros: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                |
 | `teacher id N at slot J of row T is not an integer in [0,V)`                                                              | the KL-anchor teacher file was built against a different vocab than the checkpoint                                                                                  | rebuild the teacher logits with the checkpoint's own tokenizer. Before this check the reference refused and the GPU did not: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                                                                                  |
 | `target N at position M is not -1 (ignore) or an integer in [0,V)`                                                        | the `.tokens` file was built with a different vocab than the checkpoint                                                                                             | retokenize the corpus with the checkpoint's own tokenizer; invariant 1. Before this check both backends read the next row's logits and reported a plausible loss rather than stopping: `docs/correctness.md`, "Validate above the backend dispatch"                                                                                                                                                        |
@@ -727,7 +737,7 @@ src/train/          optimizers (Muon, AdamW), LR schedule, the trainer loop
 src/gguf/           GGUF reader and writer, quantizers
 src/export/         model to GGUF, GGUF back to model
 src/tokenizer/      byte-level BPE
-src/data/           token files, chat templates, HF dataset fetching and parsing
+src/data/           token files, chat templates, HF dataset fetching and parsing, HF model download
 tests/              gradcheck (finite differences), gpu-parity (kernels vs the reference), pure-logic checks
 docs/               design, performance, correctness, evaluation, how to add an architecture
 docs/notes/         point-in-time records of the Minueza-3 run, kept as evidence
