@@ -190,6 +190,22 @@ try {
       `exit ${code}, ${s.lines.length} lines; ${err.trim().split("\n").at(-1)}`,
     );
 
+    // Cancel in the app sends SIGINT to a job with nothing to save: the
+    // session stops at once, not after its idle time, and not with exit 0.
+    const cancelled = path.join(dir, "s3");
+    fs.mkdirSync(cancelled);
+    const s3 = startSession(model, cancelled, ["--idle-seconds", "600"]);
+    writeTurn(cancelled, 1, { messages: turn1 });
+    await s3.line(1);
+    const t1 = Date.now();
+    s3.proc.kill("SIGINT");
+    const cancelCode = await s3.proc.exited;
+    check(
+      "SIGINT (the app's Cancel) ends a waiting session at once, without exit 0",
+      cancelCode !== 0 && Date.now() - t1 < 5000,
+      `exit ${cancelCode}, signal ${s3.proc.signalCode}, after ${Date.now() - t1} ms`,
+    );
+
     const idle = path.join(dir, "s2");
     const t0 = Date.now();
     const s2 = startSession(model, idle, ["--idle-seconds", "1"]);
