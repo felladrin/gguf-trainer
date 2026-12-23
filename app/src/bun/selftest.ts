@@ -503,6 +503,90 @@ async function driver(cfg: DriverConfig): Promise<void> {
         };
       },
     ],
+    [
+      "k",
+      "A guide's settings saved as a preset, listed on Home, start a new guide with them",
+      async () => {
+        const settle = async (ticks: number) => {
+          for (let i = 0; i < ticks; i++) await sleep();
+        };
+        await click(
+          "the failed guide in the sidebar",
+          () =>
+            [...document.querySelectorAll("#guides .nav-item")].find((b) =>
+              text(b).endsWith(": fails")
+            ),
+        );
+        await until("its Train step", () => panelTitle() === "3. Train");
+        fill(
+          await until(
+            "the --steps field",
+            () => main().querySelector('input[id^="f-steps-"]') as HTMLInputElement | null,
+          ),
+          "7",
+        );
+        await settle(10); // the guide saves its edits 400 ms after the last one
+        await click("Save as preset", () => buttonNamed("Save as preset", main()));
+        fill(
+          await until(
+            "the preset name",
+            () => document.getElementById("preset-name") as HTMLInputElement | null,
+          ),
+          "selftest preset",
+        );
+        await click("Save", () => buttonNamed("Save", main()));
+        const saved = await until("the saved message", () => {
+          const m = text(
+            main().querySelector(".save-preset [role=status], .save-preset .field-error"),
+          );
+          if (/^Not saved/.test(m)) throw new Error(m);
+          return /^Saved in/.test(m) ? m : null;
+        });
+
+        await click("Home", () => buttonNamed("Home", document.getElementById("top-nav")!));
+        const listed = await until("the preset on Home", () => {
+          const li = [...main().querySelectorAll(".presets li")].find((l) =>
+            text(l).startsWith("selftest preset")
+          );
+          return li ? text(li) : null;
+        });
+        await click("the preset", () => buttonNamed("selftest preset", main()));
+        const named = text(main().querySelector(".callout"));
+        fill(
+          await until(
+            "the project name",
+            () => document.getElementById("project"),
+          ) as HTMLInputElement,
+          "from-preset",
+        );
+        await click("Start", () => buttonNamed("Start", main()));
+        await click("Use my own .txt file", () => document.getElementById("mode-alt"));
+        fill(
+          await until(
+            "the .txt field",
+            () =>
+              [...main().querySelectorAll(".field")]
+                .find((f) => text(f.querySelector("label")).startsWith("Text file"))
+                ?.querySelector("input"),
+          ),
+          cfg.tinyCorpus,
+        );
+        await click("Run this step (own file)", () => buttonNamed("Run this step", main()));
+        await until("the size step", () => panelTitle().startsWith("2."));
+        const tiny = (document.getElementById("size-tiny") as HTMLInputElement | null)?.checked;
+        await click("Continue", () => buttonNamed("Continue", main()));
+        await until("the train step", () => panelTitle() === "3. Train");
+        const command = text(main().querySelector(".step-panel .command-line"));
+        return {
+          pass: /^Saved in .*selftest-preset\.json/.test(saved) && /--steps 7/.test(listed) &&
+            tiny === true && command.includes("--steps 7") &&
+            command.includes(`--data ${cfg.tinyCorpus}`) &&
+            command.includes("--out from-preset/models/from-preset.gguf"),
+          evidence: `${saved} Home: "${listed}". Its start page: "${named}". The new guide's ` +
+            `size step had Tiny ${tiny ? "chosen" : "not chosen"}; its Train step: ${command}`,
+        };
+      },
+    ],
   ];
 
   for (const [id, name, run] of steps) {
