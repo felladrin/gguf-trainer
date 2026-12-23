@@ -3,8 +3,14 @@
 // importing the module must not run main.
 //
 // Run:  bun tests/rp-chats.ts
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import process from "node:process";
 import {
   type ChatRow,
+  fromHub,
+  main,
   mulberry32,
   parsePippa,
   pippaToChatML,
@@ -173,5 +179,97 @@ ok(
 ok(usefulExamples(":\n\nexample.com", "Iris") === "", "a bare colon and a URL are not dialogue");
 ok(usefulExamples("Iris: hi", "Iris") === "", "a two-word stub is not an example");
 ok(usefulExamples("Personality: brave, tall, quiet", "Iris") === "", "a W++ dump is not dialogue");
+
+// --- The Hub sources, against a fake fetch ------------------------------------
+// Gryphe/Opus-WritingPrompts turned its dataset viewer off, so the Datasets
+// Server answers 501 for it. Its rows come from the two ShareGPT files its card
+// names as the default config, in that order. A source that cannot be read stops
+// the build: a skipped source would change the corpus without a word.
+
+const OPUS = "Gryphe/Opus-WritingPrompts";
+const asked: string[] = [];
+function fakeHub(fileStatus: number): void {
+  asked.length = 0;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = input instanceof Request ? input.url : String(input);
+    asked.push(url);
+    if (url.includes("datasets-server")) {
+      return new Response('{"error":"The dataset viewer is disabled."}', {
+        status: 501,
+        statusText: "Not Implemented",
+      });
+    }
+    const n = url.match(/opus-writing-prompts-(\d)-sharegpt\.jsonl$/)?.[1];
+    if (!n || fileStatus !== 200) {
+      return new Response("Entry not found", { status: 404, statusText: "Not Found" });
+    }
+    const story = (i: number) =>
+      JSON.stringify({
+        conversations: [
+          { from: "system", value: "You are an amazing writer." },
+          { from: "human", value: `Write story ${n}.${i}.` },
+          { from: "gpt", value: `Story ${n}.${i}.` },
+        ],
+      });
+    return new Response(`${story(1)}\n${story(2)}\n`);
+  }) as typeof fetch;
+}
+
+const realFetch = globalThis.fetch;
+const realLog = console.log;
+console.log = () => {};
+try {
+  fakeHub(200);
+  const rows = await fromHub(OPUS, 3);
+  const base = `https://huggingface.co/datasets/${OPUS}/resolve/main`;
+  ok(
+    JSON.stringify(asked) ===
+      JSON.stringify([
+        `${base}/opus-writing-prompts-1-sharegpt.jsonl`,
+        `${base}/opus-writing-prompts-2-sharegpt.jsonl`,
+      ]),
+    `Opus-WritingPrompts must be read from its two files, in order: ${JSON.stringify(asked)}`,
+  );
+  ok(
+    JSON.stringify(rows.map((r) => r.messages.at(-1)!.content)) ===
+      JSON.stringify(["Story 1.1.", "Story 1.2.", "Story 2.1."]),
+    `the limit must take rows in file order: ${JSON.stringify(rows)}`,
+  );
+
+  fakeHub(404);
+  const err = await fromHub(OPUS, 3).then(() => null, (e: Error) => e);
+  ok(
+    err !== null && err.message.includes("404") &&
+      err.message.includes("opus-writing-prompts-1-sharegpt.jsonl"),
+    `a file that does not download must stop the source: ${err?.message}`,
+  );
+
+  // The whole build, from a PIPPA cache of four rows: the first Hub source fails,
+  // so the build must fail and write nothing.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rp-chats-"));
+  const cwd = process.cwd();
+  const argv = process.argv;
+  try {
+    fs.mkdirSync(path.join(dir, "corpus/cache"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "corpus/cache/pippa_deduped.jsonl"),
+      `${JSON.stringify(ROW)}\n`.repeat(4),
+    );
+    process.chdir(dir);
+    process.argv = [argv[0], "build-rp-chats.ts", "--out", "rpx", "--pippa-chat", "1"];
+    process.argv.push("--pippa-transcript", "1");
+    fakeHub(404);
+    const built = await main().then(() => null, (e: Error) => e);
+    ok(built !== null, "a Hub source that cannot be read must fail the build, not be skipped");
+    ok(!fs.existsSync("rpx.jsonl"), "a failed build must write no corpus");
+  } finally {
+    process.chdir(cwd);
+    process.argv = argv;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+} finally {
+  globalThis.fetch = realFetch;
+  console.log = realLog;
+}
 
 console.log("=== rp chat corpus checks passed ===");

@@ -271,13 +271,28 @@ export function toChatRow(row: Record<string, unknown>): ChatRow | null {
   return { messages };
 }
 
-async function fromHub(id: string, limit: number): Promise<ChatRow[]> {
+// Read from the repo, not the Datasets Server: Gryphe/Opus-WritingPrompts turned
+// its dataset viewer off, and the server answers 501 for it. These are the files
+// its card names as the default config, in the card's order.
+const DATA_FILES: Record<string, string[]> = {
+  "Gryphe/Opus-WritingPrompts": [
+    "opus-writing-prompts-1-sharegpt.jsonl",
+    "opus-writing-prompts-2-sharegpt.jsonl",
+  ],
+};
+
+export async function fromHub(id: string, limit: number): Promise<ChatRow[]> {
   const out: ChatRow[] = [];
-  const urls = await fetchParquetUrls(id, "default", "train");
+  const urls =
+    DATA_FILES[id]?.map((f) => `https://huggingface.co/datasets/${id}/resolve/main/${f}`) ??
+      await fetchParquetUrls(id, "default", "train");
+  if (urls.length === 0) throw new Error(`${id}: no train files to read`);
   for (const url of urls) {
     if (out.length >= limit) break;
     console.log(`  ${id}: ${url.split("/").pop()}`);
-    const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`${id}: ${res.status} ${res.statusText} for ${url}`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
     for (const row of await parseDataFile(url, bytes)) {
       if (out.length >= limit) break;
       const r = toChatRow(row as Record<string, unknown>);
@@ -313,7 +328,7 @@ function arg(name: string, fallback: string): string {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const out = arg("out", "data/rpx");
   const holdout = Number(arg("holdout", "400"));
   const pippaChat = Number(arg("pippa-chat", "8000"));
@@ -360,6 +375,8 @@ async function main(): Promise<void> {
       `(${unusable} unusable)`,
   );
 
+  // A source that cannot be read stops the build. Skipping it would change the
+  // corpus, which must rebuild byte-identically, and say so only in the log.
   const extras: ChatRow[] = [];
   for (
     const [id, limit] of [
@@ -369,11 +386,7 @@ async function main(): Promise<void> {
       ["HuggingFaceTB/smol-smoltalk", 6000],
     ] as [string, number][]
   ) {
-    try {
-      extras.push(...await fromHub(id, limit));
-    } catch (e) {
-      console.log(`  ${id}: SKIPPED (${e})`); // a source being down must not sink the run
-    }
+    extras.push(...await fromHub(id, limit));
   }
 
   const all = [...chatArm, ...txArm, ...extras];
