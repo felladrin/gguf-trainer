@@ -35,6 +35,7 @@
     "app/src/shared/schema.ts",
     "app/src/bun/jobs.ts",
     "app/src/bun/models.ts",
+    "app/src/bun/notes.ts",
     "app/src/bun/presets.ts",
     "app/src/bun/run-again.ts",
     "app/src/bun/shell-path.ts",

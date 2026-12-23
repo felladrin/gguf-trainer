@@ -90,6 +90,10 @@ export type AppRPC = {
           skipped: { path: string; error: string }[];
         };
       };
+      /** A project's `<workspace>/<project>/notes.md`, "" when it has none yet. */
+      readNotes: { params: { project: string }; response: { text: string } };
+      /** Write a project's notes.md as given. Refuses a path outside the workspace. */
+      writeNotes: { params: { project: string; text: string }; response: { ok: boolean } };
       /** The presets folder and each .json in it, parsed or with why it could not be. */
       listPresets: {
         params: {};
