@@ -32,7 +32,7 @@ setRenderer((v: View, main) => {
     case "recipe":
       return renderRecipe(v.id, main);
     case "run":
-      return renderRun(v.id, main);
+      return renderRun(v.id, main, v.section);
     case "compare":
       return renderCompare(main);
     case "models":

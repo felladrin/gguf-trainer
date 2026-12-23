@@ -269,6 +269,25 @@ details.advanced > summary {
   margin-top: var(--s4);
 }
 
+/* The run page's section bar stays at the top of the scrolling main area. */
+.section-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+  padding: var(--s2) 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+/* A section the bar scrolls to stops below the bar, not under it. */
+.run-section {
+  scroll-margin-top: 56px;
+}
+
 .rule {
   border: 0;
   border-top: 1px solid var(--line);
