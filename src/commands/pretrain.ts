@@ -599,7 +599,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         keepCheckpoints: v.bool("keep-checkpoints"),
         checkpointEvery: ckptEvery,
         benchReport: v.opt("bench-report"),
-        rateFrom: v.given("rate-from") ? v.str("rate-from").split(",") : null,
+        rateFrom: v.given("rate-from")
+          ? v.str("rate-from").split(",").map((p) => p.trim()).filter((p) => p.length > 0)
+          : null,
       }).finally(() => stop.dispose());
       const failed = checks.filter((c) => c.status === "FAIL").length;
       // The JSON Lines run's result: the checks themselves, written whether or not they pass.
@@ -1125,11 +1127,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
+  // The steps this process trains: global steps `steps - loopSteps` to `steps - 1`.
+  // The summary's tok/s and the manifest's rate are measured over them.
+  const loopSteps = steps - startStep;
   await trainLMGpuResident(model, gpu, {
     tokens: src,
     supervised,
     seqLen,
-    steps: steps - startStep,
+    steps: loopSteps,
     batchPerStep: batch,
     optimizer: opt,
     schedule,
@@ -1222,10 +1227,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   injectSource?.close();
   // Recorded in the run manifest when the run ends or stops on a checkpoint, for a
   // later --dry-run --rate-from: the same mean the --json result reports.
-  const recordRate = (toStep: number, seconds: number, tokensPerSecond: number) =>
-    noteRate({
-      tokensPerSecond,
-      fromStep: startStep,
+  // The rate of the global steps this process trained, from its first step up to
+  // `toStep` (not included), at the summary's formula: a stop counts the step it
+  // saved after.
+  const recordRate = (toStep: number, seconds: number) => {
+    const fromStep = steps - loopSteps;
+    const recorded = noteRate({
+      tokensPerSecond: ((toStep - fromStep) * tokensPerStep) / Math.max(1, seconds),
+      fromStep,
       toStep,
       seconds,
       ended: new Date().toISOString(),
@@ -1239,13 +1248,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         gradRank,
       }),
     });
+    if (!recorded) {
+      console.log(
+        `No rate recorded: steps ${fromStep} to ${toStep} in ${seconds} s is not a rate.`,
+      );
+    }
+  };
   if (stop.savedAt !== null) {
-    const el = (Date.now() - t0) / 1000;
-    recordRate(
-      stop.savedAt,
-      el,
-      ((stop.savedAt - startStep) * tokensPerStep) / Math.max(1, el),
-    );
+    recordRate(stop.savedAt + 1, (Date.now() - t0) / 1000);
     stop.dispose();
     console.log(
       `Stopped on request after step ${stop.savedAt}. Resume with --resume ${outPath} ` +
@@ -1276,8 +1286,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   };
   {
     const el = (Date.now() - t0) / 1000;
-    const localSteps = steps - startStep;
-    const tokPerSec = (localSteps * tokensPerStep) / Math.max(1, el);
+    const tokPerSec = (loopSteps * tokensPerStep) / Math.max(1, el);
     const trend = lossTrend(losses);
     const lossPart = trend
       ? `loss ${trend.first.toFixed(3)} -> ${trend.last.toFixed(3)} ` +
@@ -1303,7 +1312,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const g = await readGGUFFileHeader(outPath);
   const wroteArch = g.metadata.get("general.architecture");
   if (wroteArch !== arch.name) die(`exported arch ${wroteArch} != ${arch.name}`);
-  recordRate(steps, summary.seconds, summary.tokensPerSecond);
+  recordRate(steps, summary.seconds);
   console.log(
     `\nWrote ${outPath} (${(bytes / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
       `${arch.name} ✓, ctx ${cfg.maxSeq})${

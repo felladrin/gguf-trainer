@@ -253,6 +253,7 @@ export function findRunRate(
     // ISO 8601 times in UTC sort as text.
     .sort((a, b) => b.entry.rate!.ended.localeCompare(a.entry.rate!.ended));
   const of = `none of the ${runs.length} run${runs.length === 1 ? "" : "s"} in --rate-from matched`;
+  if (manifests.length === 0) return { kind: "none", why: "no --rate-from file could be read" };
   if (adapter === null) {
     return { kind: "none", why: `${of}: ${noAdapter}` };
   }
