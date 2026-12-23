@@ -511,6 +511,12 @@ the run at its Log.
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
+When a job that ran at least a minute ends, whatever the outcome, the app shows a desktop notification
+(Electrobun's `Utils.showNotification`, which runs `notify-send` on Linux) with the command, the outcome
+and the file name of its `--out`. A failed job's notification adds the meaning of its row in "When
+something fails" below, or its last `error:` line when no row matches. A run adopted after a restart
+notifies too, as `ended`: the app is not its parent, so its exit code is unknown. The self-test and
+quick queries never notify.
 Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
 
 Its training steps (scratch Train, continue Train, chat Fine-tune) run the step's argv with
