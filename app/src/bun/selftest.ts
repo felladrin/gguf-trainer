@@ -366,10 +366,12 @@ async function driver(cfg: DriverConfig): Promise<void> {
         return s && !ACTIVE.has(s) ? s : null;
       }, 300_000);
       return {
-        pass: saving !== "" && end === "cancelled" && n !== null && first === n &&
+        // [ckpt @ n] is written after step n, so the resume trains on from n + 1.
+        pass: saving !== "" && end === "cancelled" && n !== null && first === n + 1 &&
           resumedCmd.includes(`--start-step ${n}`),
         evidence: `while stopping: "${saving}"; ended "${end}" with [ckpt @ ${n}]; resumed as: ` +
-          `${resumedCmd}; its first step line is step ${first}; then cancelled: "${end2}"`,
+          `${resumedCmd}; its first step line is step ${first}, the one after the checkpoint; ` +
+          `then cancelled: "${end2}"`,
       };
     }],
 
