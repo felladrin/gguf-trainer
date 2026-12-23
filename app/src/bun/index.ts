@@ -10,6 +10,7 @@ import { parseFailureTable } from "../shared/failures.ts";
 import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
+import { listPresets, savePreset } from "./presets.ts";
 import { runAgainPlan } from "./run-again.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
@@ -18,6 +19,7 @@ const userData = selftest?.userData ?? Utils.paths.userData;
 const runsDir = join(userData, "runs");
 const settingsPath = join(userData, "settings.json");
 const recipesDir = join(userData, "recipes");
+const presetsDir = join(userData, "presets");
 mkdirSync(userData, { recursive: true });
 
 const engine = locateEngine();
@@ -161,6 +163,8 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         ]);
         return { code, stdout, stderr };
       },
+      listPresets: () => ({ dir: presetsDir, files: listPresets(presetsDir) }),
+      savePreset: ({ preset, replace }) => savePreset(presetsDir, preset, replace),
       listRecipes: () => {
         mkdirSync(recipesDir, { recursive: true });
         return readdirSync(recipesDir)

@@ -1,0 +1,343 @@
+// Guide presets (app/src/shared/recipes.ts, app/src/bun/presets.ts): a guide's changed values
+// and size saved under a name, without its picked files, its own files or its locked flags;
+// a new guide started from one runs the same argv in its own project; and a preset file is
+// checked before Home offers it.
+//
+// Run:  bun --no-install tests/app-presets.ts
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { listPresets, presetFile, savePreset } from "../app/src/bun/presets.ts";
+import {
+  completeStep,
+  type JobStep,
+  newRecipeState,
+  parsePreset,
+  type Preset,
+  presetFromState,
+  type Recipe,
+  recipes,
+  type RecipeState,
+  stateFromPreset,
+  stepArgv,
+} from "../app/src/shared/recipes.ts";
+import { parseSchema } from "../app/src/shared/schema.ts";
+import { schema as cliSchema } from "../src/cli/args.ts";
+import { COMMANDS } from "../src/cli/registry.ts";
+
+let failures = 0;
+function check(name: string, cond: boolean, detail = "") {
+  if (!cond) failures++;
+  console.log(`  ${cond ? "ok " : "FAIL"} ${name}${detail ? `  ${detail}` : ""}`);
+}
+const schema = parseSchema(JSON.parse(JSON.stringify(cliSchema(COMMANDS, "bun cli.ts"))));
+const recipe = (id: string) => recipes().find((r) => r.id === id)!;
+const WS = "/ws";
+/** A JSON trip, as through a file. */
+const viaFile = (p: Preset) => parsePreset(JSON.parse(JSON.stringify(p)), schema);
+/** Every job step's argv, by step id, with the project's paths written as <P>. */
+const argvs = (r: Recipe, s: RecipeState) =>
+  Object.fromEntries(
+    r.steps.filter((st): st is JobStep => st.kind === "job").map((st) => [
+      st.id,
+      // A path in the project, with the project's name in it written as <P> too: the
+      // scratch guide names its model after the project.
+      stepArgv(st, s, schema).argv.map((t) =>
+        new RegExp(`^(${WS}/)?${s.project}(/|$)`).test(t)
+          ? t.replace(new RegExp(`^(${WS}/)?`), "").replaceAll(s.project, "<P>")
+          : t
+      ),
+    ]),
+  );
+/**
+ * Walk a guide to its end as the page does: a job step runs with stepArgv's values, or
+ * takes its own file; a pick step takes a file; the size step takes its choice.
+ */
+function walk(
+  r: Recipe,
+  start: RecipeState,
+  how: { files?: Record<string, string>; size?: string; stdout?: Record<string, string[]> },
+) {
+  let s = start;
+  r.steps.forEach((step, i) => {
+    if (step.kind === "pick") s = completeStep(r, s, i, { file: how.files![step.id] }, 1);
+    else if (step.kind === "size") s = completeStep(r, s, i, { preset: how.size }, 1);
+    else if (step.kind === "job" && how.files?.[step.id] !== undefined) {
+      s = {
+        ...s,
+        steps: {
+          ...s.steps,
+          [step.id]: { values: {}, ...s.steps[step.id], alternative: how.files[step.id] },
+        },
+      };
+      s = completeStep(r, s, i, { file: how.files[step.id] }, 1);
+    } else if (step.kind === "job") {
+      const { values } = stepArgv(step, s, schema);
+      s = completeStep(r, s, i, { values, stdout: how.stdout?.[step.id] ?? [] }, 1);
+    }
+  });
+  return s;
+}
+
+console.log("=== the scratch guide, round trip ===");
+const scratch = recipe("scratch");
+let old = newRecipeState("a", scratch, "old", 1);
+old.steps = {
+  text: {
+    values: { source: "roneneldan/TinyStories", "size-mb": "5", out: "old/corpus/stories.txt" },
+  },
+  pretrain: {
+    values: {
+      hidden: "64",
+      layers: "1",
+      steps: "40",
+      lr: "0.003",
+      "keep-checkpoints": true,
+      out: `${WS}/old/models/run2.gguf`,
+    },
+  },
+};
+old = walk(scratch, old, { size: "custom" });
+let preset = viaFile(presetFromState(scratch, old, schema, "stories, custom 64", WS));
+check(
+  "the preset keeps the size and each job step's changed values, with project paths as <project>",
+  JSON.stringify(preset) === JSON.stringify({
+    format: 1,
+    name: "stories, custom 64",
+    recipe: "scratch",
+    size: "custom",
+    steps: {
+      text: {
+        source: "roneneldan/TinyStories",
+        "size-mb": "5",
+        out: "<project>/corpus/stories.txt",
+      },
+      pretrain: {
+        hidden: "64",
+        layers: "1",
+        steps: "40",
+        lr: "0.003",
+        "keep-checkpoints": true,
+        out: "<project>/models/run2.gguf",
+      },
+    },
+  }),
+  JSON.stringify(preset),
+);
+let fresh = stateFromPreset(scratch, preset, "b", "new", 2);
+check(
+  "a guide started from it is at its first step, with the size already chosen",
+  fresh.current === 0 && fresh.outputs.size === "custom" && fresh.project === "new",
+);
+fresh = walk(scratch, fresh, { size: fresh.outputs.size });
+let a = argvs(scratch, old), b = argvs(scratch, fresh);
+check(
+  "every job step runs the same argv in the new project",
+  JSON.stringify(a) === JSON.stringify(b) && b.pretrain.includes("<P>/models/run2.gguf"),
+  `${JSON.stringify(a)}\n      ${JSON.stringify(b)}`,
+);
+check(
+  "and the new guide's paths are in the new project",
+  stepArgv(scratch.steps[2] as JobStep, fresh, schema).argv.join(" ").includes(
+    "--data new/corpus/stories.txt",
+  ) && !JSON.stringify(fresh).includes("old/"),
+);
+
+let own = newRecipeState("c", scratch, "old", 1);
+own.steps = { pretrain: { values: { steps: "12" } } };
+own = walk(scratch, own, { files: { text: "/data/mine.txt" }, size: "tiny" });
+preset = viaFile(presetFromState(scratch, own, schema, "mine", WS));
+check(
+  "the step's own file is not kept",
+  !JSON.stringify(preset).includes("mine.txt") && preset.steps.text === undefined,
+  JSON.stringify(preset),
+);
+fresh = walk(scratch, stateFromPreset(scratch, preset, "d", "new", 2), {
+  files: { text: "/data/mine.txt" },
+  size: "tiny",
+});
+a = argvs(scratch, own);
+b = argvs(scratch, fresh);
+check(
+  "the new guide asks for it again, and with the same file runs the same argv",
+  JSON.stringify(a) === JSON.stringify(b),
+  `${JSON.stringify(a)}\n      ${JSON.stringify(b)}`,
+);
+
+console.log("=== a guide with a picked model and locked flags ===");
+const cont = recipe("continue");
+const RESUME = "--hidden 64 --layers 2 --head-dim 32";
+const inspected = {
+  inspect: [JSON.stringify({ resume: RESUME, summary: "s", chatml: false })],
+  tokenize: [JSON.stringify({ tokenCount: 1000 })],
+};
+let base = newRecipeState("e", cont, "old", 1);
+// "hidden" is locked once inspect ran; a value for it must never reach a preset.
+base.steps = { pretrain: { values: { steps: "500", hidden: "999", lr: "0.001" } } };
+base = walk(cont, base, { files: { base: "/models/base.gguf" }, stdout: inspected });
+preset = viaFile(presetFromState(cont, base, schema, "continue at 500", WS));
+check(
+  "the picked model and the locked flags are not kept",
+  !JSON.stringify(preset).includes("base.gguf") && !("hidden" in preset.steps.pretrain) &&
+    preset.steps.pretrain.steps === "500",
+  JSON.stringify(preset),
+);
+fresh = walk(cont, stateFromPreset(cont, preset, "f", "new", 2), {
+  files: { base: "/models/base.gguf" },
+  stdout: inspected,
+});
+a = argvs(cont, base);
+b = argvs(cont, fresh);
+check(
+  "with the same model picked again, every job step runs the same argv, locked flags from inspect",
+  JSON.stringify(a) === JSON.stringify(b) && b.pretrain.join(" ").endsWith(RESUME),
+  `${JSON.stringify(a)}\n      ${JSON.stringify(b)}`,
+);
+
+console.log("=== which values move to the new project ===");
+const marked = (values: Record<string, string>, project = "old") => {
+  const s = newRecipeState("g", scratch, project, 1);
+  s.steps = { text: { values } };
+  return presetFromState(scratch, s, schema, "x", WS).steps.text;
+};
+check(
+  "a list of paths in the project moves part by part",
+  marked({ out: "old/a.txt,old/b.txt" }).out === "<project>/a.txt,<project>/b.txt",
+);
+check(
+  "a folder whose name only starts with the project's stays",
+  marked({ out: "older/a.txt" }).out === "older/a.txt",
+);
+check(
+  "a path outside the project stays as it is",
+  marked({ out: "/elsewhere/old/a.txt" }).out === "/elsewhere/old/a.txt",
+);
+check(
+  "a value that is not a path stays, even when it starts like one",
+  marked({ source: "old/dataset" }).source === "old/dataset",
+);
+
+const evaluate = recipe("evaluate");
+const scored = newRecipeState("i", evaluate, "", 1);
+scored.steps = { "eval-loss": { values: { data: "/runs/m.holdout.tokens", windows: "64" } } };
+check(
+  "a guide without a project folder keeps its paths as they are",
+  presetFromState(evaluate, scored, schema, "x", WS).steps["eval-loss"].data ===
+    "/runs/m.holdout.tokens",
+);
+
+console.log("=== a preset file is checked before it is offered ===");
+const good = {
+  format: 1,
+  name: "n",
+  recipe: "scratch",
+  size: "tiny",
+  steps: { pretrain: { steps: "5" } },
+};
+const refusals: [string, unknown, RegExp][] = [
+  ["not an object", [], /not a JSON object/],
+  ["another format", { ...good, format: 2 }, /format is 2/],
+  ["no name", { ...good, name: " " }, /no name/],
+  ["a guide this app has not", { ...good, recipe: "nope" }, /no guide "nope"/],
+  ["a size on a guide without a size step", { ...good, recipe: "chat", steps: {} }, /no size step/],
+  ["a size that does not exist", { ...good, size: "huge" }, /no size "huge"/],
+  ["a step the guide has not", { ...good, steps: { train: {} } }, /no job step "train"/],
+  [
+    "a pick step's file",
+    { format: 1, name: "n", recipe: "continue", steps: { base: { file: "x" } } },
+    /no job step "base"/,
+  ],
+  [
+    "the size step as a job step",
+    { ...good, steps: { size: { steps: "1" } } },
+    /no job step "size"/,
+  ],
+  [
+    "a flag the command has not",
+    { ...good, steps: { pretrain: { epochs: "1" } } },
+    /no flag --epochs/,
+  ],
+  ["a number given as a number", { ...good, steps: { pretrain: { steps: 5 } } }, /--steps .* is 5/],
+  [
+    "a boolean given as text",
+    { ...good, steps: { pretrain: { json: "yes" } } },
+    /--json .* is "yes"/,
+  ],
+  [
+    "<project> in a guide without a project folder",
+    { format: 1, name: "n", recipe: "evaluate", steps: { "eval-loss": { data: "<project>/x" } } },
+    /uses <project>/,
+  ],
+];
+for (const [what, raw, why] of refusals) {
+  let message = "accepted";
+  try {
+    parsePreset(raw, schema);
+  } catch (e) {
+    message = (e as Error).message;
+  }
+  check(`refused: ${what}`, why.test(message), message);
+}
+check(
+  "a good one is accepted as it is",
+  JSON.stringify(parsePreset(good, schema)) === JSON.stringify(good),
+);
+
+console.log("=== the presets folder ===");
+const dir = mkdtempSync(path.join(tmpdir(), "gguf-presets-"));
+check(
+  "a name becomes a file name with no folder in it",
+  presetFile("My preset!") === "My-preset.json" && presetFile("../x") === "x.json" &&
+    presetFile("a/b") === "a-b.json",
+);
+let refusedName = "";
+try {
+  presetFile(" ... ");
+} catch (e) {
+  refusedName = (e as Error).message;
+}
+check("a name with no letter or number is refused", /at least one letter/.test(refusedName));
+const first = savePreset(dir, { ...(good as Preset), name: "Same name" }, false);
+const second = savePreset(dir, { ...(good as Preset), name: "Same name", size: "small" }, false);
+check(
+  "saving over an existing preset writes nothing and says so",
+  first.saved && !second.saved && second.path === first.path &&
+    JSON.parse(readFileSync(first.path, "utf8")).size === "tiny",
+);
+const third = savePreset(dir, { ...(good as Preset), name: "Same name", size: "small" }, true);
+check(
+  "with replace, it writes",
+  third.saved && JSON.parse(readFileSync(first.path, "utf8")).size === "small",
+);
+// A file from another machine: written by hand, not by savePreset.
+writeFileSync(
+  path.join(dir, "from-another-machine.json"),
+  JSON.stringify({
+    format: 1,
+    name: "Shared",
+    recipe: "scratch",
+    steps: { pretrain: { steps: "7" } },
+  }),
+);
+writeFileSync(path.join(dir, "broken.json"), "{ not json");
+writeFileSync(path.join(dir, "notes.txt"), "not a preset");
+const listed = listPresets(dir);
+check(
+  "every .json is listed, in name order, a broken one with its error",
+  listed.map((f) => f.file).join(",") === "Same-name.json,broken.json,from-another-machine.json" &&
+    listed[1].error !== undefined && listed[1].data === undefined,
+  JSON.stringify(listed.map((f) => [f.file, f.error])),
+);
+const shared = parsePreset(listed[2].data, schema);
+fresh = stateFromPreset(scratch, shared, "h", "copied", 2);
+check(
+  "a copied file starts a guide like one saved here",
+  shared.name === "Shared" && fresh.steps.pretrain.values.steps === "7",
+);
+rmSync(dir, { recursive: true, force: true });
+
+if (failures) {
+  console.log(`app-presets: ${failures} check(s) failed`);
+  process.exit(1);
+}
+console.log("app-presets: all checks passed");

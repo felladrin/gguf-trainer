@@ -33,6 +33,7 @@
     "app/src/shared/runs.ts",
     "app/src/shared/schema.ts",
     "app/src/bun/jobs.ts",
+    "app/src/bun/presets.ts",
     "app/src/bun/run-again.ts",
     "app/src/bun/shell-path.ts",
     "app/src/mainview/chart.ts",

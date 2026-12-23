@@ -4,7 +4,7 @@
 import type { FailureRow } from "./failures.ts";
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
-import type { RecipeState } from "./recipes.ts";
+import type { Preset, RecipeState } from "./recipes.ts";
 import type { ScoreRead } from "./compare.ts";
 import type { Checkpoint, HeldOutSeries, RunAgainPlan, RunShape, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
@@ -79,6 +79,16 @@ export type AppRPC = {
       runQuick: {
         params: { args: string[] };
         response: { code: number | null; stdout: string; stderr: string };
+      };
+      /** The presets folder and each .json in it, parsed or with why it could not be. */
+      listPresets: {
+        params: {};
+        response: { dir: string; files: { file: string; data?: unknown; error?: string }[] };
+      };
+      /** Write a preset; saved is false, and nothing is written, when its file exists and not replace. */
+      savePreset: {
+        params: { preset: Preset; replace: boolean };
+        response: { path: string; saved: boolean };
       };
       listRecipes: { params: {}; response: RecipeState[] };
       saveRecipe: { params: { state: RecipeState }; response: { ok: boolean } };

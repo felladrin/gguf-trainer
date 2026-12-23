@@ -9,11 +9,14 @@ import {
   ctxOf,
   type JobStep,
   newRecipeState,
+  type Preset,
+  presetFromState,
   previewArgv,
   type Recipe,
   recipeModel,
   type RecipeState,
   SIZE_PRESETS,
+  stateFromPreset,
   stepArgv,
 } from "../../shared/recipes.ts";
 import { guideRunSection } from "../../shared/runs.ts";
@@ -32,8 +35,15 @@ const finished = (r: Recipe, s: RecipeState) =>
 /** A folder name the CLI and every OS accept. */
 const projectName = (v: string) => v.trim().replace(/[^\w.-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
 
-async function start(recipe: Recipe, project: string, outputs?: Record<string, string>) {
-  let s = newRecipeState(newId(), recipe, project, Date.now());
+async function start(
+  recipe: Recipe,
+  project: string,
+  outputs?: Record<string, string>,
+  preset?: Preset,
+) {
+  let s = preset
+    ? stateFromPreset(recipe, preset, newId(), project, Date.now())
+    : newRecipeState(newId(), recipe, project, Date.now());
   // Opened from the model page: the model is already picked.
   if (outputs?.base && recipe.steps[0]?.kind === "pick") {
     s = completeStep(recipe, s, 0, { file: outputs.base }, Date.now());
@@ -46,11 +56,12 @@ export function renderNewRecipe(
   recipeId: string,
   outputs: Record<string, string> | undefined,
   main: HTMLElement,
+  preset?: Preset,
 ) {
   const recipe = recipeById(recipeId);
   if (!recipe) return;
   if (!recipe.project) {
-    void start(recipe, "", outputs);
+    void start(recipe, "", outputs, preset);
     return;
   }
   const suggested = outputs?.base
@@ -70,6 +81,11 @@ export function renderNewRecipe(
     { className: "page narrow" },
     el("h1", { textContent: recipe.title }),
     el("p", { className: "summary", textContent: recipe.blurb }),
+    preset
+      ? note(
+        `With the settings of the preset "${preset.name}". The guide asks for its files again.`,
+      )
+      : null,
     el(
       "div",
       { className: "field" },
@@ -97,7 +113,7 @@ export function renderNewRecipe(
       input.focus();
       return;
     }
-    void start(recipe, name, outputs);
+    void start(recipe, name, outputs, preset);
   };
   update();
   main.append(form);
@@ -141,6 +157,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
         })
         : null,
       el("div", { className: "recipe" }, stepper, panel),
+      savePresetBox(id, recipe),
       remove,
     ),
   );
@@ -664,6 +681,59 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     stop();
     for (const d of disposers.splice(0)) d();
   };
+}
+
+/** "Save as preset": a name, then where the file went, or the choice to replace one. */
+function savePresetBox(id: string, recipe: Recipe): HTMLElement {
+  const box = el("div", { className: "save-preset" });
+  const open = button("Save as preset", () => show(), "link small");
+  const show = () => {
+    const input = el("input", {
+      id: "preset-name",
+      type: "text",
+      value: state.recipes.get(id)?.project || recipe.title,
+      spellcheck: false,
+    });
+    const message = el("p", { className: "note", role: "status" });
+    const save = async (replace: boolean) => {
+      message.className = "note";
+      message.replaceChildren();
+      try {
+        const preset = presetFromState(
+          recipe,
+          state.recipes.get(id)!,
+          state.schema!,
+          input.value.trim(),
+          state.info!.workspace,
+        );
+        const r = await rpc.request.savePreset({ preset, replace });
+        message.replaceChildren(
+          ...(r.saved
+            ? [`Saved in ${r.path}. Home lists it; copy that file to share it.`]
+            : [`${r.path} exists. `, button("Replace it", () => void save(true), "link")]),
+        );
+      } catch (e) {
+        message.className = "field-error";
+        message.textContent = `Not saved: ${(e as Error).message}`;
+      }
+    };
+    const form = el(
+      "form",
+      { className: "actions-row wrap" },
+      el("label", { htmlFor: "preset-name", textContent: "Preset name" }),
+      input,
+      el("button", { className: "button", type: "submit", textContent: "Save" }),
+      button("Cancel", () => box.replaceChildren(open), "link small"),
+    );
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      void save(false);
+    };
+    box.replaceChildren(form, message);
+    input.select();
+  };
+  box.append(open);
+  return box;
 }
 
 function budgetText(b: ReturnType<typeof budget>, params: number | null): string {

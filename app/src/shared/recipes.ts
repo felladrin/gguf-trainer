@@ -653,3 +653,142 @@ export function completeStep(
 /** The model a finished recipe produced or worked on, for the model page. */
 export const recipeModel = (s: RecipeState): string | null =>
   s.outputs.model ?? s.outputs.base ?? null;
+
+// --- Presets -----------------------------------------------------------------------
+
+/** In a preset, the old project folder's name; a new guide puts its own project there. */
+export const PROJECT_MARK = "<project>";
+
+/**
+ * A guide's settings, to start another guide of the same recipe with them: what
+ * the user changed on each job step and the size step's choice. Never a picked
+ * file, a step's own file (`alternative`) or a locked flag: those come from the
+ * new guide's base and machine.
+ */
+export interface Preset {
+  format: 1;
+  name: string;
+  recipe: string;
+  /** The size step's choice, a SIZE_PRESETS id, for a recipe with a size step. */
+  size?: string;
+  /** Each job step's changed values. A path in the old project starts with PROJECT_MARK. */
+  steps: Record<string, FormValues>;
+}
+
+/** Each comma-separated path under `project` (workspace-relative or absolute), with PROJECT_MARK for it. */
+function markProject(value: string, project: string, workspace: string): string {
+  const roots = [project, `${workspace}/${project}`, `${workspace}\\${project}`];
+  return value.split(",").map((part) => {
+    const p = part.trim();
+    for (const root of roots) {
+      if (p === root) return PROJECT_MARK;
+      if (p.startsWith(`${root}/`) || p.startsWith(`${root}\\`)) {
+        return PROJECT_MARK + p.slice(root.length);
+      }
+    }
+    return part;
+  }).join(",");
+}
+
+/** The preset a guide's state makes. */
+export function presetFromState(
+  recipe: Recipe,
+  s: RecipeState,
+  schema: CliSchema,
+  name: string,
+  workspace: string,
+): Preset {
+  const ctx = ctxOf(s, schema);
+  const steps: Record<string, FormValues> = {};
+  for (const step of recipe.steps) {
+    if (step.kind !== "job") continue;
+    const cmd = command(schema, step.command);
+    const locked = new Set(
+      (step.locked?.(ctx)?.argv ?? []).filter((t) => t.startsWith("--")).map((t) => t.slice(2)),
+    );
+    const kept: FormValues = {};
+    for (const [k, v] of Object.entries(s.steps[step.id]?.values ?? {})) {
+      if (locked.has(k)) continue;
+      const isPath = cmd.flags.find((f) => f.name === k)?.path;
+      kept[k] = typeof v === "string" && isPath && s.project
+        ? markProject(v, s.project, workspace)
+        : v;
+    }
+    if (Object.keys(kept).length) steps[step.id] = kept;
+  }
+  const size = recipe.steps.some((st) => st.kind === "size") ? s.outputs.size : undefined;
+  return { format: 1, name, recipe: recipe.id, ...(size ? { size } : {}), steps };
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * A preset file's JSON, checked against the recipes and the CLI this app has:
+ * a file from another machine or another version can name a guide, a step or a
+ * flag that is not here. Throws with what is wrong.
+ */
+export function parsePreset(raw: unknown, schema: CliSchema): Preset {
+  if (!isObject(raw)) throw new Error("it is not a JSON object");
+  if (raw.format !== 1) throw new Error(`its format is ${JSON.stringify(raw.format)}, not 1`);
+  if (typeof raw.name !== "string" || !raw.name.trim()) throw new Error("it has no name");
+  const recipe = recipes().find((r) => r.id === raw.recipe);
+  if (!recipe) throw new Error(`this app has no guide "${raw.recipe}"`);
+  if (raw.size !== undefined) {
+    if (!recipe.steps.some((st) => st.kind === "size")) {
+      throw new Error(`the ${recipe.title} guide has no size step`);
+    }
+    if (!SIZE_PRESETS.some((p) => p.id === raw.size)) {
+      throw new Error(`there is no size "${raw.size}"`);
+    }
+  }
+  if (!isObject(raw.steps)) throw new Error("its steps are not an object");
+  const steps: Record<string, FormValues> = {};
+  for (const [id, values] of Object.entries(raw.steps)) {
+    const step = recipe.steps.find((st) => st.id === id);
+    if (step?.kind !== "job") throw new Error(`the ${recipe.title} guide has no job step "${id}"`);
+    if (!isObject(values)) throw new Error(`step "${id}" is not an object`);
+    const cmd = command(schema, step.command);
+    for (const [k, v] of Object.entries(values)) {
+      const flag = cmd.flags.find((f) => f.name === k);
+      if (!flag) throw new Error(`${cmd.name} has no flag --${k}`);
+      if (typeof v !== (flag.type === "boolean" ? "boolean" : "string")) {
+        throw new Error(`--${k} of step "${id}" is ${JSON.stringify(v)}`);
+      }
+      if (!recipe.project && typeof v === "string" && v.includes(PROJECT_MARK)) {
+        throw new Error(`--${k} uses ${PROJECT_MARK}, but the ${recipe.title} guide has none`);
+      }
+    }
+    steps[id] = values as FormValues;
+  }
+  return {
+    format: 1,
+    name: raw.name.trim(),
+    recipe: recipe.id,
+    ...(typeof raw.size === "string" ? { size: raw.size } : {}),
+    steps,
+  };
+}
+
+/** A new guide's state with a preset's values in, its paths moved into `project`. */
+export function stateFromPreset(
+  recipe: Recipe,
+  preset: Preset,
+  id: string,
+  project: string,
+  at: number,
+): RecipeState {
+  const s = newRecipeState(id, recipe, project, at, preset.size ? { size: preset.size } : {});
+  const reroot = (v: string | boolean) =>
+    typeof v === "string"
+      ? v.split(",").map((p) =>
+        p.trim().startsWith(PROJECT_MARK) ? project + p.trim().slice(PROJECT_MARK.length) : p
+      ).join(",")
+      : v;
+  for (const [stepId, values] of Object.entries(preset.steps)) {
+    s.steps[stepId] = {
+      values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, reroot(v)])),
+    };
+  }
+  return s;
+}
