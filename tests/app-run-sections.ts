@@ -267,5 +267,36 @@ releaseSlow();
 await tick();
 check("a page closed before it loaded scrolls nothing", scrolls.length === 0, scrolls.join("; "));
 
+console.log("=== a chat session's run page ===");
+// Run again or Edit and run would start a session in the old run folder, with no
+// page to send it turns (#208), so a session's page offers its Chat page instead.
+(state as { schema: unknown }).schema = { commands: [{ name: "generate", flags: [] }] };
+const buttons = (page: FakeElement) =>
+  all(page).filter((n) => n.tag === "button").map((n) => n.textContent);
+const generate = (id: string, argv: string[]) =>
+  job({
+    id,
+    command: "generate",
+    argv: ["--model", "/w/m.gguf", "--chat", ...argv],
+    gpu: true,
+    paths: [{ flag: "model", kind: "file-in", value: "/w/m.gguf", fromDefault: false }],
+  });
+state.runs.set("chat", generate("chat", ["--session", "/runs/chat"]));
+const chat = await open("chat");
+check(
+  "no Run again and no Edit and run, and a way to its Chat page",
+  !buttons(chat.page).includes("Run again") && !buttons(chat.page).includes("Edit and run") &&
+    buttons(chat.page).includes("Chat with this model"),
+  buttons(chat.page).join(", "),
+);
+state.runs.set("once", generate("once", ["--prompt", "hi"]));
+const once = await open("once");
+check(
+  "a one-shot generate run keeps Run again and Edit and run",
+  buttons(once.page).includes("Run again") && buttons(once.page).includes("Edit and run") &&
+    !buttons(once.page).includes("Chat with this model"),
+  buttons(once.page).join(", "),
+);
+
 if (failures > 0) throw new Error(`${failures} app run section checks failed`);
 console.log("app-run-sections: all checks passed");

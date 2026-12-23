@@ -10,7 +10,7 @@ import {
   parseBatteryReport,
   readsAsBattery,
 } from "../../shared/battery.ts";
-import { type JobState, stepsAtRisk, stopAcknowledged } from "../../shared/jobs.ts";
+import { isChatSession, type JobState, stepsAtRisk, stopAcknowledged } from "../../shared/jobs.ts";
 import type { LogLine } from "../../shared/rpc.ts";
 import {
   argvToValues,
@@ -283,6 +283,13 @@ export function renderRun(id: string, main: HTMLElement, section?: RunSection): 
     const cmd = state.schema?.commands.find((c) => c.name === r.command);
     const ended = r.status !== "queued" && r.status !== "running";
     const items: HTMLElement[] = [];
+    // A chat session answers the turns its Chat page writes: started again from here, it
+    // would hold the GPU with no page to send it turns, so only the Chat page starts one.
+    const chatSession = isChatSession(r);
+    const chatModel = chatSession ? r.paths.find((p) => p.flag === "model")?.value : undefined;
+    if (chatModel) {
+      items.push(button("Chat with this model", () => go({ kind: "chat", model: chatModel })));
+    }
     if (
       TRAINS.has(r.command) &&
       (r.status === "cancelled" || r.status === "failed" || r.status === "ended")
@@ -297,7 +304,7 @@ export function renderRun(id: string, main: HTMLElement, section?: RunSection): 
       items.push(b);
       if (!plan.ok) items.push(el("span", { className: "note", textContent: plan.reason }));
     }
-    if (ended) {
+    if (ended && !chatSession) {
       const againNote = el("span", { className: "note" });
       items.push(
         button("Run again", async () => {
@@ -315,7 +322,7 @@ export function renderRun(id: string, main: HTMLElement, section?: RunSection): 
         againNote,
       );
     }
-    if (cmd) {
+    if (cmd && !chatSession) {
       items.push(
         button(
           "Edit and run",
