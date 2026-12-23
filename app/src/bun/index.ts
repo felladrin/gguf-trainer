@@ -10,6 +10,7 @@ import { parseFailureTable } from "../shared/failures.ts";
 import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
+import { scanModels } from "./models.ts";
 import { runAgainPlan } from "./run-again.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
@@ -161,6 +162,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         ]);
         return { code, stdout, stderr };
       },
+      listModels: () => ({ workspace, ...scanModels(workspace) }),
       listRecipes: () => {
         mkdirSync(recipesDir, { recursive: true });
         return readdirSync(recipesDir)
