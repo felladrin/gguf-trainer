@@ -749,8 +749,8 @@ export const PROJECT_MARK = "<project>";
 /**
  * A guide's settings, to start another guide of the same recipe with them: what
  * the user changed on each job step and the size step's choice. Never a picked
- * file, a step's own file (`alternative`) or a locked flag: those come from the
- * new guide's base and machine.
+ * file, a step's own file (`alternative`), the step that sets the base model or a
+ * locked flag: those come from the new guide's base and machine.
  */
 export interface Preset {
   format: 1;
@@ -761,6 +761,10 @@ export interface Preset {
   /** Each job step's changed values. A path in the old project starts with PROJECT_MARK. */
   steps: Record<string, FormValues>;
 }
+
+/** A step that sets the base model: picks it, or fetches it with the own file as the other choice. */
+const setsBase = (step: RecipeStep) =>
+  step.kind === "pick" || (step.kind === "job" && step.alternative?.output === "base");
 
 /** Each comma-separated path under `project` (workspace-relative or absolute), with PROJECT_MARK for it. */
 function markProject(value: string, project: string, workspace: string): string {
@@ -788,7 +792,7 @@ export function presetFromState(
   const ctx = ctxOf(s, schema);
   const steps: Record<string, FormValues> = {};
   for (const step of recipe.steps) {
-    if (step.kind !== "job") continue;
+    if (step.kind !== "job" || setsBase(step)) continue;
     const cmd = command(schema, step.command);
     const locked = new Set(
       (step.locked?.(ctx)?.argv ?? []).filter((t) => t.startsWith("--")).map((t) => t.slice(2)),
@@ -834,6 +838,9 @@ export function parsePreset(raw: unknown, schema: CliSchema): Preset {
   for (const [id, values] of Object.entries(raw.steps)) {
     const step = recipe.steps.find((st) => st.id === id);
     if (step?.kind !== "job") throw new Error(`the ${recipe.title} guide has no job step "${id}"`);
+    if (setsBase(step)) {
+      throw new Error(`step "${id}" sets the base model, which a preset leaves to the new guide`);
+    }
     if (!isObject(values)) throw new Error(`step "${id}" is not an object`);
     const cmd = command(schema, step.command);
     for (const [k, v] of Object.entries(values)) {

@@ -194,6 +194,18 @@ check(
   `${JSON.stringify(a)}\n      ${JSON.stringify(b)}`,
 );
 
+let fetched = newRecipeState("e2", cont, "old", 1);
+fetched.steps = {
+  base: { values: { repo: "someone/Other-Model", file: "Other.F32.gguf" } },
+  pretrain: { values: { steps: "500" } },
+};
+check(
+  "the base model's repo and file, set on the step that fetches it, are not kept",
+  JSON.stringify(presetFromState(cont, fetched, schema, "x", WS).steps) ===
+    '{"pretrain":{"steps":"500"}}',
+  JSON.stringify(presetFromState(cont, fetched, schema, "x", WS).steps),
+);
+
 console.log("=== which values move to the new project ===");
 const marked = (values: Record<string, string>, project = "old") => {
   const s = newRecipeState("g", scratch, project, 1);
@@ -243,9 +255,9 @@ const refusals: [string, unknown, RegExp][] = [
   ["a size that does not exist", { ...good, size: "huge" }, /no size "huge"/],
   ["a step the guide has not", { ...good, steps: { train: {} } }, /no job step "train"/],
   [
-    "a pick step's file",
-    { format: 1, name: "n", recipe: "continue", steps: { base: { file: "x" } } },
-    /no job step "base"/,
+    "the step that sets the base model",
+    { format: 1, name: "n", recipe: "continue", steps: { base: { repo: "a/b" } } },
+    /sets the base model/,
   ],
   [
     "the size step as a job step",
