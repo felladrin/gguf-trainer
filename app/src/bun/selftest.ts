@@ -53,6 +53,21 @@ export function selftestSetup(results: string | undefined): Selftest | null {
   );
   const tinyCorpus = join(workspace, "selftest-tiny.txt");
   writeFileSync(tinyCorpus, "the cat sat ".repeat(20));
+  // Preset files a person could copy in from elsewhere, for Home to list as
+  // unusable, each with its reason.
+  const presets = join(userData, "presets");
+  mkdirSync(presets, { recursive: true });
+  const preset = (steps: object, recipe = "scratch") =>
+    JSON.stringify({ format: 1, name: "copied", recipe, steps });
+  writeFileSync(
+    join(presets, "writes-outside.json"),
+    preset({ pretrain: { out: "<project>/../../x.gguf" } }),
+  );
+  writeFileSync(
+    join(presets, "other-base.json"),
+    preset({ pretrain: { resume: "/elsewhere/other.gguf" } }, "continue"),
+  );
+  writeFileSync(join(presets, "too-big.json"), preset({}) + " ".repeat(300 * 1024));
   writeFileSync(results, "");
   return { results, userData, workspace, corpus, tinyCorpus };
 }
@@ -656,6 +671,97 @@ async function driver(cfg: DriverConfig): Promise<void> {
             `box on: ${without.join(", ") || "none"}; error line after each reopen: ${
               JSON.stringify(errors)
             }`,
+        };
+      },
+    ],
+
+    [
+      "k",
+      "A guide's settings saved as a preset, listed on Home, start a new guide with them; Home says why a copied file cannot be used",
+      async () => {
+        const settle = async (ticks: number) => {
+          for (let i = 0; i < ticks; i++) await sleep();
+        };
+        await click(
+          "the failed guide in the sidebar",
+          () =>
+            [...document.querySelectorAll("#guides .nav-item")].find((b) =>
+              text(b).endsWith(": fails")
+            ),
+        );
+        await until("its Train step", () => panelTitle() === "3. Train");
+        fill(
+          await until(
+            "the --steps field",
+            () => main().querySelector('input[id^="f-steps-"]') as HTMLInputElement | null,
+          ),
+          "7",
+        );
+        await settle(10); // the guide saves its edits 400 ms after the last one
+        await click("Save as preset", () => buttonNamed("Save as preset", main()));
+        fill(
+          await until(
+            "the preset name",
+            () => document.getElementById("preset-name") as HTMLInputElement | null,
+          ),
+          "selftest preset",
+        );
+        await click("Save", () => buttonNamed("Save", main()));
+        const saved = await until("the saved message", () => {
+          const m = text(
+            main().querySelector(".save-preset [role=status], .save-preset .field-error"),
+          );
+          if (/^Not saved/.test(m)) throw new Error(m);
+          return /^Saved in/.test(m) ? m : null;
+        });
+
+        await click("Home", () => buttonNamed("Home", document.getElementById("top-nav")!));
+        const listed = await until("the preset on Home", () => {
+          const li = [...main().querySelectorAll(".presets li")].find((l) =>
+            text(l).startsWith("selftest preset")
+          );
+          return li ? text(li) : null;
+        });
+        const refused = [...main().querySelectorAll(".presets li.preset-error")].map(text);
+        await click("the preset", () => buttonNamed("selftest preset", main()));
+        const named = text(main().querySelector(".callout"));
+        fill(
+          await until(
+            "the project name",
+            () => document.getElementById("project"),
+          ) as HTMLInputElement,
+          "from-preset",
+        );
+        await click("Start", () => buttonNamed("Start", main()));
+        await click("Use my own .txt file", () => document.getElementById("mode-alt"));
+        fill(
+          await until(
+            "the .txt field",
+            () =>
+              [...main().querySelectorAll(".field")]
+                .find((f) => text(f.querySelector("label")).startsWith("Text file"))
+                ?.querySelector("input"),
+          ),
+          cfg.tinyCorpus,
+        );
+        await click("Run this step (own file)", () => buttonNamed("Run this step", main()));
+        await until("the size step", () => panelTitle().startsWith("2."));
+        const tiny = (document.getElementById("size-tiny") as HTMLInputElement | null)?.checked;
+        await click("Continue", () => buttonNamed("Continue", main()));
+        await until("the train step", () => panelTitle() === "3. Train");
+        const command = text(main().querySelector(".step-panel .command-line"));
+        return {
+          pass: /^Saved in .*selftest-preset\.json/.test(saved) && /--steps 7/.test(listed) &&
+            tiny === true && command.includes("--steps 7") &&
+            command.includes(`--data ${cfg.tinyCorpus}`) &&
+            command.includes("--out from-preset/models/from-preset.gguf") &&
+            refused.length === 3 &&
+            /^other-base\.json .*comes from an earlier step's base/.test(refused[0]) &&
+            /^too-big\.json .*more than the 256 KB/.test(refused[1]) &&
+            /^writes-outside\.json .*outside the new project folder/.test(refused[2]),
+          evidence: `${saved} Home: "${listed}". Its start page: "${named}". The new guide's ` +
+            `size step had Tiny ${tiny ? "chosen" : "not chosen"}; its Train step: ${command}. ` +
+            `Home's unusable files: ${refused.map((r) => `"${r}"`).join(", ")}`,
         };
       },
     ],
