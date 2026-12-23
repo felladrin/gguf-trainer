@@ -642,3 +642,29 @@ export function xLabel(unit: ChartX, v: number): string {
   if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
   return `${s}s`;
 }
+
+/** The parts of the run page a link can open it at, in page order. */
+export type RunSection = "overview" | "loss" | "checkpoints" | "battery" | "log";
+
+export const RUN_SECTION_LABELS: Record<RunSection, string> = {
+  overview: "Overview",
+  loss: "Loss",
+  checkpoints: "Checkpoints",
+  battery: "Side by side",
+  log: "Log",
+};
+
+/**
+ * The sections a run has, for the page's section bar: Loss once it printed a
+ * step line, Checkpoints once it wrote one, Side by side for a battery that
+ * reads as a table. Overview and Log every run has.
+ */
+export function runSections(has: { loss: boolean; checkpoints: boolean; battery: boolean }) {
+  return (Object.keys(RUN_SECTION_LABELS) as RunSection[]).filter((s) =>
+    s === "overview" || s === "log" || has[s]
+  );
+}
+
+/** Where a guide's "Open the run" lands: a failed step at its log, with the failure box. */
+export const guideRunSection = (status: string): RunSection | undefined =>
+  status === "failed" ? "log" : undefined;

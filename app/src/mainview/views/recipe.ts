@@ -16,6 +16,7 @@ import {
   SIZE_PRESETS,
   stepArgv,
 } from "../../shared/recipes.ts";
+import { guideRunSection } from "../../shared/runs.ts";
 import { go, listen, recipeById, rpc, saveRecipe, state } from "../app.ts";
 import { badge, button, compact, el, kids, note } from "../dom.ts";
 import { field, readonlyRow } from "../fields.ts";
@@ -525,7 +526,11 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
               }, ${r.lastStep.eta} left`,
             })
             : null,
-          button("Open the run", () => go({ kind: "run", id: r.id }), "link"),
+          button(
+            "Open the run",
+            () => go({ kind: "run", id: r.id, section: guideRunSection(r.status) }),
+            "link",
+          ),
         ),
         r.status === "running" ? progressBar(r) : null,
         r.status === "failed"
