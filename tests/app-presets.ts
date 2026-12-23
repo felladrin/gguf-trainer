@@ -67,7 +67,7 @@ function walk(
         ...s,
         steps: {
           ...s.steps,
-          [step.id]: { values: {}, ...s.steps[step.id], alternative: how.files[step.id] },
+          [step.id]: { ...(s.steps[step.id] ?? { values: {} }), alternative: how.files[step.id] },
         },
       };
       s = completeStep(r, s, i, { file: how.files[step.id] }, 1);
