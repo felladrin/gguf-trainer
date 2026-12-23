@@ -19,13 +19,17 @@ import {
   checkContained,
   manifestPath,
   noteAdapter,
+  noteRate,
+  parseManifest,
   relativizeArgv,
   resolveArgv,
   type RunEntry,
   type RunManifest,
+  type RunRate,
   stampMismatch,
   stampsOf,
 } from "../src/train/manifest.ts";
+import { parseStepLine } from "../src/train/progress.ts";
 import { runAgainPlan } from "../app/src/bun/run-again.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 import { stampTokenFile, tokenBytes, writeTokenFile } from "../src/data/tokens.ts";
@@ -440,7 +444,7 @@ try {
 
   // 3. runWithManifest: a fresh run writes one entry, a resume appends, a
   //    usage error puts the previous file back.
-  let failNext = false, adapterNext = false;
+  let failNext = false, adapterNext = false, rateNext = false;
   let sawOutFolder: boolean | null = null, makeNext = false, crashNext = false;
   const fake: Command = {
     name: "fake",
@@ -457,9 +461,33 @@ try {
       sawOutFolder = existsSync(dirname(resolve(v.str("out"))));
       // The adapter opens before the run makes its folder, as a GPU run's does.
       if (adapterNext) noteAdapter("Test GPU", "vendor", "arch");
+      if (rateNext) noteRate(RATE);
       if (makeNext) mkdirSync(dirname(resolve(v.str("out"))), { recursive: true });
       if (crashNext) throw new Error("crashed");
       if (failNext) throw new UsageError("refused");
+    },
+  };
+  // What pretrain records when a run ends or stops on a checkpoint (#218).
+  const RATE: RunRate = {
+    tokensPerSecond: 1234.5,
+    fromStep: 100,
+    toStep: 250,
+    seconds: 3.9,
+    ended: "2026-12-22T23:00:00.000Z",
+    key: {
+      arch: "gemma3",
+      hidden: 64,
+      layers: 1,
+      headDim: 16,
+      vocab: 280,
+      params: 5000,
+      seqLen: 8,
+      batch: 1,
+      lossChunk: 0,
+      reclaim: false,
+      recompute: true,
+      loraRank: 0,
+      gradRank: 0,
     },
   };
   const fakeOut = join(outDir, "f.gguf");
@@ -492,6 +520,37 @@ try {
       }),
     `a resume appends its own entry, with the adapter it opened: ${JSON.stringify(m.runs)}`,
   );
+  // A stop request throws after the run noted its rate: the entry keeps it.
+  rateNext = true;
+  crashNext = true;
+  await runWithManifest(fake, ["--out", "f.gguf", "--resume", "f.gguf"], outDir).catch(() => {});
+  rateNext = false;
+  crashNext = false;
+  const rated = parseManifest(readFileSync(fakeManifest, "utf8"), fakeManifest);
+  ok(
+    rated.runs.length === 3 && same(rated.runs[2].rate, RATE) &&
+      rated.runs[0].rate === undefined && rated.runs[1].rate === undefined,
+    `the rate goes into the run's own entry and parses back: ${JSON.stringify(rated.runs)}`,
+  );
+  const badRates: [string, unknown][] = [
+    ["a zero rate", { ...RATE, tokensPerSecond: 0 }],
+    ["a rate that is not a number", { ...RATE, tokensPerSecond: "fast" }],
+    ["no steps", { ...RATE, toStep: RATE.fromStep }],
+    ["a key field of another type", { ...RATE, key: { ...RATE.key, batch: "1" } }],
+    ["a key without a field", { ...RATE, key: { ...RATE.key, recompute: undefined } }],
+  ];
+  for (const [what, bad] of badRates) {
+    const text = JSON.stringify({ ...rated, runs: [{ ...rated.runs[2], rate: bad }] });
+    const refusedRate = (() => {
+      try {
+        parseManifest(text, "bad.run.json");
+        return false;
+      } catch (e) {
+        return e instanceof UsageError;
+      }
+    })();
+    ok(refusedRate, `a manifest whose rate has ${what} is refused`);
+  }
   const before = readFileSync(fakeManifest, "utf8");
   failNext = true;
   const refused = await runWithManifest(fake, ["--out", fakeOut], work).then(
@@ -742,6 +801,58 @@ try {
       tmpdir(),
     );
     ok(pr.code === 0, `pretrain rerun failed: ${pr.err || pr.out}`);
+    ok(
+      pm.runs[0].rate?.fromStep === 0 && pm.runs[0].rate.toStep === 1,
+      `a finished pretrain records its rate: ${JSON.stringify(pm.runs[0].rate)}`,
+    );
+
+    // A stop request (the app's Cancel) after a checkpoint records the rate of the
+    // steps the run trained, and exits 2 (#218).
+    const stopFile = join(dir, "stop-rate");
+    const stopOut = join(outDir, "s.gguf");
+    const run = Bun.spawn(
+      [
+        "bun",
+        "--no-install",
+        resolve(import.meta.dir, "..", "cli.ts"),
+        ...tiny.map((a) => (a === join(outDir, "p.gguf") ? stopOut : a)),
+        "--steps",
+        "100000",
+      ],
+      {
+        cwd: work,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, GGUF_TRAINER_STOP_FILE: stopFile },
+      },
+    );
+    const errText = new Response(run.stderr).text();
+    const reader = run.stdout.getReader();
+    const decoder = new TextDecoder();
+    let stdout = "";
+    let requested = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      stdout += decoder.decode(value, { stream: true });
+      if (!requested && stdout.split("\n").some((l) => parseStepLine(l) !== null)) {
+        writeFileSync(stopFile, "stop");
+        requested = true;
+      }
+    }
+    const stopCode = await run.exited;
+    const savedAt = Number(/Stopped on request after step (\d+)/.exec(stdout)?.[1]);
+    const sm = existsSync(manifestPath(stopOut))
+      ? readJSON<RunManifest>(manifestPath(stopOut))
+      : null;
+    const stopRate = sm?.runs[0].rate;
+    ok(
+      stopCode === 2 && savedAt > 0 && stopRate?.fromStep === 0 && stopRate.toStep === savedAt &&
+        stopRate.tokensPerSecond > 0 && stopRate.key.batch === 1 && stopRate.key.seqLen === 8,
+      `a stop request records the rate up to the step it saved (exit ${stopCode}, step ${savedAt}): ${
+        JSON.stringify(stopRate)
+      } ${(await errText).slice(-300)}`,
+    );
   }
 
   console.log("run-manifest: all assertions passed");

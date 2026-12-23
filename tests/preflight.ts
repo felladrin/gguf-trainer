@@ -18,14 +18,23 @@ import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 import { type BudgetShape, memoryBudget } from "../src/train/memory-budget.ts";
 import {
+  type AdapterId,
+  manifestPath,
+  type RateKey,
+  type RunEntry,
+  type RunManifest,
+} from "../src/train/manifest.ts";
+import {
   checkpointCount,
   checkpointPairBytes,
   diskCheck,
   findBenchRow,
+  findRunRate,
   formatBytes,
   formatCheck,
   formatDuration,
   memoryChecks,
+  planEta,
 } from "../src/train/preflight.ts";
 
 let failures = 0;
@@ -146,6 +155,173 @@ try {
 }
 check("a file that is not a shapes report is refused", threw.includes("no rows"), threw);
 
+// The ETA from this machine's finished runs (#218): the run manifests --rate-from names.
+const gpuA: AdapterId = { description: "GPU A", vendor: "v", architecture: "x" };
+const rkey: RateKey = {
+  arch: "gemma3",
+  hidden: 64,
+  layers: 2,
+  headDim: 32,
+  vocab: 289,
+  params: 1000,
+  seqLen: 16,
+  batch: 2,
+  lossChunk: 0,
+  reclaim: false,
+  recompute: false,
+  loraRank: 0,
+  gradRank: 0,
+};
+const entry = (o: {
+  adapter?: AdapterId;
+  differ?: Partial<RateKey>;
+  tps?: number;
+  ended?: string;
+  noRate?: boolean;
+} = {}): RunEntry => ({
+  command: "pretrain",
+  argv: [],
+  pathFlags: [],
+  rootUp: 0,
+  external: [],
+  date: "",
+  versions: { cli: "", bun: "", webgpu: "" },
+  stamps: {},
+  seed: null,
+  machine: { platform: "", arch: "", release: "", adapter: o.adapter ?? gpuA },
+  ...(o.noRate ? {} : {
+    rate: {
+      tokensPerSecond: o.tps ?? 100,
+      fromStep: 0,
+      toStep: 50,
+      seconds: 10,
+      ended: o.ended ?? "2026-12-20T10:00:00.000Z",
+      key: { ...rkey, ...o.differ },
+    },
+  }),
+});
+const mf = (path: string, ...runs: RunEntry[]) => ({
+  path,
+  manifest: { format: 1, runs } as RunManifest,
+});
+const hit = findRunRate([mf("a.run.json", entry())], gpuA, rkey);
+check(
+  "a finished run on this adapter with this key is used, naming its manifest",
+  hit.kind === "match" && hit.manifest === "a.run.json" && hit.rate.tokensPerSecond === 100,
+  JSON.stringify(hit),
+);
+const newest = findRunRate(
+  [
+    mf("old.run.json", entry({ tps: 300, ended: "2026-12-01T09:00:00.000Z" })),
+    mf(
+      "both.run.json",
+      entry({ tps: 100, ended: "2026-12-10T09:00:00.000Z" }),
+      entry({ tps: 200, ended: "2026-12-21T09:00:00.000Z" }),
+    ),
+  ],
+  gpuA,
+  rkey,
+);
+check(
+  "the newest matching run wins, across manifests and within one, whatever the order",
+  newest.kind === "match" && newest.rate.tokensPerSecond === 200 &&
+    newest.manifest === "both.run.json",
+  JSON.stringify(newest),
+);
+const elsewhere = findRunRate(
+  [mf("b.run.json", entry({ adapter: { ...gpuA, description: "GPU B" } }))],
+  gpuA,
+  rkey,
+);
+check(
+  "a run on another adapter is never used, and the reason names it",
+  elsewhere.kind === "none" &&
+    elsewhere.why ===
+      "none of the 1 run in --rate-from matched: 1 ran on another adapter (the newest on GPU B)",
+  JSON.stringify(elsewhere),
+);
+check(
+  "an adapter with the same name but another vendor or architecture is another adapter",
+  findRunRate([mf("b", entry({ adapter: { ...gpuA, vendor: "w" } }))], gpuA, rkey).kind ===
+      "none" &&
+    findRunRate([mf("b", entry({ adapter: { ...gpuA, architecture: "y" } }))], gpuA, rkey)
+        .kind === "none",
+);
+const misses = (["hidden", "layers", "headDim", "vocab", "params", "seqLen", "batch", "lossChunk"]
+  .map((f) => ({ [f]: 999 })) as Partial<RateKey>[]).concat(
+    { arch: "qwen3" },
+    { reclaim: true },
+    { recompute: true },
+    { loraRank: 8 },
+    { gradRank: 8 },
+  );
+check(
+  "a run that differs in any one key field is never used",
+  misses.every((d) => findRunRate([mf("c", entry({ differ: d }))], gpuA, rkey).kind === "none"),
+);
+const shapes = findRunRate(
+  [
+    mf(
+      "c.run.json",
+      entry({ differ: { recompute: true }, ended: "2026-12-20T00:00:00.000Z" }),
+      entry({ differ: { batch: 8 }, ended: "2026-12-21T00:00:00.000Z" }),
+      entry({ noRate: true }),
+    ),
+  ],
+  gpuA,
+  rkey,
+);
+check(
+  "the reason counts each kind and names the newest run's first difference",
+  shapes.kind === "none" &&
+    shapes.why === "none of the 3 runs in --rate-from matched: 1 recorded no rate; " +
+        "2 had another shape or flags (the newest: --batch 8, this run 2)",
+  JSON.stringify(shapes),
+);
+const flagged = findRunRate([mf("c", entry({ differ: { recompute: true } }))], gpuA, rkey);
+check(
+  "a boolean flag reads on or off",
+  flagged.kind === "none" && flagged.why.endsWith("(the newest: --recompute on, this run off)"),
+  JSON.stringify(flagged),
+);
+check(
+  "without an adapter to compare, nothing matches, and the reason says so",
+  findRunRate([mf("a", entry())], null, rkey).kind === "none",
+);
+const benchRow = { ...row, measured: { ...row.measured, tokPerSec: 50 } };
+check(
+  "the plan names the run's manifest, its rate, its steps and when it ended, as an estimate",
+  planEta(6000, { run: hit, row: benchRow, benchReport: true }) ===
+    "ETA 1m (estimate, at 100 tok/s, measured over 50 steps by the run in a.run.json " +
+      "that ended 2026-12-20 10:00 UTC)",
+  planEta(6000, { run: hit, row: benchRow, benchReport: true }),
+);
+check(
+  "with no matching run, the bench row gives the ETA, and the plan says why no run did",
+  planEta(6000, { run: elsewhere, row: benchRow, benchReport: true }) ===
+    "ETA 2m (estimate, at the bench report's 50 tok/s, measured at batch 1); " +
+      "none of the 1 run in --rate-from matched: 1 ran on another adapter (the newest on GPU B)",
+  planEta(6000, { run: elsewhere, row: benchRow, benchReport: true }),
+);
+check(
+  "without --rate-from the bench row's ETA reads as before",
+  planEta(6000, { run: null, row: benchRow, benchReport: true }) ===
+    "ETA 2m (estimate, at the bench report's 50 tok/s, measured at batch 1)",
+);
+check(
+  "with neither source matching, no ETA, and both reasons",
+  planEta(6000, { run: elsewhere, row: null, benchReport: true }) ===
+    "no ETA: none of the 1 run in --rate-from matched: 1 ran on another adapter " +
+      "(the newest on GPU B); the bench report has no measured row for this shape",
+  planEta(6000, { run: elsewhere, row: null, benchReport: true }),
+);
+const NO_ETA = "no ETA: no measured rate (pass --rate-from with finished runs' <out>.run.json, " +
+  "or --bench-report with `bench --suite shapes --json` output)";
+check(
+  "with no source given, the plan names both flags",
+  planEta(6000, { run: null, row: null, benchReport: false }) === NO_ETA,
+);
+
 console.log("=== pretrain --dry-run ===");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 function cli(...args: string[]) {
@@ -170,6 +346,22 @@ check(
   "--bench-report without --dry-run is refused before any GPU work",
   lone.code === 1 && lone.err.includes("--bench-report does nothing without --dry-run"),
   lone.err.trim().split("\n").at(-1),
+);
+const loneRate = cli(
+  "pretrain",
+  "--data",
+  "x.tokens",
+  "--out",
+  "x.gguf",
+  "--steps",
+  "1",
+  "--rate-from",
+  "x.gguf.run.json",
+);
+check(
+  "--rate-from without --dry-run is refused before any GPU work",
+  loneRate.code === 1 && loneRate.err.includes("--rate-from does nothing without --dry-run"),
+  loneRate.err.trim().split("\n").at(-1),
 );
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-preflight-"));
@@ -209,8 +401,7 @@ try {
       "the plan: 10 steps x 2 x 16 tokens, epochs, and no ETA without a measured rate",
       pf(ok.out, "plan") ===
         `preflight plan: INFO 10 steps x 2 x 16 = 320 tokens, ${(320 / ids.length).toFixed(2)} ` +
-          `epochs of ${ids.length}; no ETA: no measured rate (pass --bench-report with ` +
-          "`bench --suite shapes --json` output)",
+          `epochs of ${ids.length}; ${NO_ETA}`,
       pf(ok.out, "plan"),
     );
     check(
@@ -426,6 +617,118 @@ try {
         `(estimate, at the bench report's ${custom?.measured?.tokPerSec.toFixed(0)} tok/s`,
       ),
       pf(withReport.out, "plan"),
+    );
+
+    // #218: a finished run's own rate, from its manifest. A real tiny run of the dry
+    // run's shape and batch, then dry runs that read what it recorded.
+    const rated = path.join(dir, "rated.gguf");
+    const real = cli(
+      "pretrain",
+      "--data",
+      tokens,
+      "--out",
+      rated,
+      "--steps",
+      "4",
+      "--batch",
+      "2",
+      ...shapeFlags,
+      "--json",
+    );
+    const result = real.out.trim().split("\n").map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    }).find((o) => o?.type === "result");
+    const ratedManifest = fs.existsSync(manifestPath(rated))
+      ? JSON.parse(fs.readFileSync(manifestPath(rated), "utf8")) as RunManifest
+      : null;
+    const rate = ratedManifest?.runs[0].rate;
+    check(
+      "a finished run records the --json result's tok/s and the steps it measured in its manifest",
+      real.code === 0 && rate !== undefined && rate.tokensPerSecond === result?.tokensPerSecond &&
+        rate.fromStep === 0 && rate.toStep === 4 && rate.key.batch === 2 &&
+        rate.key.seqLen === 16 && rate.key.hidden === 64,
+      `code ${real.code}: ${JSON.stringify(rate)} vs ${result?.tokensPerSecond}`,
+    );
+    const fromRun = dry("--data", tokens, "--out", out, "--rate-from", manifestPath(rated));
+    check(
+      "the dry run's ETA comes from that run, naming its manifest and when it ended",
+      fromRun.code === 0 && pf(fromRun.out, "plan").includes(
+        `; ETA ${formatDuration(320 / (rate?.tokensPerSecond ?? 1))} (estimate, at ` +
+          `${rate?.tokensPerSecond.toFixed(0)} tok/s, measured over 4 steps by the run in ` +
+          `${manifestPath(rated)} that ended ${rate?.ended.slice(0, 16).replace("T", " ")} UTC)`,
+      ),
+      pf(fromRun.out, "plan"),
+    );
+    const otherBatch = dry(
+      "--data",
+      tokens,
+      "--out",
+      out,
+      "--batch",
+      "4",
+      "--rate-from",
+      manifestPath(rated),
+    );
+    check(
+      "a run of another batch is never used, and the plan says why",
+      otherBatch.code === 0 && pf(otherBatch.out, "plan").endsWith(
+        "; no ETA: none of the 1 run in --rate-from matched: 1 had another shape or flags " +
+          "(the newest: --batch 2, this run 4)",
+      ),
+      pf(otherBatch.out, "plan"),
+    );
+    const foreign = path.join(dir, "foreign.run.json");
+    if (ratedManifest) {
+      const e = ratedManifest.runs[0];
+      fs.writeFileSync(
+        foreign,
+        JSON.stringify({
+          ...ratedManifest,
+          runs: [{
+            ...e,
+            machine: { ...e.machine, adapter: { ...e.machine.adapter!, description: "Other GPU" } },
+          }],
+        }),
+      );
+    }
+    const fromForeign = dry(
+      "--data",
+      tokens,
+      "--out",
+      out,
+      "--rate-from",
+      foreign,
+      "--bench-report",
+      report,
+    );
+    check(
+      "a run on another adapter is never used: the bench row gives the ETA, and the plan says why",
+      fromForeign.code === 0 &&
+        pf(fromForeign.out, "plan").includes("(estimate, at the bench report's ") &&
+        pf(fromForeign.out, "plan").endsWith(
+          "; none of the 1 run in --rate-from matched: 1 ran on another adapter " +
+            "(the newest on Other GPU)",
+        ),
+      pf(fromForeign.out, "plan"),
+    );
+    const missing = dry(
+      "--data",
+      tokens,
+      "--out",
+      out,
+      "--rate-from",
+      path.join(dir, "missing.run.json"),
+    );
+    check(
+      "a --rate-from file that cannot be read fails its check, exit 1",
+      missing.code === 1 &&
+        pf(missing.out, "rate-from").startsWith("preflight rate-from: FAIL cannot use ") &&
+        pf(missing.out, "plan") !== "",
+      pf(missing.out, "rate-from"),
     );
   }
 } finally {
