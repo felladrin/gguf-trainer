@@ -13,6 +13,7 @@ import { CURRICULUM_SPECIALS } from "../src/data/chat.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
 import { STOP_FILE_ENV } from "../src/train/progress.ts";
+import { answerTurns } from "../src/commands/generate.ts";
 
 let failures = 0;
 function check(name: string, condition: boolean, detail = ""): void {
@@ -106,6 +107,60 @@ try {
     );
   }
 
+  // A folder an earlier session answered in: refused before the model loads.
+  const used = path.join(dir, "used");
+  fs.mkdirSync(used);
+  fs.writeFileSync(path.join(used, "answerer.json"), "{}");
+  const usedRun = oneShot([
+    "--model",
+    path.join(root, "package.json"),
+    "--chat",
+    "--session",
+    used,
+  ]);
+  check(
+    "a --session folder with answerer.json: exit 1, it names the folder and asks for a new one",
+    usedRun.code === 1 &&
+      usedRun.err.includes(`--session ${used} was used by an earlier session`) &&
+      usedRun.err.includes("give a new folder"),
+    `${usedRun.code} ${usedRun.err.trim()}`,
+  );
+
+  console.log("\n=== the turn and the stop file, in the order the app writes them ===");
+  // The app writes a turn, then the stop file, never a turn after it. Here both land
+  // right after the session found no turn-2.json: that turn is still answered.
+  const order = path.join(dir, "order");
+  fs.mkdirSync(order);
+  const orderStop = path.join(order, "stop");
+  const userTurn = { messages: [{ role: "user", content: "hi" }] };
+  writeTurn(order, 1, userTurn);
+  const turn2Path = path.join(order, "turn-2.json");
+  let landed = false;
+  const exists = (p: string) => {
+    const found = fs.existsSync(p);
+    if (p === turn2Path && !found && !landed) {
+      landed = true;
+      writeTurn(order, 2, userTurn);
+      fs.writeFileSync(orderStop, "stop");
+    }
+    return found;
+  };
+  const printed: string[] = [];
+  const log = console.log;
+  process.env[STOP_FILE_ENV] = orderStop;
+  console.log = (line: string) => printed.push(line);
+  try {
+    await answerTurns(order, 5, 4, async () => "a reply", exists);
+  } finally {
+    console.log = log;
+    delete process.env[STOP_FILE_ENV];
+  }
+  check(
+    "a turn written just before the stop file is answered before the session ends",
+    landed && printed.length === 2 && JSON.parse(printed[1]).turn === 2,
+    printed.join(" "),
+  );
+
   console.log("\n=== two turns through one session ===");
   const text = "the quick brown fox jumps over the lazy dog. ".repeat(200);
   const tok = new BPETokenizer();
@@ -188,6 +243,18 @@ try {
       code === 0 && s.lines.length === 5 && JSON.parse(s.lines[4]).reply === r1.reply &&
         err.includes(`${stopFile} exists: the session ends`),
       `exit ${code}, ${s.lines.length} lines; ${err.trim().split("\n").at(-1)}`,
+    );
+
+    // Run again on a session's run would start a session in the same folder: it must
+    // not answer the old turn files again.
+    const again = startSession(model, session, ["--idle-seconds", "2"]);
+    const againCode = await again.proc.exited;
+    const againErr = await again.stderr;
+    check(
+      "a second session in a folder the first one answered in: exit 1, no reply",
+      againCode === 1 && again.lines.length === 0 &&
+        againErr.includes("was used by an earlier session"),
+      `exit ${againCode}, ${again.lines.length} lines; ${againErr.trim().split("\n").at(-1)}`,
     );
 
     // Cancel in the app sends SIGINT to a job with nothing to save: the

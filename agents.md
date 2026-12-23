@@ -461,7 +461,9 @@ write `DIR/turn-1.json`, then `turn-2.json` and so on, each the whole conversati
 rename). Each answer is one stdout line, `{"turn": N, "reply": "..."}`, the same text a one-shot
 `--completion-only` run gives for that conversation, or `{"turn": N, "error": "..."}` for a file that
 is not one. It ends with exit 0 after `--idle-seconds` without a turn, or when the
-`GGUF_TRAINER_STOP_FILE` file exists, once the turns already written are answered.
+`GGUF_TRAINER_STOP_FILE` file exists, once the turns already written are answered. It writes
+`DIR/answerer.json` when it starts, and refuses a folder that has one (exit 1): a second session
+there would answer the old turn files again and never read a new `turn-1.json`.
 
 ### Publish
 
@@ -546,7 +548,9 @@ Its Chat page keeps the conversation per model and sends the full turn list to o
 `turn-<n>.json` file in its run folder, so a long conversation does not exceed argv limits. The
 session ends after `--idle-seconds` without a turn (300 by default), when the page closes, and when
 another GPU job is queued: the app creates its stop file, and it answers the turns already written
-before it exits 0. Cancel stops it like any job. A session's end never notifies.
+before it exits 0. Cancel stops it like any job. A session's end never notifies. Its run page
+offers "Chat with this model" in place of Run again and Edit and run: a session started from there
+would have no page to send it turns.
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
 

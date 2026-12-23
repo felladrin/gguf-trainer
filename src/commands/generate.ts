@@ -7,7 +7,7 @@
 // 60-token smoke test, useless for serving. Real generation is llama.cpp's job,
 // on an exported GGUF.
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Template } from "@huggingface/jinja";
 import { loadModelFromGGUFFile } from "../export/load-gguf.ts";
@@ -127,17 +127,48 @@ export function parseTurn(
 const SESSION_POLL_MS = 50;
 
 /**
+ * Written into a session's folder when the session starts. A new session in a folder
+ * that has one would answer the old turn files again and never read a new turn-1.json,
+ * so it is refused. The turn files cannot tell it: the app writes turn-1.json before
+ * the session starts.
+ */
+const ANSWERER = "answerer.json";
+
+function usedFolderError(dir: string): UsageError {
+  return new UsageError(
+    `--session ${dir} was used by an earlier session (${ANSWERER} is there), so its turn ` +
+      "files are answered already: give a new folder",
+  );
+}
+
+/** Mark `dir` as this session's, or refuse it when an earlier session marked it. */
+function claimFolder(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  try {
+    writeFileSync(
+      join(dir, ANSWERER),
+      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + "\n",
+      { flag: "wx" },
+    );
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") throw usedFolderError(dir);
+    throw e;
+  }
+}
+
+/**
  * Answer `turn-1.json`, `turn-2.json`, ... in `dir` as they appear, one JSON
  * line on stdout each, with the model loaded once. A turn file that is not a
  * conversation gets an `error` line, and the session goes on. The session ends
  * (exit 0) after `idleSeconds` without a new turn, or once the stop file
  * exists and every turn already written is answered.
  */
-async function answerTurns(
+export async function answerTurns(
   dir: string,
   idleSeconds: number,
   maxNew: number,
   answer: (messages: ChatMessage[], maxNew: number) => Promise<string>,
+  exists: (path: string) => boolean = existsSync,
 ) {
   const stopFile = process.env[STOP_FILE_ENV] || undefined;
   console.error(
@@ -148,7 +179,10 @@ async function answerTurns(
   for (let n = 1;;) {
     const name = `turn-${n}.json`;
     const path = join(dir, name);
-    if (existsSync(path)) {
+    // The stop file first: the app writes it after its last turn, never before, so a
+    // turn written before the stop file was seen is found by the look that follows.
+    const stopped = stopFile !== undefined && exists(stopFile);
+    if (exists(path)) {
       let line: { turn: number; reply: string } | { turn: number; error: string };
       try {
         const turn = parseTurn(readFileSync(path, "utf8"), name);
@@ -162,7 +196,7 @@ async function answerTurns(
       last = Date.now();
       continue;
     }
-    if (stopFile && existsSync(stopFile)) {
+    if (stopped) {
       console.error(`generate: ${stopFile} exists: the session ends`);
       return;
     }
@@ -283,6 +317,8 @@ async function run(v: Values) {
         "--completion-only does not apply to --session, which prints only replies",
       );
     }
+    // Before the model loads; claimFolder refuses it again when the session starts.
+    if (existsSync(join(session, ANSWERER))) throw usedFolderError(session);
   } else if (!chat) {
     if (messagesArg !== undefined) throw new UsageError("--messages only applies with --chat");
     if (templatePath !== undefined) throw new UsageError("--template only applies with --chat");
@@ -353,7 +389,7 @@ async function run(v: Values) {
       );
     }
     if (session !== undefined) {
-      mkdirSync(session, { recursive: true });
+      claimFolder(session);
       // Each turn exactly as a one-shot `generate --chat --completion-only`
       // would answer that conversation: the same render, the same stop, the
       // same sampler and seed.
@@ -402,7 +438,9 @@ file whole (a temp file, then a rename). Each answer is one JSON line on stdout,
 {"turn": N, "reply": "..."}, the same text a one-shot --completion-only run gives for that
 conversation, or {"turn": N, "error": "..."} for a file that is not one. The session ends with
 exit 0 after --idle-seconds without a new turn, or when the GGUF_TRAINER_STOP_FILE file exists
-and the turns already written are answered. The desktop app's Chat page runs one per model.`,
+and the turns already written are answered. A session writes DIR/answerer.json when it starts,
+and a folder that has one is refused: give each session a new folder. The desktop app's Chat page
+runs one per model.`,
   examples: [
     'generate --model model.gguf --prompt "Once upon a time, there was a little"',
     'generate --model model.gguf --prompt "The capital of France is" --max-tokens 40',
