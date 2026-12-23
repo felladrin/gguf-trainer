@@ -31,9 +31,10 @@ function commandList(): string {
     `Usage: ${BIN} <command> [--flags]`,
     "",
   ];
+  const width = Math.max(...COMMANDS.map((c) => c.name.length)) + 2;
   for (const [group, cmds] of groups) {
     lines.push(`${group}:`);
-    for (const c of cmds) lines.push(`  ${c.name.padEnd(14)}${c.summary}`);
+    for (const c of cmds) lines.push(`  ${c.name.padEnd(width)}${c.summary}`);
     lines.push("");
   }
   lines.push(
