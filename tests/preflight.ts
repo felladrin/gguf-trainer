@@ -218,6 +218,8 @@ const entry = (o: {
   tps?: number;
   ended?: string;
   noRate?: boolean;
+  seconds?: number;
+  toStep?: number;
 } = {}): RunEntry => ({
   command: "pretrain",
   argv: [],
@@ -233,8 +235,8 @@ const entry = (o: {
     rate: {
       tokensPerSecond: o.tps ?? 100,
       fromStep: 0,
-      toStep: 50,
-      seconds: 10,
+      toStep: o.toStep ?? 50,
+      seconds: o.seconds ?? 10,
       ended: o.ended ?? "2026-12-20T10:00:00.000Z",
       key: { ...rkey, ...o.differ },
     },
@@ -323,6 +325,46 @@ check(
   "a boolean flag reads on or off",
   flagged.kind === "none" && flagged.why.endsWith("(the newest: --recompute on, this run off)"),
   JSON.stringify(flagged),
+);
+// A run's first step compiles the shaders: a newer, short measurement does not win.
+const shortNew = (toStep: number, ended: string, tps: number) =>
+  entry({ tps, toStep, seconds: 0.4, ended });
+const longer = findRunRate(
+  [mf(
+    "a",
+    entry({ tps: 6400, ended: "2026-12-01T09:00:00.000Z" }),
+    shortNew(1, "2026-12-21T09:00:00.000Z", 128),
+  )],
+  gpuA,
+  rkey,
+);
+check(
+  "an older match measured for 10 s wins over a newer 1-step one",
+  longer.kind === "match" && longer.rate.tokensPerSecond === 6400,
+  JSON.stringify(longer),
+);
+const allShort = findRunRate(
+  [mf(
+    "b",
+    shortNew(50, "2026-12-01T09:00:00.000Z", 6400),
+    shortNew(1, "2026-12-21T09:00:00.000Z", 128),
+    shortNew(50, "2026-12-11T09:00:00.000Z", 6000),
+  )],
+  gpuA,
+  rkey,
+);
+check(
+  "with only short matches, the one over the most steps wins, the newest on a tie",
+  allShort.kind === "match" && allShort.rate.tokensPerSecond === 6000,
+  JSON.stringify(allShort),
+);
+check(
+  "one step reads as one step",
+  planEta(128, {
+    run: { kind: "match", manifest: "m", rate: { ...entry().rate!, toStep: 1 } },
+    row: null,
+    benchReport: false,
+  }).includes("measured over 1 step by"),
 );
 check(
   "with no --rate-from file read, the reason says so instead of an empty one",

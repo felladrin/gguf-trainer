@@ -907,6 +907,45 @@ try {
         JSON.stringify(held.rate)
       }; resume exit ${resumed.code}): ${(resumed.err || resumed.out).slice(-300)}`,
     );
+
+    // A resumed run's rate covers the steps it trained, from the first step it logs
+    // (whichever step a resume starts at) up to --steps; counted from 0 it would read
+    // too fast by steps / (steps - N). The hold stops the run at the checkpoint of
+    // step 5 (under 30 steps every step checkpoints).
+    const midOut = join(outDir, "mid.gguf");
+    const mid = await stopRun(
+      midOut,
+      "20",
+      (out) => out.includes("test hold: waiting for a stop request at the checkpoint of step 5"),
+      { GGUF_TRAINER_TEST_HOLD_CKPT: "5" },
+    );
+    const again = await cli(
+      [
+        ...tiny.map((a) => (a === join(outDir, "p.gguf") ? midOut : a)),
+        "--steps",
+        "20",
+        "--resume",
+        midOut,
+        "--start-step",
+        String(mid.savedAt),
+      ],
+      work,
+    );
+    const firstLogged = again.out.split("\n").map(parseStepLine).find((l) => l !== null)?.step;
+    const midRuns = existsSync(manifestPath(midOut))
+      ? readJSON<RunManifest>(manifestPath(midOut)).runs
+      : [];
+    const resumedRate = midRuns.at(-1)?.rate;
+    ok(
+      mid.code === 2 && mid.savedAt > 0 && again.code === 0 && midRuns.length === 2 &&
+        firstLogged !== undefined && firstLogged >= mid.savedAt &&
+        resumedRate?.fromStep === firstLogged && resumedRate.toStep === 20,
+      `a resumed run's rate starts at the first step it logs (stopped at ${mid.savedAt}, ` +
+        `resume exit ${again.code}, first step line ${firstLogged}): ${
+          JSON.stringify(resumedRate)
+        } ` +
+        `${(again.err || mid.err).slice(-200)}`,
+    );
   }
 
   console.log("run-manifest: all assertions passed");
