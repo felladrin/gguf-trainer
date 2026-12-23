@@ -13,10 +13,13 @@ import {
   resolveArgvPaths,
 } from "../app/src/shared/argv.ts";
 import {
+  endNotice,
   type JobState,
   jobsToStart,
   newJob,
+  NOTIFY_AFTER_MS,
   reduceJob,
+  shouldNotify,
   stepsAtRisk,
 } from "../app/src/shared/jobs.ts";
 import type { CliCommand, CliFlag } from "../app/src/shared/schema.ts";
@@ -284,6 +287,97 @@ console.log("\n=== the queue ===");
   check(
     "two idle GPU jobs never start together",
     same(jobsToStart([job("x", true, 2), job("y", true, 1)]), ["y"]),
+  );
+}
+
+console.log("\n=== when a run's end shows a notification ===");
+{
+  const ran = (status: JobState["status"], ms: number, startedAt: number | null = 1000) => ({
+    status,
+    startedAt,
+    endedAt: startedAt === null ? 5000 : startedAt + ms,
+  });
+  check(
+    "a running job that ends after a minute notifies, whatever the outcome",
+    (["succeeded", "failed", "cancelled", "ended"] as const).every((to) =>
+      shouldNotify("running", ran(to, NOTIFY_AFTER_MS), false)
+    ),
+  );
+  check(
+    "one that ran a moment less than a minute does not",
+    !shouldNotify("running", ran("succeeded", NOTIFY_AFTER_MS - 1), false),
+  );
+  check(
+    "a queued job that is cancelled never ran, so it does not",
+    !shouldNotify("queued", ran("cancelled", 0, null), false),
+  );
+  check(
+    "only an end that leaves running counts, whatever the times say",
+    !shouldNotify("queued", ran("failed", NOTIFY_AFTER_MS), false),
+  );
+  check(
+    "a job that starts, or is still running, does not",
+    !shouldNotify("queued", { status: "running", startedAt: 1, endedAt: null }, false) &&
+      !shouldNotify(
+        "running",
+        { status: "running", startedAt: 1, endedAt: NOTIFY_AFTER_MS * 9 },
+        false,
+      ),
+  );
+  check(
+    "nothing notifies during the self-test",
+    !shouldNotify("running", ran("failed", 30 * NOTIFY_AFTER_MS), true),
+  );
+
+  const ended = (
+    status: JobState["status"],
+    argv: string[],
+    rest: Partial<JobState> = {},
+  ): JobState => ({
+    ...newJob({ id: "n", command: "pretrain", argv, gpu: true, cwd: "/", paths: [], queuedAt: 1 }),
+    status,
+    ...rest,
+  });
+  const out = ["--data", "d.tokens", "--out", "/runs/x/tiny.gguf"];
+  const log = ["step 1", "error: first problem", "  at somewhere", "error: last problem", "bye"];
+  check(
+    "the title names the command and the outcome, the body the --out file name",
+    same(endNotice(ended("succeeded", out), null, log), {
+      title: "pretrain succeeded",
+      body: "tiny.gguf",
+    }) &&
+      endNotice(ended("cancelled", ["--out", "C:\\runs\\win.gguf"]), null, []).body ===
+        "win.gguf",
+  );
+  check(
+    "a command without --out gets the title alone",
+    same(endNotice(ended("succeeded", ["--model", "m.gguf"]), null, []), {
+      title: "pretrain succeeded",
+      body: "",
+    }),
+  );
+  check(
+    "a failure shows the failure-table meaning, without its backticks",
+    endNotice(ended("failed", out), "the `--mask` file is stale", log).body ===
+      "tiny.gguf\nthe --mask file is stale",
+  );
+  check(
+    "without a matching row it shows the last error line",
+    endNotice(ended("failed", out), null, log).body === "tiny.gguf\nerror: last problem",
+  );
+  check(
+    "without an error line, the note (a spawn failure), then the exit code",
+    endNotice(ended("failed", out, { note: "spawn refused" }), null, ["bye"]).body ===
+        "tiny.gguf\nspawn refused" &&
+      endNotice(ended("failed", out, { exitCode: 2 }), null, []).body ===
+        "tiny.gguf\nIt exited with code 2.",
+  );
+  const adopted = endNotice(ended("ended", out), null, log);
+  check(
+    "a run adopted from an earlier session says its outcome is unknown, with its last error",
+    adopted.title === "pretrain ended" && /outcome is unknown/.test(adopted.body) &&
+      adopted.body.endsWith("\nerror: last problem"),
+    JSON.stringify(adopted),
   );
 }
 
