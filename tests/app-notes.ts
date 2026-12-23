@@ -8,6 +8,7 @@
 // Run:  bun --no-install tests/app-notes.ts
 import { mock } from "bun:test";
 import {
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -78,13 +79,55 @@ check(
   why !== null && refused(() => lstatSync(path.join(outside, "gone.md"))) !== null,
   why ?? "accepted",
 );
+// A write follows a link it opens, so a leftover temp file that links out must be replaced,
+// never written through: a symlink, or a hard link to a file outside.
 mkdirSync(path.join(ws, "tmplink"));
 symlinkSync(path.join(outside, "tmp-target"), path.join(ws, "tmplink", "notes.md.tmp"));
 why = refused(() => writeNotes(ws, "tmplink", "x"));
 check(
-  "a notes.md.tmp left as a link is refused, since the write would follow it",
-  why !== null && refused(() => lstatSync(path.join(outside, "tmp-target"))) !== null,
+  "a notes.md.tmp left as a symlink is replaced, and nothing appears where it led",
+  why === null && refused(() => lstatSync(path.join(outside, "tmp-target"))) !== null &&
+    readFileSync(path.join(ws, "tmplink", "notes.md"), "utf8") === "x",
+  why ?? "",
+);
+writeFileSync(path.join(outside, "secret.txt"), "outside");
+mkdirSync(path.join(ws, "hardlink"));
+linkSync(path.join(outside, "secret.txt"), path.join(ws, "hardlink", "notes.md.tmp"));
+why = refused(() => writeNotes(ws, "hardlink", "x"));
+check(
+  "a notes.md.tmp left as a hard link to a file outside is replaced, and that file is unchanged",
+  why === null && readFileSync(path.join(outside, "secret.txt"), "utf8") === "outside" &&
+    readFileSync(path.join(ws, "hardlink", "notes.md"), "utf8") === "x",
+  why ?? "",
+);
+// A folder beside the workspace whose name starts with the workspace's: outside all the same.
+const sibling = `${ws}2`;
+mkdirSync(sibling);
+writeFileSync(path.join(sibling, "keep.md"), "the sibling's");
+mkdirSync(path.join(ws, "next-door"));
+symlinkSync(path.join(sibling, "keep.md"), path.join(ws, "next-door", "notes.md"));
+why = refused(() => writeNotes(ws, "next-door", "x"));
+check(
+  "a notes.md that links into a sibling folder named like the workspace is refused",
+  why !== null && readFileSync(path.join(sibling, "keep.md"), "utf8") === "the sibling's",
   why ?? "accepted",
+);
+symlinkSync(tmp, path.join(ws, "up"));
+why = refused(() => writeNotes(ws, "up", "x"));
+check(
+  "a project folder that links to the workspace's own parent is refused",
+  why !== null && refused(() => lstatSync(path.join(tmp, "notes.md"))) !== null,
+  why ?? "accepted",
+);
+// A workspace at a filesystem root (a drive such as D:\ on Windows): its real path already ends
+// in the separator. The project here is the first folder under the temp folder's root.
+const fsRoot = path.parse(tmp).root;
+const firstFolder = tmp.slice(fsRoot.length).split(path.sep)[0];
+why = refused(() => notesPath(fsRoot, firstFolder));
+check(
+  `a workspace at a filesystem root (${fsRoot}) accepts a project that exists (${firstFolder})`,
+  why === null,
+  why ?? "",
 );
 
 console.log("=== read and write ===");

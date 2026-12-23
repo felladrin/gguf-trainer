@@ -10,9 +10,10 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 /** The names the guides give project folders (projectName in views/recipe.ts): one plain segment. */
 const PROJECT = /^\w[\w.-]*$/;
@@ -35,7 +36,7 @@ export function notesPath(workspace: string, project: string): string {
   if (!PROJECT.test(project)) throw new Error(`"${project}" is not a project folder name`);
   const path = join(workspace, project, "notes.md");
   if (!existsSync(workspace)) return path;
-  const root = realpathSync(workspace) + sep;
+  const base = realpathSync(workspace);
   for (const p of [join(workspace, project), path]) {
     if (!lstatOrNull(p)) continue;
     let real: string;
@@ -44,7 +45,10 @@ export function notesPath(workspace: string, project: string): string {
     } catch {
       throw new Error(`${p} is a link to something that does not exist`);
     }
-    if (!real.startsWith(root)) {
+    // relative, not a prefix: a sibling "workspace2" shares the prefix, and a root
+    // workspace ("/", "D:\\") already ends in the separator.
+    const rel = relative(base, real);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
       throw new Error(`${p} leads outside the workspace folder, to ${real}`);
     }
   }
@@ -67,8 +71,10 @@ export function writeNotes(workspace: string, project: string, text: string) {
   mkdirSync(dirname(path), { recursive: true });
   const target = existsSync(path) ? realpathSync(path) : path;
   const tmp = `${target}.tmp`;
-  // writeFileSync follows a link, so a leftover notes.md.tmp link could lead it anywhere.
-  if (lstatOrNull(tmp)?.isSymbolicLink()) throw new Error(`${tmp} is a link; remove it to save`);
-  writeFileSync(tmp, text);
+  // A write opens what is there and follows it, so a leftover notes.md.tmp that is a
+  // symlink or a hard link would carry the text out of the workspace. Remove it (that
+  // removes a link, never its target), then create the file anew or fail.
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, text, { flag: "wx" });
   renameSync(tmp, target);
 }
