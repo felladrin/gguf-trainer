@@ -22,6 +22,9 @@ import {
   optimizerSidecarPath,
   parseRunLine,
   resumeArgv,
+  RUN_SECTION_LABELS,
+  type RunSection,
+  runSections,
   type RunShape,
   stepStats,
   timeAnchors,
@@ -80,14 +83,44 @@ function stat(label: string, value: string) {
   );
 }
 
-export function renderRun(id: string, main: HTMLElement): () => void {
+export function renderRun(id: string, main: HTMLElement, section?: RunSection): () => void {
   const head = el("div");
   const actions = el("div", { className: "actions-row wrap" });
-  const chartBox = el("section", { className: "section" });
-  const ckptBox = el("section", { className: "section" });
-  const batteryBox = el("section", { className: "section" });
+  const chartBox = el("section", { className: "section run-section", id: "run-loss" });
+  const ckptBox = el("section", { className: "section run-section", id: "run-checkpoints" });
+  const batteryBox = el("section", { className: "section run-section", id: "run-battery" });
   const log = el("div", { className: "log mono", role: "log" });
   const failureBox = el("div");
+  const boxes: Record<RunSection, HTMLElement> = {
+    overview: el("section", { className: "run-section", id: "run-overview" }, head, actions),
+    loss: chartBox,
+    checkpoints: ckptBox,
+    battery: batteryBox,
+    log: el(
+      "section",
+      { className: "section run-section", id: "run-log" },
+      el("h2", { textContent: "Log" }),
+      failureBox,
+      log,
+    ),
+  };
+  // Anchors, not tabs: the chart and the log both update while a run goes, and
+  // every section stays on the page; the bar only scrolls to one.
+  const bar = el("nav", { className: "section-bar", ariaLabel: "Sections of this run" });
+  const has = { loss: false, checkpoints: false, battery: false };
+  const jump = (s: RunSection, behavior: ScrollBehavior) =>
+    boxes[s].scrollIntoView({ behavior, block: "start" });
+  const renderBar = () =>
+    bar.replaceChildren(
+      ...runSections(has).map((s) =>
+        button(RUN_SECTION_LABELS[s], () => jump(s, "smooth"), "button small")
+      ),
+    );
+  const mark = (k: keyof typeof has, v: boolean) => {
+    if (has[k] === v) return;
+    has[k] = v;
+    renderBar();
+  };
   const logState = { total: 0, loading: true };
   let chart: LossChart | null = null;
   /** The CLI's Run line, for the chart's units and phase markers: from the whole log, or live. */
@@ -102,17 +135,18 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     el(
       "div",
       { className: "page" },
-      head,
-      actions,
+      bar,
+      boxes.overview,
       chartBox,
       ckptBox,
       batteryBox,
-      el("section", { className: "section" }, el("h2", { textContent: "Log" }), failureBox, log),
+      boxes.log,
     ),
   );
 
   const r0 = state.runs.get(id);
   if (!r0) {
+    bar.hidden = true;
     head.append(
       el("p", { className: "empty", textContent: "This run is not in the list any more." }),
     );
@@ -411,6 +445,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       const report = parseBatteryReport(
         lines.filter((l: LogLine) => l.stream === "out").map((l: LogLine) => l.text).join("\n"),
       );
+      mark("battery", true);
       batteryBox.replaceChildren(
         el("h2", { textContent: "Side by side" }),
         el("p", { className: "note", textContent: batteryDecoding(report) }),
@@ -441,6 +476,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
         ),
       );
     } catch (e) {
+      mark("battery", false);
       batteryBox.replaceChildren(
         note(`The battery output could not be read: ${(e as Error).message}`, "error"),
       );
@@ -449,6 +485,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
 
   const renderCheckpoints = () => {
     if (!TRAINS.has(r0.command)) return;
+    mark("checkpoints", checkpoints.length > 0);
     const prune = checkpointPrune(checkpoints, runOut);
     const ended = current.status !== "queued" && current.status !== "running";
     const rows = checkpoints.map((c) =>
@@ -550,12 +587,15 @@ export function renderRun(id: string, main: HTMLElement): () => void {
   };
 
   renderHead(r0);
-  void renderBattery(r0);
-  void renderFailure(r0);
+  renderBar();
+  /** What the page loads when it opens; a link's section is scrolled to once they are in. */
+  const loads: Promise<unknown>[] = [renderBattery(r0), renderFailure(r0)];
   if (TRAINS.has(r0.command)) {
     chart = new LossChart();
     chartBox.append(el("h2", { textContent: "Loss" }), chart.element);
-    void rpc.request.getRunSeries({ id }).then((s) => {
+    if (r0.lastStep) mark("loss", true);
+    const seriesLoaded = rpc.request.getRunSeries({ id }).then((s) => {
+      if (s.series.steps.length > 0) mark("loss", true);
       checkpoints = s.checkpoints;
       runShape ??= s.run;
       chart!.setRun(runShape, timeAnchors(state.runs.get(id) ?? r0));
@@ -572,6 +612,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       early = null;
       renderCheckpoints();
     });
+    loads.push(seriesLoaded);
   }
 
   const stop = listen({
@@ -600,6 +641,7 @@ export function renderRun(id: string, main: HTMLElement): () => void {
       appendLog(fresh);
       for (const l of fresh) {
         const s = parseStepLine(l.text);
+        if (s && chart) mark("loss", true);
         const c = parseCkptLine(l.text);
         const e = parseEvalLine(l.text);
         if (early && s) early.push({ step: s.step, loss: s.loss, ckpt: false });
@@ -616,14 +658,24 @@ export function renderRun(id: string, main: HTMLElement): () => void {
     },
   });
 
-  void rpc.request.getRunLog({ id, tail: LOG_LINES }).then(({ lines, total }) => {
+  const logLoaded = rpc.request.getRunLog({ id, tail: LOG_LINES }).then(({ lines, total }) => {
     appendLog(lines);
     logState.total = total;
     logState.loading = false;
     log.scrollTop = log.scrollHeight;
   });
+  loads.push(logLoaded);
+
+  let open = true;
+  // A section the run does not have leaves the page at the top, as with none.
+  if (section) {
+    void Promise.allSettled(loads).then(() => {
+      if (open && runSections(has).includes(section)) jump(section, "auto");
+    });
+  }
 
   return () => {
+    open = false;
     stop();
     chart?.dispose();
   };

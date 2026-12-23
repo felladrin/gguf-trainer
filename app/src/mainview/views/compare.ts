@@ -71,10 +71,10 @@ export function renderCompare(main: HTMLElement) {
                 const s = r.cells[set.key];
                 if (!s) return el("td", { textContent: "–" });
                 const best = set.scored > 1 && s.value === set.best;
-                // The value opens the run that recorded it: its argv and its log.
+                // The value opens the run that recorded it, at the log that printed it.
                 const b = button(
                   `${format(s, s.value)}${best ? " (best)" : ""}`,
-                  () => go({ kind: "run", id: s.jobId }),
+                  () => go({ kind: "run", id: s.jobId, section: "log" }),
                   `link${best ? " best" : ""}`,
                 );
                 b.title = `${r.model}, scored ${when(s.at)}`;
@@ -154,7 +154,7 @@ export function renderCompare(main: HTMLElement) {
                 {},
                 button(
                   `${s.command}, ${when(s.at)}`,
-                  () => go({ kind: "run", id: s.jobId }),
+                  () => go({ kind: "run", id: s.jobId, section: "log" }),
                   "link",
                 ),
                 el("span", { className: "note", textContent: `  ${s.reason}` }),
