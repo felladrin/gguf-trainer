@@ -6,15 +6,19 @@
 //
 //   - web  (~58%)  allenai/c4 (en): Colossal Cleaned Common Crawl
 //   - text (~18%)  HuggingFaceTB/cosmopedia-100k: synthetic Phi-style textbooks
-//   - code (~14%)  bigcode/stack-dedup-python-fns: transfers to general reasoning
+//   - code (~14%)  code-search-net/code_search_net (python): transfers to general reasoning
 //   - math (~10%)  open-web-math/open-web-math: math-dense web
 //
-// The code share is Python alone: the documented Python functions of The Stack v1
-// (dedup), which holds only permissively licensed files. The ungated multi-language
-// code sets checked for it (the-stack-smol-xl, olmo-mix-1124's starcoder, Common
-// Pile's stackv2) are converted to Parquet only in part and sorted by language,
-// and this reader takes shards in order, so a share of one of them would be the
-// first language or two (Ada, Assembly, C).
+// The code share is Python alone: CodeSearchNet's Python functions, collected from
+// GitHub for its 2019 paper. Its card says it removed every repository with no
+// license or one that does not permit redistribution, so copyleft code can be in
+// it. Each row names its repository, path and URL, but not its license. The
+// ungated multi-language code sets checked for it (the-stack-smol-xl, olmo-mix-1124's
+// starcoder, Common Pile's stackv2) are converted to Parquet only in part and sorted
+// by language, and this reader takes shards in order, so a share of one of them
+// would be the first language or two (Ada, Assembly, C). Copies of The Stack with
+// no repository per row are not used either: The Stack's terms ask users to follow
+// each file's license and to take in opt-out removals, which needs the provenance.
 //
 // Rationale for a web-dominant blend with code+math+synthetic supplements:
 // OLMo 2 / Dolma, Qwen2.5, Phi ("Textbooks Are All You Need"), and the WSD-decay
@@ -130,10 +134,10 @@ export const BLEND: Source[] = [
     weight: 0.18,
   },
   {
-    id: "bigcode/stack-dedup-python-fns",
-    config: "default",
+    id: "code-search-net/code_search_net",
+    config: "python",
     split: "train",
-    field: "content",
+    field: "whole_func_string",
     weight: 0.14,
   },
   {
@@ -147,21 +151,21 @@ export const BLEND: Source[] = [
 
 // Small sources for the `smoke` self-test: exercises the full
 // fetch -> parse -> extract -> shuffle -> stream-write -> verify path cheaply.
-// The first is one 12 MB shard; the second is the blend's own code source, read
-// by range a row batch at a time, so the self-test also checks that it answers.
+// Two configs of the blend's own code source, read by range a row batch at a
+// time, so the self-test also checks that it answers.
 export const SMOKE: Source[] = [
   {
-    id: "bigcode/python-stack-v1-functions-filtered-sc2-subset",
-    config: "default",
+    id: "code-search-net/code_search_net",
+    config: "python",
     split: "train",
-    field: "content",
+    field: "whole_func_string",
     weight: 0.5,
   },
   {
-    id: "bigcode/stack-dedup-python-fns",
-    config: "default",
+    id: "code-search-net/code_search_net",
+    config: "go",
     split: "train",
-    field: "content",
+    field: "whole_func_string",
     weight: 0.5,
   },
 ];
