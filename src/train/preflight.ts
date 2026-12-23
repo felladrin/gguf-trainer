@@ -212,6 +212,13 @@ export function rateKey(
   };
 }
 
+/**
+ * A run's first step compiles the shaders, so a rate measured over a few seconds
+ * reads too slow (a 1-step run of a tiny shape: 128 tok/s, where 50 steps gave
+ * 6400). A match measured this long wins over a newer, shorter one.
+ */
+const MIN_RATE_SECONDS = 10;
+
 const KEY_NAMES: Record<keyof RateKey, string> = {
   arch: "--arch",
   hidden: "--hidden",
@@ -257,6 +264,7 @@ export function findRunRate(
     return { kind: "none", why: `${of}: no adapter opened to compare them with` };
   }
   // Newest first, so the first of each kind is the one the reason names.
+  const matches: { path: string; rate: RunRate }[] = [];
   const otherAdapter: string[] = [];
   const otherKey: string[] = [];
   for (const { path, entry } of rated) {
@@ -270,8 +278,18 @@ export function findRunRate(
     }
     const k = entry.rate!.key;
     const diff = (Object.keys(KEY_NAMES) as (keyof RateKey)[]).find((f) => k[f] !== key[f]);
-    if (diff === undefined) return { kind: "match", manifest: path, rate: entry.rate! };
+    if (diff === undefined) {
+      matches.push({ path, rate: entry.rate! });
+      continue;
+    }
     otherKey.push(`${KEY_NAMES[diff]} ${keyValue(k[diff])}, this run ${keyValue(key[diff])}`);
+  }
+  if (matches.length > 0) {
+    const steps = (r: RunRate) => r.toStep - r.fromStep;
+    // The newest long enough measurement, or else the one over the most steps.
+    const best = matches.find((m) => m.rate.seconds >= MIN_RATE_SECONDS) ??
+      matches.reduce((a, b) => (steps(b.rate) > steps(a.rate) ? b : a));
+    return { kind: "match", manifest: best.path, rate: best.rate };
   }
   const parts = [
     ...(runs.length > rated.length ? [`${runs.length - rated.length} recorded no rate`] : []),
@@ -297,7 +315,9 @@ export function planEta(
     const r = o.run.rate;
     const ended = `${r.ended.slice(0, 16).replace("T", " ")} UTC`;
     return `ETA ${formatDuration(tokens / r.tokensPerSecond)} (estimate, at ` +
-      `${r.tokensPerSecond.toFixed(0)} tok/s, measured over ${r.toStep - r.fromStep} steps by ` +
+      `${r.tokensPerSecond.toFixed(0)} tok/s, measured over ${r.toStep - r.fromStep} step${
+        r.toStep - r.fromStep === 1 ? "" : "s"
+      } by ` +
       `the run in ${o.run.manifest} that ended ${ended})`;
   }
   const why = o.run ? [o.run.why] : [];

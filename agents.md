@@ -582,7 +582,8 @@ shape match, the buffers of invariant 7 and the resident total against the adapt
 checkpoint pairs. It prints one `preflight <check>: PASS|WARN|FAIL|INFO` line each, with the fix
 on a FAIL, and the plan: tokens, epochs, and an ETA when a measured rate is given, labeled an
 estimate and naming its source. `--rate-from` takes run manifests, comma-separated: the newest
-finished run in them on the same adapter, with the same architecture, hidden size, layers, head
+finished run in them (measured for at least 10 s, since the first step compiles the shaders; else
+the one measured over the most steps) on the same adapter, with the same architecture, hidden size, layers, head
 dim, vocab, parameter count, `--batch`, `--seq-len`, `--loss-chunk`, `--reclaim`, `--recompute`,
 `--lora-rank` and `--grad-rank`, gives the rate, and the plan names its manifest and when it ended.
 Otherwise `--bench-report` gives the rate of its row for this shape, measured at batch 1, and the
