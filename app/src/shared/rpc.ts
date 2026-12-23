@@ -80,6 +80,10 @@ export type AppRPC = {
         params: { args: string[] };
         response: { code: number | null; stdout: string; stderr: string };
       };
+      /** A project's `<workspace>/<project>/notes.md`, "" when it has none yet. */
+      readNotes: { params: { project: string }; response: { text: string } };
+      /** Write a project's notes.md as given. Refuses a path outside the workspace. */
+      writeNotes: { params: { project: string; text: string }; response: { ok: boolean } };
       listRecipes: { params: {}; response: RecipeState[] };
       saveRecipe: { params: { state: RecipeState }; response: { ok: boolean } };
       deleteRecipe: { params: { id: string }; response: { ok: boolean } };

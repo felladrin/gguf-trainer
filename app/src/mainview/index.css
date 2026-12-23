@@ -269,6 +269,18 @@ details.advanced > summary {
   margin-top: var(--s4);
 }
 
+.notes-box {
+  width: 100%;
+  min-height: 120px;
+  padding: var(--s2) 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+
 /* The run page's section bar stays at the top of the scrolling main area. */
 .section-bar {
   position: sticky;
