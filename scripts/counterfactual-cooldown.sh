@@ -6,17 +6,20 @@
 # sampler, so resuming both at 1767 gives them an identical data stream and the
 # schedule is the only thing that differs:
 #
-#   A  --steps 2200  the real cooldown, lr scale 0.9836 -> 0.1000 across the segment
+#   A  --steps 2200  the real cooldown, lr scale 0.9816 -> 0.1000 across the segment
 #   B  --steps 2760  flat at 1.0, since its own cooldown would not begin until
 #                    step 2208, which is past where this stops
 #
-# --steps sets the schedule shape AND the segment length (steps - start-step), so
-# a flat arm can only be built by choosing a total whose cooldown falls past the
-# stop and then stopping early. There is no stop-at flag, hence the kill below.
+# --steps sets the schedule shape AND the segment length (steps - start-step - 1: a
+# resume trains on from the step after its checkpoint), so a flat arm can only be
+# built by choosing a total whose cooldown falls past the stop and then stopping
+# early. There is no stop-at flag, hence the kill below.
 #
-# Checkpoints fire on the step LOCAL to the segment, so both arms snapshot at the
-# same local steps and compare at matched global ones: 1817, 1867 ... 2167. Do not
-# wait on a global step that is not a multiple of the cadence; it never arrives.
+# Checkpoints fire on the global step, at multiples of --checkpoint-every, so both
+# arms snapshot where an uninterrupted run would: 1800, 1850 ... 2150. Do not wait on
+# a step that is not a multiple of the cadence; it never arrives. Before v3.0.0 they
+# fired on the step local to the segment, after a resume that trained step 1767
+# again, so the logs in docs/measurements have them at 1817, 1867 ... 2167.
 #
 # Both arms cold-start the optimizer, because no optstate was kept at 1767. That
 # is symmetric, so it does not bias A against B, but it does mean arm A is not a
@@ -24,7 +27,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-STOP_AT=2167 # local step 400, the last snapshot both arms share
+STOP_AT=2150 # the last snapshot both arms share: arm A's last step is 2199
 
 common=(
   --data data/lambrp-train.tokens --mask data/lambrp-train.mask
@@ -35,7 +38,7 @@ common=(
   --reclaim --keep-checkpoints --checkpoint-every 50
 )
 
-echo "=== arm A: cooldown, 433 steps to 2200 ==="
+echo "=== arm A: cooldown, 432 steps to 2200 ==="
 bun --no-install cli.ts finetune "${common[@]}" --steps 2200 \
   --out out/cf-cooldown.gguf --name LittleLamb-cf-cooldown >out/cf-cooldown.log 2>&1
 echo "arm A done"

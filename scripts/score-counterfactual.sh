@@ -12,7 +12,9 @@ cd "$(dirname "$0")/.."
 log=out/cf-holdout.log
 : >"$log"
 
-for step in 1817 1867 1917 1967 2017 2067 2117 2167; do
+# The steps both arms snapshot (scripts/counterfactual-cooldown.sh). Before v3.0.0
+# they were 1817, 1867 ... 2167, as in docs/measurements/lambrp-cooldown-counterfactual.log.
+for step in 1800 1850 1900 1950 2000 2050 2100 2150; do
   for arm in cooldown flat; do
     m="out/cf-$arm-step$step.gguf"
     [ -f "$m" ] || { echo "missing $m" >&2; continue; }
