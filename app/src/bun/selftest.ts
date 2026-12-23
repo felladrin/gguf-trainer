@@ -21,7 +21,11 @@ export interface Selftest {
   workspace: string;
   /** The small .txt the scratch guide trains on, written into the workspace. */
   corpus: string;
-  /** Three words: too few for one training window, so a guide's Train step fails on it. */
+  /**
+   * About 60 tokens, too few for one training window, so a guide's Train step fails on it
+   * when it runs. Its 240 bytes are more than a window, so a dry run that bounds an
+   * untokenized .txt by its bytes still passes it, and the guide leaves Run on.
+   */
   tinyCorpus: string;
 }
 
@@ -48,7 +52,7 @@ export function selftestSetup(results: string | undefined): Selftest | null {
     Array.from({ length: 60_000 }, () => words[Math.floor(next() * words.length)]).join(" "),
   );
   const tinyCorpus = join(workspace, "selftest-tiny.txt");
-  writeFileSync(tinyCorpus, "the cat sat");
+  writeFileSync(tinyCorpus, "the cat sat ".repeat(20));
   // Preset files a person could copy in from elsewhere, for Home to list as
   // unusable, each with its reason.
   const presets = join(userData, "presets");
@@ -276,6 +280,28 @@ async function driver(cfg: DriverConfig): Promise<void> {
       await click("Continue", () => buttonNamed("Continue", main()));
       await until("the train step", () => panelTitle() === "3. Train");
       const command = text(main().querySelector(".step-panel .command-line"));
+      // The dry run's checks show before Run is offered (#217). The self-test never
+      // measures the machine, so the plan has the CLI's own no-ETA line.
+      const planShown = () => text(main().querySelector(".step-panel .preflight .plan")) || null;
+      const failShown = () =>
+        text(main().querySelector(".step-panel .preflight .callout.error")) || null;
+      await until("the run's checks", planShown, 120_000);
+      // A shape that cannot run turns Run off and shows its fix; setting it back turns Run on.
+      const seqLen = await until(
+        "the seq-len field",
+        () => main().querySelector<HTMLInputElement>('.step-panel input[id^="f-seq-len-"]'),
+      );
+      fill(seqLen, "4194304");
+      const fail = await until("a FAIL with its fix", failShown, 120_000);
+      const runOff = buttonNamed("Run this step", main()) === undefined;
+      fill(seqLen, "128");
+      const plan = await until(
+        "the checks to pass again",
+        () => !failShown() && planShown(),
+        120_000,
+      );
+      const checks = [...main().querySelectorAll(".step-panel .preflight .checks li")]
+        .map((li) => text(li));
       await click("Run this step (train)", () => buttonNamed("Run this step", main()));
       await click("Open the run", () => buttonNamed("Open the run", main()));
       const { end, live } = await followRun("pretrain", 600_000);
@@ -285,8 +311,14 @@ async function driver(cfg: DriverConfig): Promise<void> {
       }, 10_000).catch(() => chartCounts());
       const rows = main().querySelectorAll(".section table tbody tr").length;
       return {
-        pass: end === "succeeded" && chart.points > 0 && chart.ckpts > 0 && rows > 0,
-        evidence: `command: ${command}; ended "${end}"; ${live} step line(s) seen live; ` +
+        pass: end === "succeeded" && chart.points > 0 && chart.ckpts > 0 && rows > 0 &&
+          plan.includes("no ETA: no measured rate") && checks.length > 0 && runOff &&
+          fail.includes("Fix:"),
+        evidence:
+          `command: ${command}; with --seq-len 4194304: Run ${
+            runOff ? "off" : "ON"
+          }, "${fail}"; checks: ${checks.join(" | ")}; plan: ${plan}; ` +
+          `ended "${end}"; ${live} step line(s) seen live; ` +
           `chart: "${chart.label}"; ${rows} checkpoint row(s)`,
       };
     }],
@@ -511,7 +543,7 @@ async function driver(cfg: DriverConfig): Promise<void> {
           evidence: `trained run's bar: ${trained}; Checkpoints lands ${ckpts.below}px below the ` +
             `bar (scrollTop ${ckpts.scrollTop}); Log ${logged.below}px below it (scrollTop ` +
             `${logged.scrollTop}), the bar ${sticky}px from the top of the page area; Overview ` +
-            `back to scrollTop ${overview.scrollTop}. The guide's Train step on 3 words ` +
+            `back to scrollTop ${overview.scrollTop}. The guide's Train step on about 60 tokens ` +
             `${failed ? "failed" : "did not fail"}; its run opened ${
               landed
                 ? `with the Log ${landed.below}px below the bar (scrollTop ${landed.scrollTop}, page ${

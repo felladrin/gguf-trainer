@@ -512,10 +512,11 @@ into the app (`app/scripts/stage-engine.ts`). A dev build runs the checkout's `c
 app runs the copy inside its bundle.
 
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
-it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
-page and Chat, Cancel and Resume, the run page's section bar and a failed guide step, the Models
-page, a project's notes, a preset), clicking what a person clicks, in a temporary workspace, then
-quits and prints each step's result. It needs a GPU and a display.
+it drives its own window through the guides (Check my setup, a tiny model from scratch with its
+dry-run checks and a shape that cannot run, the model page and Chat, Cancel and Resume, the run
+page's section bar and a failed guide step, the Models page, a project's notes, a preset), clicking
+what a person clicks, in a temporary workspace, then quits and prints each step's result. It needs
+a GPU and a display.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
@@ -545,6 +546,18 @@ something fails" below, or its last `error:` line when no row matches. A run ado
 notifies too, as `ended`: the app is not its parent, so its exit code is unknown. The self-test and
 quick queries never notify.
 Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
+
+Its training steps (scratch Train, continue Train, chat Fine-tune) run the step's argv with
+`--dry-run --json` after each field change, as a quick query that is not recorded as a run, and show
+the checks and the plan beside Run (`app/src/bun/preflight.ts`). The app passes the newest
+successful machine report as `--bench-report`, so the dry run opens no GPU adapter while a run holds
+the GPU, and the manifests of its ended training runs as `--rate-from`. A FAIL turns Run off and
+shows its fix; a WARN is a note. A manifest the CLI cannot read only feeds the estimate, so it is a
+note too, and the estimate leaves it out. A report it cannot use would leave the buffer and memory
+checks without limits, so the dry run runs again without it. With no report yet, the dry run opens
+the adapter to read its limits, and the plan has the CLI's own no-ETA line. An `--out` folder the
+run will create is checked at its nearest existing parent. One dry run runs at a time: a newer one
+ends the older, and one still going after 55 s is stopped, under the window's 60 s request limit.
 
 The continue and chat guides open on a .gguf of your own, and offer a download from a public Hugging Face model repo instead: "List the repo's .gguf files" runs `fetch-model --list --json` as a quick query that downloads nothing, and the download itself is a `fetch-model --json` job whose `model` path becomes the guide's model.
 
@@ -621,7 +634,10 @@ the one measured over the most steps) on the same adapter, with the same archite
 dim, vocab, parameter count, `--batch`, `--seq-len`, `--loss-chunk`, `--reclaim`, `--recompute`,
 `--lora-rank` and `--grad-rank`, gives the rate, and the plan names its manifest and when it ended.
 Otherwise `--bench-report` gives the rate of its row for this shape, measured at batch 1, and the
-plan says why no run matched. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
+plan says why no run matched. Given `--bench-report`, the dry run opens no GPU adapter: the report's
+`limits` and `memoryBytes` stand in for the adapter's, and its `adapter` (description, vendor and
+architecture, which `bench --suite shapes --json` records) is the one `--rate-from` matches runs
+against. A report from before that field matches no run, and the plan says to measure again. It exits 1 when any check fails, and 0 when the worst is a warning. It writes nothing, so raw
 `.txt` input that is not tokenized yet is a warning and its token checks wait for the run. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
