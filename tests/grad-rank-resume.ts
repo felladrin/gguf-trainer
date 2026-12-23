@@ -188,6 +188,46 @@ try {
         b.out.includes("--grad-rank: ignoring any optimizer state"),
       `exit ${b.code}, saved ${savedAt}, first resumed step ${firstResumed}: ${last(b.err)}`,
     );
+
+    console.log("=== a resume at a refit step draws that refit's projection ===");
+    // The diagnostic a refit prints depends only on the weights, the step's first window and
+    // the refit's seeded projection, so a resume whose first step is a refit step prints what
+    // the uninterrupted run printed there. Refits every 4 steps; the resume is from the kept
+    // checkpoint of step 3 (grad-rank writes no sidecar, so the copy is a whole checkpoint).
+    const refit = ["--steps", "8", "--grad-rank", "4", "--grad-refit-every", "4"];
+    const gu = cli(
+      ...ft,
+      "--out",
+      "gu.gguf",
+      ...refit,
+      "--checkpoint-every",
+      "1",
+      "--keep-checkpoints",
+    );
+    const gr = cli(
+      "pretrain",
+      "--resume",
+      "gu-step3.gguf",
+      "--start-step",
+      "3",
+      "--data",
+      "corpus.tokens",
+      ...shape,
+      "--out",
+      "gr.gguf",
+      ...refit,
+    );
+    const diag = (out: string) => out.split("\n").filter((l) => l.startsWith("Grad rank diag:"));
+    const du = diag(gu.out);
+    const dr = diag(gr.out);
+    check(
+      "its first refit, at step 4, prints the uninterrupted run's diagnostic of step 4",
+      gu.code === 0 && gr.code === 0 && dr.length > 0 && du.length === 2 * dr.length &&
+        JSON.stringify(du.slice(dr.length)) === JSON.stringify(dr),
+      `exit ${gu.code}/${gr.code}, ${du.length}/${dr.length} lines: ${dr[0] ?? last(gr.err)} | ${
+        du[dr.length] ?? last(gu.err)
+      }`,
+    );
   }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
