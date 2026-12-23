@@ -259,6 +259,15 @@ async function driver(cfg: DriverConfig): Promise<void> {
       await click("Continue", () => buttonNamed("Continue", main()));
       await until("the train step", () => panelTitle() === "3. Train");
       const command = text(main().querySelector(".step-panel .command-line"));
+      // The dry run's checks show before Run is offered (#217). The self-test never
+      // measures the machine, so the plan has the CLI's own no-ETA line.
+      const plan = await until(
+        "the run's checks",
+        () => text(main().querySelector(".step-panel .preflight .plan")) || null,
+        120_000,
+      );
+      const checks = [...main().querySelectorAll(".step-panel .preflight .checks li")]
+        .map((li) => text(li));
       await click("Run this step (train)", () => buttonNamed("Run this step", main()));
       await click("Open the run", () => buttonNamed("Open the run", main()));
       const { end, live } = await followRun("pretrain", 600_000);
@@ -268,8 +277,10 @@ async function driver(cfg: DriverConfig): Promise<void> {
       }, 10_000).catch(() => chartCounts());
       const rows = main().querySelectorAll(".section table tbody tr").length;
       return {
-        pass: end === "succeeded" && chart.points > 0 && chart.ckpts > 0 && rows > 0,
-        evidence: `command: ${command}; ended "${end}"; ${live} step line(s) seen live; ` +
+        pass: end === "succeeded" && chart.points > 0 && chart.ckpts > 0 && rows > 0 &&
+          plan.includes("no ETA: no measured rate") && checks.length > 0,
+        evidence: `command: ${command}; checks: ${checks.join(" | ")}; plan: ${plan}; ` +
+          `ended "${end}"; ${live} step line(s) seen live; ` +
           `chart: "${chart.label}"; ${rows} checkpoint row(s)`,
       };
     }],

@@ -17,6 +17,7 @@ import {
   stepArgv,
 } from "../../shared/recipes.ts";
 import { guideRunSection } from "../../shared/runs.ts";
+import type { PreflightResult } from "../../shared/rpc.ts";
 import { go, listen, recipeById, rpc, saveRecipe, state } from "../app.ts";
 import { badge, button, compact, el, kids, note } from "../dom.ts";
 import { field, readonlyRow } from "../fields.ts";
@@ -358,6 +359,40 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     const budgetBox = el("p", { className: "note mono" });
     const error = el("span", { className: "form-error", role: "alert" });
     let saveTimer: ReturnType<typeof setTimeout> | undefined;
+    // A training step's dry run, rerun after each change: Run waits for it, and a
+    // FAIL keeps Run off until a change fixes it.
+    const training = step.command === "pretrain" || step.command === "finetune";
+    const checksBox = el("div", { className: "preflight" });
+    let checkSeq = 0;
+    let checkTimer: ReturnType<typeof setTimeout> | undefined;
+    let checking = false;
+    let failed = false;
+    const setRunState = () => {
+      const r = st.jobId ? state.runs.get(st.jobId) : undefined;
+      runButton.disabled = r?.status === "running" || r?.status === "queued" ||
+        (training && (checking || failed));
+    };
+    const check = () => {
+      if (!training) return;
+      clearTimeout(checkTimer);
+      const seq = ++checkSeq;
+      checking = true;
+      setRunState();
+      checksBox.replaceChildren(el("p", { className: "note", textContent: "Checking the run…" }));
+      checkTimer = setTimeout(async () => {
+        let r: PreflightResult;
+        try {
+          r = await rpc.request.preflight({ command: step.command, argv: current().argv });
+        } catch (e) {
+          r = { error: (e as Error).message };
+        }
+        if (seq !== checkSeq) return;
+        checking = false;
+        failed = "checks" in r && r.checks.some((c) => c.status === "FAIL");
+        checksBox.replaceChildren(...checksView(r));
+        setRunState();
+      }, 400);
+    };
 
     const current = () =>
       stepArgv(
@@ -384,6 +419,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
           preset?.params ?? null,
         );
       }
+      check();
       clearTimeout(saveTimer);
       saveTimer = setTimeout(
         () =>
@@ -553,7 +589,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
         ? "Run this step again"
         : "Run this step",
     });
-    runButton.disabled = run?.status === "running" || run?.status === "queued";
+    setRunState();
     runButton.onclick = async () => {
       if (useAlt) {
         if (!altPath.trim()) return void (error.textContent = "Pick your .txt file first.");
@@ -583,7 +619,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
         renderAll();
       } catch (e) {
         error.textContent = (e as Error).message;
-        runButton.disabled = false;
+        setRunState();
       }
     };
 
@@ -634,10 +670,16 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
       ...kids(jobBody, previewBox),
       el("h3", { textContent: "Command" }),
       preview,
+      ...kids(training ? checksBox : null),
       el("div", { className: "actions-row" }, ...kids(runButton, skip, error)),
       runBox,
     );
     refresh();
+    // A dry run still out when the step is left has nothing to update.
+    disposers.push(() => {
+      clearTimeout(checkTimer);
+      checkSeq++;
+    });
     disposers.push(listen({
       jobUpdate: (job) => {
         if (job && job.id === st.jobId) {
@@ -664,6 +706,33 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     stop();
     for (const d of disposers.splice(0)) d();
   };
+}
+
+/**
+ * A dry run's checks, as `pretrain --dry-run` prints them: a FAIL with its fix and a
+ * WARN as notes, the passing checks as a list, and the plan line last.
+ */
+function checksView(r: PreflightResult): HTMLElement[] {
+  if ("error" in r) {
+    return [note(`This run could not be checked before it starts. ${r.error}`, "warn")];
+  }
+  const plan = r.checks.find((c) => c.name === "plan");
+  const rest = r.checks.filter((c) => c !== plan);
+  const line = (c: (typeof rest)[number]) => `${c.name}: ${c.detail}`;
+  return [
+    ...rest.filter((c) => c.status === "FAIL").map((c) =>
+      note(`${line(c)}. Fix: ${c.fix ?? "change what the message names"}.`, "error")
+    ),
+    ...rest.filter((c) => c.status === "WARN").map((c) => note(line(c), "warn")),
+    el(
+      "ul",
+      { className: "checks note mono" },
+      ...rest.filter((c) => c.status === "PASS" || c.status === "INFO").map((c) =>
+        el("li", { textContent: `${c.status === "PASS" ? "✓" : "·"} ${line(c)}` })
+      ),
+    ),
+    plan ? el("p", { className: "note mono plan", textContent: plan.detail }) : el("span"),
+  ];
 }
 
 function budgetText(b: ReturnType<typeof budget>, params: number | null): string {
