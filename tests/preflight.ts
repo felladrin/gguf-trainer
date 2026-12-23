@@ -12,7 +12,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { main } from "../cli.ts";
 import { gemma3 } from "../src/arch/gemma3.ts";
+import { gpuRuntimeLoadAttempts } from "../src/cli/gpu.ts";
 import { stampTokenFile, tokenBytes, writeTokenFile } from "../src/data/tokens.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
 import { BPETokenizer } from "../src/tokenizer/bpe.ts";
@@ -35,6 +37,7 @@ import {
   formatDuration,
   memoryChecks,
   planEta,
+  reportMachine,
 } from "../src/train/preflight.ts";
 
 let failures = 0;
@@ -154,6 +157,43 @@ try {
   threw = (e as Error).message;
 }
 check("a file that is not a shapes report is refused", threw.includes("no rows"), threw);
+
+// #217: a report stands in for the adapter.
+const machineReport = {
+  device: "GPU A",
+  adapter: { description: "GPU A", vendor: "v", architecture: "x" },
+  limits: { maxStorageBufferBindingSize: 4, maxBufferSize: 8 },
+  memoryBytes: 16,
+  rows: [],
+};
+check(
+  "a report gives the limits, the memory size and the adapter it was measured on",
+  JSON.stringify(reportMachine(machineReport)) ===
+    JSON.stringify({
+      device: "GPU A",
+      limits: { maxStorageBufferBindingSize: 4, maxBufferSize: 8, memoryBytes: 16 },
+      adapter: machineReport.adapter,
+    }),
+  JSON.stringify(reportMachine(machineReport)),
+);
+check(
+  "a report from before bench recorded the adapter's vendor and architecture names none",
+  reportMachine({ ...machineReport, adapter: undefined }).adapter === null,
+);
+const refusesReport = (r: unknown) => {
+  try {
+    reportMachine(r);
+    return "";
+  } catch (e) {
+    return (e as Error).message;
+  }
+};
+check(
+  "a report without limits or a memory size is refused",
+  refusesReport({ ...machineReport, limits: undefined }).includes("no device, adapter limits") &&
+    refusesReport({ ...machineReport, memoryBytes: 0 }) !== "" &&
+    refusesReport({ ...machineReport, limits: { maxBufferSize: 8 } }) !== "",
+);
 
 // The ETA from this machine's finished runs (#218): the run manifests --rate-from names.
 const gpuA: AdapterId = { description: "GPU A", vendor: "v", architecture: "x" };
@@ -786,6 +826,68 @@ try {
       pf(withReport.out, "plan"),
     );
 
+    // #217: with a report, the pass opens no adapter, and gives the verdicts the adapter gives.
+    // In-process, so the WebGPU runtime's load counter can say no adapter was asked for.
+    const printed: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => printed.push(a.join(" "));
+    try {
+      await main([
+        "pretrain",
+        "--dry-run",
+        "--steps",
+        "10",
+        "--batch",
+        "2",
+        ...shapeFlags,
+        "--data",
+        tokens,
+        "--out",
+        out,
+        "--bench-report",
+        report,
+      ]);
+    } finally {
+      console.log = log;
+    }
+    const inProcess = printed.join("\n");
+    check(
+      "with a report, the dry run loads no WebGPU runtime and says where its limits came from",
+      gpuRuntimeLoadAttempts() === 0 &&
+        pf(inProcess, "adapter").startsWith(
+          "preflight adapter: INFO limits and memory from the bench report (",
+        ),
+      `${gpuRuntimeLoadAttempts()} loads; ${pf(inProcess, "adapter")}`,
+    );
+    const verdictOf = (out: string, name: string) => pf(out, name).split(" ")[2];
+    check(
+      "and every check gives the verdict the adapter gives",
+      ["data", "buffers", "memory", "disk"].every((n) =>
+        verdictOf(inProcess, n) !== undefined && verdictOf(inProcess, n) === verdictOf(ok.out, n)
+      ),
+      ["data", "buffers", "memory", "disk"].map((n) => `${n} ${verdictOf(inProcess, n)}`).join(
+        ", ",
+      ),
+    );
+    const bigArgs = [
+      "--data",
+      tokens,
+      "--out",
+      out,
+      "--seq-len",
+      "4194304",
+      "--max-seq",
+      "4194304",
+    ];
+    const bigReport = dry(...bigArgs, "--bench-report", report);
+    check(
+      "a shape over the limits fails the same way from the report as from the adapter",
+      bigReport.code === 1 && pf(bigReport.out, "buffers") === pf(big.out, "buffers") &&
+        pf(bigReport.out, "memory") === pf(big.out, "memory") &&
+        pf(bigReport.out, "buffers").includes(": FAIL "),
+      `${pf(bigReport.out, "buffers")} | ${pf(big.out, "buffers")}`,
+    );
+
     // #218: a finished run's own rate, from its manifest. A real tiny run of the dry
     // run's shape and batch, then dry runs that read what it recorded.
     const rated = path.join(dir, "rated.gguf");
@@ -887,6 +989,24 @@ try {
             "(the newest on Other GPU)",
         ),
       pf(fromForeign.out, "plan"),
+    );
+    const viaReport = dry(
+      "--data",
+      tokens,
+      "--out",
+      out,
+      "--rate-from",
+      manifestPath(rated),
+      "--bench-report",
+      report,
+    );
+    check(
+      "with a report, its adapter matches the finished run's, and the run's rate wins",
+      viaReport.code === 0 &&
+        pf(viaReport.out, "plan").includes(
+          `measured over 4 steps by the run in ${manifestPath(rated)}`,
+        ),
+      pf(viaReport.out, "plan"),
     );
     const missing = dry(
       "--data",

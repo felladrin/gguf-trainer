@@ -253,6 +253,7 @@ export function findRunRate(
   manifests: { path: string; manifest: RunManifest }[],
   adapter: AdapterId | null,
   key: RateKey,
+  noAdapter = "no adapter opened to compare them with",
 ): RunRateMatch {
   const runs = manifests.flatMap((m) => m.manifest.runs.map((entry) => ({ path: m.path, entry })));
   const rated = runs
@@ -262,7 +263,7 @@ export function findRunRate(
   const of = `none of the ${runs.length} run${runs.length === 1 ? "" : "s"} in --rate-from matched`;
   if (manifests.length === 0) return { kind: "none", why: "no --rate-from file could be read" };
   if (adapter === null) {
-    return { kind: "none", why: `${of}: no adapter opened to compare them with` };
+    return { kind: "none", why: `${of}: ${noAdapter}` };
   }
   // Newest first, so the first of each kind is the one the reason names.
   const matches: { path: string; rate: RunRate }[] = [];
@@ -334,6 +335,46 @@ export function planEta(
   return why.length > 0 ? `no ETA: ${why.join("; ")}` : "no ETA: no measured rate (pass " +
     "--rate-from with finished runs' <out>.run.json, or --bench-report with " +
     "`bench --suite shapes --json` output)";
+}
+
+/**
+ * What a `bench --suite shapes --json` report says about the machine that wrote it: the
+ * limits and memory size the memory checks need, and the adapter (null in a report from
+ * before bench recorded its vendor and architecture).
+ */
+export function reportMachine(report: unknown): {
+  device: string;
+  limits: BudgetLimits;
+  adapter: AdapterId | null;
+} {
+  const r = report as {
+    device?: unknown;
+    adapter?: Partial<AdapterId> | null;
+    limits?: { maxStorageBufferBindingSize?: unknown; maxBufferSize?: unknown } | null;
+    memoryBytes?: unknown;
+  } | null;
+  const positive = (x: unknown): x is number => typeof x === "number" && x > 0;
+  const binding = r?.limits?.maxStorageBufferBindingSize, buffer = r?.limits?.maxBufferSize;
+  if (
+    typeof r?.device !== "string" || !positive(binding) || !positive(buffer) ||
+    !positive(r.memoryBytes)
+  ) {
+    throw new Error("it has no device, adapter limits or memory size");
+  }
+  const a = r.adapter;
+  const adapter = typeof a?.description === "string" && typeof a.vendor === "string" &&
+      typeof a.architecture === "string"
+    ? { description: a.description, vendor: a.vendor, architecture: a.architecture }
+    : null;
+  return {
+    device: r.device,
+    limits: {
+      maxStorageBufferBindingSize: binding,
+      maxBufferSize: buffer,
+      memoryBytes: r.memoryBytes,
+    },
+    adapter,
+  };
 }
 
 /** The corpus as the run will read it, or the raw text it would tokenize first. */
@@ -447,16 +488,35 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
     });
   }
 
+  // A bench report was measured on this machine, so its adapter limits, memory size
+  // and adapter stand in for the adapter: with one, the pass opens none, and a GPU
+  // busy with a training run is not asked for a second device.
   let row: BenchRow | null = null;
+  let limits: BudgetLimits | null = null;
+  let adapter: AdapterId | null = null;
+  let noAdapter = "no adapter opened to compare them with";
   if (p.benchReport) {
     try {
-      row = findBenchRow(JSON.parse(readFileSync(p.benchReport, "utf8")), {
+      const report = JSON.parse(readFileSync(p.benchReport, "utf8"));
+      row = findBenchRow(report, {
         hidden: cfg.hiddenSize,
         layers: cfg.nLayers,
         headDim: cfg.headDim,
         vocab: cfg.vocabSize,
         seqLen: p.seqLen,
         params,
+      });
+      const machine = reportMachine(report);
+      limits = machine.limits;
+      adapter = machine.adapter;
+      if (!adapter) {
+        noAdapter = "the bench report predates the adapter's vendor and architecture " +
+          "(measure this machine again)";
+      }
+      add({
+        name: "adapter",
+        status: "INFO",
+        detail: `limits and memory from the bench report (${machine.device}); no adapter opened`,
       });
     } catch (e) {
       add({
@@ -482,24 +542,24 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
     }
   }
 
-  let limits: BudgetLimits | null = null;
-  let adapter: AdapterId | null = null;
-  try {
-    const gpu = await requireGPU("the preflight");
-    limits = {
-      maxStorageBufferBindingSize: gpu.caps.maxStorageBufferBindingSize,
-      maxBufferSize: gpu.caps.maxBufferSize,
-      memoryBytes: totalmem(),
-    };
-    // As the run's manifest records it (initWebGPU's noteAdapter).
-    adapter = {
-      description: gpu.adapterName,
-      vendor: gpu.caps.vendor,
-      architecture: gpu.caps.architecture,
-    };
-    gpu.destroy();
-  } catch (e) {
-    add({ name: "adapter", status: "FAIL", detail: (e as Error).message });
+  if (!p.benchReport) {
+    try {
+      const gpu = await requireGPU("the preflight");
+      limits = {
+        maxStorageBufferBindingSize: gpu.caps.maxStorageBufferBindingSize,
+        maxBufferSize: gpu.caps.maxBufferSize,
+        memoryBytes: totalmem(),
+      };
+      // As the run's manifest records it (initWebGPU's noteAdapter).
+      adapter = {
+        description: gpu.adapterName,
+        vendor: gpu.caps.vendor,
+        architecture: gpu.caps.architecture,
+      };
+      gpu.destroy();
+    } catch (e) {
+      add({ name: "adapter", status: "FAIL", detail: (e as Error).message });
+    }
   }
   if (limits) {
     // The shape bench measures, so a report row for it gives the same verdict here.
@@ -558,7 +618,9 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
     ? `, ${(tokens / p.data.tokens.length).toFixed(2)} epochs of ${p.data.tokens.length}`
     : "";
   const eta = planEta(tokens, {
-    run: p.rateFrom === null ? null : findRunRate(manifests, adapter, rateKey(arch, cfg, p)),
+    run: p.rateFrom === null
+      ? null
+      : findRunRate(manifests, adapter, rateKey(arch, cfg, p), noAdapter),
     row,
     benchReport: !!p.benchReport,
   });
