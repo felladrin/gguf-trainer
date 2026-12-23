@@ -11,8 +11,7 @@
 import { manifestPath } from "../../../src/train/manifest.ts";
 import { type PathOps, resolveArgvPaths } from "../shared/argv.ts";
 import type { JobState } from "../shared/jobs.ts";
-import { isReportJob } from "../shared/machine-report.ts";
-import type { PreflightResult } from "../shared/rpc.ts";
+import { latestReportJob } from "../shared/machine-report.ts";
 import type { CliCommand } from "../shared/schema.ts";
 
 export const PREFLIGHT_COMMANDS = ["pretrain", "finetune"];
@@ -24,8 +23,7 @@ interface Ops extends PathOps {
 
 /** The newest succeeded `bench --suite shapes --json` job's stdout file, or null. */
 export function reportFile(runs: JobState[], runsDir: string, ops: Ops): string | null {
-  const done = runs.filter((r) => isReportJob(r) && r.status === "succeeded")
-    .sort((a, b) => b.queuedAt - a.queuedAt)[0];
+  const done = latestReportJob(runs.filter((r) => r.status === "succeeded"));
   if (!done) return null;
   const file = ops.join(ops.join(runsDir, done.id), "log.out");
   return ops.exists(file) ? file : null;
@@ -79,23 +77,4 @@ export function preflightArgs(
     ...(where.report ? ["--bench-report", where.report] : []),
     ...(where.manifests.length > 0 ? ["--rate-from", where.manifests.join(",")] : []),
   ];
-}
-
-/** The dry run's `{"type":"preflight"}` line, or why there is none. */
-export function parsePreflight(
-  r: { code: number | null; stdout: string; stderr: string },
-): PreflightResult {
-  for (const line of r.stdout.split("\n").reverse()) {
-    if (!line.startsWith("{")) continue;
-    try {
-      const j = JSON.parse(line);
-      if (j?.type === "preflight" && Array.isArray(j.checks)) {
-        return { ok: j.ok === true, checks: j.checks };
-      }
-    } catch {
-      // Not the result line: keep looking.
-    }
-  }
-  const err = r.stderr.trim().split("\n").filter((l) => l.startsWith("error:")).at(-1);
-  return { error: err ?? `the dry run printed no checks (exit ${r.code})` };
 }

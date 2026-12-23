@@ -11,13 +11,8 @@ import { locateEngine } from "./engine.ts";
 import { loginShellPath } from "./shell-path.ts";
 import { JobRunner, writeJson } from "./jobs.ts";
 import { runAgainPlan } from "./run-again.ts";
-import {
-  parsePreflight,
-  PREFLIGHT_COMMANDS,
-  preflightArgs,
-  rateManifests,
-  reportFile,
-} from "./preflight.ts";
+import { PREFLIGHT_COMMANDS, preflightArgs, rateManifests, reportFile } from "./preflight.ts";
+import { parsePreflight } from "../shared/preflight.ts";
 import { driverSource, record, selftestSetup, TICK_JS, TICK_MS } from "./selftest.ts";
 
 const selftest = selftestSetup(Bun.env.GGUF_TRAINER_APP_SELFTEST);

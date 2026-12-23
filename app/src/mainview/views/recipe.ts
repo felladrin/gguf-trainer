@@ -17,7 +17,7 @@ import {
   stepArgv,
 } from "../../shared/recipes.ts";
 import { guideRunSection } from "../../shared/runs.ts";
-import type { PreflightResult } from "../../shared/rpc.ts";
+import { type PreflightResult, preflightView } from "../../shared/preflight.ts";
 import { go, listen, recipeById, rpc, saveRecipe, state } from "../app.ts";
 import { badge, button, compact, el, kids, note } from "../dom.ts";
 import { field, readonlyRow } from "../fields.ts";
@@ -388,7 +388,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
         }
         if (seq !== checkSeq) return;
         checking = false;
-        failed = "checks" in r && r.checks.some((c) => c.status === "FAIL");
+        failed = preflightView(r).blocked;
         checksBox.replaceChildren(...checksView(r));
         setRunState();
       }, 400);
@@ -708,30 +708,21 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
   };
 }
 
-/**
- * A dry run's checks, as `pretrain --dry-run` prints them: a FAIL with its fix and a
- * WARN as notes, the passing checks as a list, and the plan line last.
- */
+/** A dry run's checks: each FAIL with its fix, each WARN as a note, the rest as a list, then the plan. */
 function checksView(r: PreflightResult): HTMLElement[] {
-  if ("error" in r) {
-    return [note(`This run could not be checked before it starts. ${r.error}`, "warn")];
+  const v = preflightView(r);
+  if (v.error !== null) {
+    return [note(`This run could not be checked before it starts. ${v.error}`, "warn")];
   }
-  const plan = r.checks.find((c) => c.name === "plan");
-  const rest = r.checks.filter((c) => c !== plan);
-  const line = (c: (typeof rest)[number]) => `${c.name}: ${c.detail}`;
   return [
-    ...rest.filter((c) => c.status === "FAIL").map((c) =>
-      note(`${line(c)}. Fix: ${c.fix ?? "change what the message names"}.`, "error")
-    ),
-    ...rest.filter((c) => c.status === "WARN").map((c) => note(line(c), "warn")),
+    ...v.fails.map((f) => note(f, "error")),
+    ...v.warns.map((w) => note(w, "warn")),
     el(
       "ul",
       { className: "checks note mono" },
-      ...rest.filter((c) => c.status === "PASS" || c.status === "INFO").map((c) =>
-        el("li", { textContent: `${c.status === "PASS" ? "✓" : "·"} ${line(c)}` })
-      ),
+      ...v.passes.map((p) => el("li", { textContent: p })),
     ),
-    plan ? el("p", { className: "note mono plan", textContent: plan.detail }) : el("span"),
+    v.plan === null ? el("span") : el("p", { className: "note mono plan", textContent: v.plan }),
   ];
 }
 

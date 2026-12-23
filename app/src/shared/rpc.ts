@@ -4,23 +4,13 @@
 import type { FailureRow } from "./failures.ts";
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
+import type { PreflightResult } from "./preflight.ts";
 import type { RecipeState } from "./recipes.ts";
 import type { ScoreRead } from "./compare.ts";
 import type { Checkpoint, HeldOutSeries, RunAgainPlan, RunShape, Series } from "./runs.ts";
 import type { CliSchema, PathKind } from "./schema.ts";
 
 export type { LogLine };
-
-/** One `preflight <check>` line of a dry run (src/train/preflight.ts). */
-export interface PreflightCheck {
-  name: string;
-  status: "PASS" | "WARN" | "FAIL" | "INFO";
-  detail: string;
-  fix?: string;
-}
-
-/** A guide step's dry run: its checks, or why it printed none. */
-export type PreflightResult = { ok: boolean; checks: PreflightCheck[] } | { error: string };
 
 export interface AppInfo {
   workspace: string;
