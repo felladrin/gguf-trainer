@@ -103,7 +103,8 @@ import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
 import { cardPath } from "../data/card.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
-import { preflight, type PreflightData } from "../train/preflight.ts";
+import { preflight, type PreflightData, rateKey } from "../train/preflight.ts";
+import { noteRate } from "../train/manifest.ts";
 import type { QuantName } from "../gguf/quantize.ts";
 import { requireGPU } from "../backend/webgpu.ts";
 import type { WebGPUBackend } from "../backend/webgpu.ts";
@@ -475,6 +476,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   if (v.given("bench-report") && !v.bool("dry-run")) {
     die("--bench-report does nothing without --dry-run");
   }
+  if (v.given("rate-from") && !v.bool("dry-run")) {
+    die("--rate-from does nothing without --dry-run");
+  }
   const lossChunk = v.num("loss-chunk");
   // A fractional width would reach WGSL as `const N: u32 = 8192.5u;` and fail as
   // a shader-compile error rather than a usage error.
@@ -595,6 +599,9 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
         keepCheckpoints: v.bool("keep-checkpoints"),
         checkpointEvery: ckptEvery,
         benchReport: v.opt("bench-report"),
+        rateFrom: v.given("rate-from")
+          ? v.str("rate-from").split(",").map((p) => p.trim()).filter((p) => p.length > 0)
+          : null,
       }).finally(() => stop.dispose());
       const failed = checks.filter((c) => c.status === "FAIL").length;
       // The JSON Lines run's result: the checks themselves, written whether or not they pass.
@@ -1120,11 +1127,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
+  // The steps this process trains: global steps `steps - loopSteps` to `steps - 1`.
+  // The summary's tok/s and the manifest's rate are measured over them.
+  const loopSteps = steps - startStep;
   await trainLMGpuResident(model, gpu, {
     tokens: src,
     supervised,
     seqLen,
-    steps: steps - startStep,
+    steps: loopSteps,
     batchPerStep: batch,
     optimizer: opt,
     schedule,
@@ -1215,7 +1225,37 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   src.close();
   if (heldOut !== src) heldOut?.close();
   injectSource?.close();
+  // Recorded in the run manifest when the run ends or stops on a checkpoint, for a
+  // later --dry-run --rate-from: the same mean the --json result reports.
+  // The rate of the global steps this process trained, from its first step up to
+  // `toStep` (not included), at the summary's formula: a stop counts the step it
+  // saved after.
+  const recordRate = (toStep: number, seconds: number) => {
+    const fromStep = steps - loopSteps;
+    const recorded = noteRate({
+      tokensPerSecond: ((toStep - fromStep) * tokensPerStep) / Math.max(1, seconds),
+      fromStep,
+      toStep,
+      seconds,
+      ended: new Date().toISOString(),
+      key: rateKey(arch, cfg, {
+        seqLen,
+        batch,
+        lossChunk,
+        reclaim: flags.has("reclaim"),
+        recompute: flags.has("recompute"),
+        loraRank,
+        gradRank,
+      }),
+    });
+    if (!recorded) {
+      console.log(
+        `No rate recorded: steps ${fromStep} to ${toStep} in ${seconds} s is not a rate.`,
+      );
+    }
+  };
   if (stop.savedAt !== null) {
+    recordRate(stop.savedAt + 1, (Date.now() - t0) / 1000);
     stop.dispose();
     console.log(
       `Stopped on request after step ${stop.savedAt}. Resume with --resume ${outPath} ` +
@@ -1246,8 +1286,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   };
   {
     const el = (Date.now() - t0) / 1000;
-    const localSteps = steps - startStep;
-    const tokPerSec = (localSteps * tokensPerStep) / Math.max(1, el);
+    const tokPerSec = (loopSteps * tokensPerStep) / Math.max(1, el);
     const trend = lossTrend(losses);
     const lossPart = trend
       ? `loss ${trend.first.toFixed(3)} -> ${trend.last.toFixed(3)} ` +
@@ -1273,6 +1312,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   const g = await readGGUFFileHeader(outPath);
   const wroteArch = g.metadata.get("general.architecture");
   if (wroteArch !== arch.name) die(`exported arch ${wroteArch} != ${arch.name}`);
+  recordRate(steps, summary.seconds);
   console.log(
     `\nWrote ${outPath} (${(bytes / 1e6).toFixed(0)} MB, ${g.tensors.length} tensors, ` +
       `${arch.name} ✓, ctx ${cfg.maxSeq})${
@@ -1327,6 +1367,13 @@ const SHARED_FLAGS: Flag[] = [
     placeholder: "FILE",
     describe:
       "with --dry-run: `bench --suite shapes --json` output, for the measured rate (an ETA) and memory of this shape",
+  },
+  {
+    name: "rate-from",
+    type: "string",
+    placeholder: "FILE[,FILE]",
+    describe:
+      "with --dry-run: run manifests (<out>.run.json), comma-separated; the ETA uses the newest finished run in them on this adapter with the same shape, --batch, --seq-len, --loss-chunk, --reclaim, --recompute, --lora-rank and --grad-rank, before the --bench-report row",
   },
   {
     name: "json",

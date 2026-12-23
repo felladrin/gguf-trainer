@@ -10,7 +10,13 @@ import {
   rowCells,
   shouldAutoStart,
 } from "../../shared/machine-report.ts";
-import { recipes } from "../../shared/recipes.ts";
+import {
+  parsePreset,
+  type Preset,
+  type Recipe,
+  recipes,
+  SIZE_PRESETS,
+} from "../../shared/recipes.ts";
 import { go, listen, recipeById, rpc, state } from "../app.ts";
 import { badge, button, el, note, when } from "../dom.ts";
 import { statusText } from "./run.ts";
@@ -157,6 +163,73 @@ export async function openModelPicker() {
   if (path) go({ kind: "model", path });
 }
 
+/** What a preset sets, for its line on Home. */
+const presetSummary = (p: Preset, r: Recipe) =>
+  [
+    p.size ? `size ${SIZE_PRESETS.find((s) => s.id === p.size)!.label}` : null,
+    ...Object.entries(p.steps).map(([id, values]) =>
+      `${r.steps.find((s) => s.id === id)!.title}: ${
+        Object.entries(values).map(([k, v]) =>
+          v === true ? `--${k}` : v === false ? `--no-${k}` : `--${k} ${v}`
+        ).join(" ")
+      }`
+    ),
+  ].filter(Boolean).join("; ") || "It changes no value.";
+
+/** The saved presets, under the guides. Each one starts its guide with its values. */
+function presetsSection(): HTMLElement {
+  const section = el("section", { className: "section presets" });
+  section.hidden = true;
+  const title = el("h2", { textContent: "Start from a preset" });
+  rpc.request.listPresets({}).then(({ dir, files }) => {
+    if (!files.length) return;
+    const rows = files.map(({ file, data, error }) => {
+      let preset: Preset;
+      try {
+        if (error) throw new Error(error);
+        preset = parsePreset(data, state.schema!);
+      } catch (e) {
+        return el(
+          "li",
+          { className: "preset-error" },
+          el("span", { className: "mono", textContent: file }),
+          el("span", {
+            className: "note",
+            textContent: `  cannot be used: ${(e as Error).message}`,
+          }),
+        );
+      }
+      const recipe = recipeById(preset.recipe)!;
+      return el(
+        "li",
+        {},
+        button(preset.name, () => go({ kind: "new-recipe", recipe: recipe.id, preset }), "link"),
+        el("span", {
+          className: "note",
+          textContent: `  ${recipe.title}. ${presetSummary(preset, recipe)}`,
+        }),
+      );
+    });
+    section.replaceChildren(
+      title,
+      el("p", {
+        className: "note",
+        textContent:
+          `The files in ${dir}. A preset file copied there from another machine shows here too.`,
+      }),
+      el("ul", { className: "list" }, ...rows),
+    );
+    section.hidden = false;
+  }, (e) => {
+    section.replaceChildren(
+      title,
+      note(`The presets could not be read: ${(e as Error).message}`, "error"),
+    );
+    section.hidden = false;
+  });
+  return section;
+}
+
 export function renderHome(main: HTMLElement): () => void {
   const report = machineReport();
   const cards = recipes().map((r) => {
@@ -195,6 +268,7 @@ export function renderHome(main: HTMLElement): () => void {
         { className: "actions-row" },
         button("Open a model file…", () => void openModelPicker()),
       ),
+      presetsSection(),
       open.length
         ? el(
           "section",
