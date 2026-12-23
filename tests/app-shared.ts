@@ -431,6 +431,10 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
       [
         "--resume out/m.gguf is an unfinished run at step 2500 of 5000. Continue it with: --steps 5000 --start-step 2500 --lr 0.01 --aux-lr 0.003",
       ],
+    "--resume <file> holds all N steps of its schedule, so there is nothing to continue": [
+      "--resume out/m.gguf holds all 5000 steps of its schedule, so there is nothing to continue. " +
+      "Pass --start-step 0 to start a new schedule from these weights.",
+    ],
     "--resume mode mismatch (checkpoint pretrain vs current finetune)": [
       "--resume mode mismatch (checkpoint finetune vs current pretrain); a finetune checkpoint cannot continue as a pretrain run",
     ],
@@ -623,7 +627,8 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     "the run-record refusals the CLI really prints match their rows",
     rowFor(verdict({ steps: 6000 })).includes("schedule mismatch") &&
       rowFor(verdict({ startStepGiven: false, startStep: 0 })).includes("unfinished run") &&
-      rowFor(verdict({ mode: "finetune" })).includes("mode mismatch"),
+      rowFor(verdict({ mode: "finetune" })).includes("mode mismatch") &&
+      rowFor(verdict({ record: { ...record, step: 4999 }, startStep: 4999 })).includes("holds all"),
     [verdict({ steps: 6000 }), verdict({ mode: "finetune" })].join(" | "),
   );
 
