@@ -520,6 +520,10 @@ async function driver(cfg: DriverConfig): Promise<void> {
           await click("Home", () => buttonNamed("Home", document.getElementById("top-nav")!));
           await until("the home page", () => main().querySelector(".cards .card"));
         };
+        // A reopened page shows a failed save's text too, so each reopen also checks that the
+        // box reports no failed save.
+        const errors: string[] = [];
+        const errorLine = () => text(main().querySelector(".notes .field-error"));
         const first = "Run 1 failed: three words are too few for one training window.";
         const second = "Next: a longer corpus.";
 
@@ -533,11 +537,13 @@ async function driver(cfg: DriverConfig): Promise<void> {
         await click("the failed guide again", guide);
         box = await notes();
         const afterBlur = box.value;
+        errors.push(errorLine());
         fill(box, `${first}\n${second}`);
         await home(); // closes the guide page without leaving the box
         await click("the failed guide a third time", guide);
         box = await notes();
         const afterClose = box.value;
+        errors.push(errorLine());
 
         const without: string[] = [];
         for (const title of ["Check my setup", "Evaluate a model"]) {
@@ -554,11 +560,13 @@ async function driver(cfg: DriverConfig): Promise<void> {
         }
         return {
           pass: atFirst === "" && afterBlur === first && afterClose === `${first}\n${second}` &&
-            without.length === 2,
+            without.length === 2 && errors.every((e) => e === ""),
           evidence: `a new project's box held ${JSON.stringify(atFirst)}; after typing and ` +
             `leaving the box, the reopened page read ${JSON.stringify(afterBlur)}; after one ` +
             `more line and closing the page, it read ${JSON.stringify(afterClose)}; no Notes ` +
-            `box on: ${without.join(", ") || "none"}`,
+            `box on: ${without.join(", ") || "none"}; error line after each reopen: ${
+              JSON.stringify(errors)
+            }`,
         };
       },
     ],
