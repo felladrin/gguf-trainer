@@ -10,6 +10,7 @@ import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { readManifest, scanModels } from "../app/src/bun/models.ts";
+import { resolveArgvPaths } from "../app/src/shared/argv.ts";
 import { groupModels, modelFacts, runForModel } from "../app/src/shared/models.ts";
 import { gemma3 } from "../src/arch/gemma3.ts";
 import { mulberry32 } from "../src/model/autograd.ts";
@@ -101,8 +102,10 @@ try {
   fs.symlinkSync(base, link);
 
   console.log("=== the scan ===");
-  const scan = scanModels(ws);
-  const found = scan.files.map((f) => path.relative(ws, f.path)).sort();
+  const scan = await scanModels(ws);
+  // The scan gives the OS's separators (Windows: bad\\b.gguf); the checks spell paths with "/".
+  const rel = (p: string) => path.relative(ws, p).split(path.sep).join("/");
+  const found = scan.files.map((f) => rel(f.path)).sort();
   check(
     "every .gguf under the workspace counts, a symlinked file too; sidecars, temp files and other files do not",
     JSON.stringify(found) === JSON.stringify(
@@ -140,17 +143,19 @@ try {
   check("a model with no manifest has none", sizeOf(base).manifest === null);
   check(
     "a manifest with no run in it is an error",
-    "error" in (readManifest(file("empty.run.json", '{"format":1,"runs":[]}')) ?? {}),
+    "error" in ((await readManifest(file("empty.run.json", '{"format":1,"runs":[]}'))) ?? {}),
   );
   check(
     "a workspace folder that does not exist yet is empty, not an error",
-    JSON.stringify(scanModels(path.join(ws, "nope"))) === '{"files":[],"skipped":[]}',
+    JSON.stringify(await scanModels(path.join(ws, "nope"))) === '{"files":[],"skipped":[]}',
   );
-  if (process.getuid?.() !== 0) {
+  // Root lists any folder, and Windows ignores chmod's read bits, so a folder made
+  // unlistable this way exists only for a non-root user on Linux or macOS.
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const locked = path.join(ws, "locked");
     fs.mkdirSync(locked);
     fs.chmodSync(locked, 0o000);
-    const s = scanModels(ws);
+    const s = await scanModels(ws);
     fs.chmodSync(locked, 0o755);
     check(
       "a folder that cannot be listed is reported as not searched",
@@ -162,9 +167,7 @@ try {
   console.log("=== the list ===");
   const groups = groupModels(scan.files);
   const rows = groups.map((g) =>
-    `${path.relative(ws, g.file.path)}${
-      g.steps.length ? ` [${g.steps.map((s) => s.step).join(",")}]` : ""
-    }`
+    `${rel(g.file.path)}${g.steps.length ? ` [${g.steps.map((s) => s.step).join(",")}]` : ""}`
   );
   check(
     "newest first, with step files under their run's file, highest step first",
@@ -244,6 +247,30 @@ try {
   check(
     "a run the app no longer knows gives no link",
     runForModel(step10, "pretrain", runs) === null,
+  );
+  // On Windows, both sides build the path with node:path's join, so both carry "\\". Shown
+  // here with path.win32 on any OS: a job's resolved --out, and the path the scan builds.
+  const winWs = "C:\\Users\\me\\Documents\\GGUF Trainer";
+  const pretrain = {
+    name: "pretrain",
+    flags: [{ name: "out", type: "string", path: "file-out", default: null }],
+  } as unknown as Parameters<typeof resolveArgvPaths>[0];
+  const winArgv = resolveArgvPaths(
+    pretrain,
+    ["--out", "proj/models/m.gguf"],
+    { workspace: winWs, cwd: "C:\\runs\\j" },
+    { isAbsolute: path.win32.isAbsolute, join: path.win32.join, exists: () => false },
+  ).argv;
+  const winScanned = path.win32.join(
+    path.win32.join(path.win32.join(winWs, "proj"), "models"),
+    "m.gguf",
+  );
+  check(
+    "with Windows paths, the file the scan finds links to the run that wrote it",
+    runForModel(winScanned, "pretrain", [
+      { id: "win", command: "pretrain", argv: winArgv, queuedAt: 1 },
+    ]) === "win",
+    `${winScanned} / ${winArgv.join(" ")}`,
   );
 } finally {
   fs.rmSync(ws, { recursive: true, force: true });
