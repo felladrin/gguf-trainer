@@ -33,6 +33,7 @@ import { resolveArgvPaths } from "../shared/argv.ts";
 import { EVAL_COMMANDS, scoreFromJob, type ScoreRead } from "../shared/compare.ts";
 import {
   type ChatMessage,
+  isChatSession,
   type JobArgv,
   type JobEvent,
   type JobState,
@@ -246,6 +247,10 @@ export class JobRunner {
   /** The output files of every job still running, this session's and adopted ones. */
   private tails = new Map<string, Tail[]>();
   private pending = new Map<string, LogLine[]>();
+  /** Each model's chat session, from the model path the Chat page passed to its job id. */
+  private chats = new Map<string, string>();
+  /** How many turn files each chat session has been given. */
+  private turns = new Map<string, number>();
   private lineCount = new Map<string, number>();
   private timer: ReturnType<typeof setInterval>;
   /** Set by shutdown(): from then on nothing new starts. */
@@ -328,6 +333,8 @@ export class JobRunner {
           this.apply(id, { type: "adopted", note: "still running from a previous session" }, false);
           this.save(this.jobs.get(id)!);
           this.watch(id);
+          // No page holds its conversation any more, so nothing will send it a turn.
+          if (isChatSession(s)) this.endSession(id);
         } else {
           this.tails.delete(id);
           this.apply(id, { type: "interrupted", note: CLOSED, at: this.now() }, false);
@@ -381,26 +388,57 @@ export class JobRunner {
     }
   }
 
-  /** Start a chat turn with its complete conversation beside the run's other files. */
-  async startChat(
+  /**
+   * Send a chat turn, with its complete conversation, to the model's session
+   * (`generate --chat --session`), and start one when the model has none that
+   * still takes turns. The turn is a file in the session's run folder, and its
+   * reply is the job's stdout line for that turn number.
+   */
+  async chatTurn(
     model: string,
     messages: ChatMessage[],
-    maxTokens?: string,
-  ): Promise<JobState> {
-    return this.start("generate", ({ cwd }) => {
-      const conversationPath = join(cwd, "conversation.json");
-      writeJson(conversationPath, messages);
-      const argv = [
-        "--model",
-        model,
-        "--chat",
-        "--messages",
-        conversationPath,
-        "--completion-only",
-      ];
-      if (maxTokens !== undefined) argv.push("--max-tokens", maxTokens);
-      return argv;
+    maxTokens?: number,
+  ): Promise<{ id: string; turn: number }> {
+    const open = this.chats.get(model);
+    const s = open === undefined ? undefined : this.jobs.get(open);
+    if (s && this.takesTurns(s)) {
+      const turn = (this.turns.get(s.id) ?? 0) + 1;
+      writeTurn(this.dir(s.id), turn, messages, maxTokens);
+      this.turns.set(s.id, turn);
+      return { id: s.id, turn };
+    }
+    const job = await this.start("generate", ({ cwd }) => {
+      writeTurn(cwd, 1, messages, maxTokens);
+      return ["--model", model, "--chat", "--session", cwd];
     });
+    this.chats.set(model, job.id);
+    this.turns.set(job.id, 1);
+    return { id: job.id, turn: 1 };
+  }
+
+  /** End the model's chat session once the turns already sent are answered: the Chat page closed. */
+  endChat(model: string) {
+    const id = this.chats.get(model);
+    if (id !== undefined) this.endSession(id);
+  }
+
+  /** A session that will still read a new turn: queued or running, and not asked to end. */
+  private takesTurns(s: JobState) {
+    return (s.status === "queued" || s.status === "running") && !s.cancelRequested &&
+      !existsSync(this.stopPath(s.id));
+  }
+
+  /**
+   * Ask a session to end through its stop file. It answers the turn files
+   * already written first, so a turn sent just before is never lost, and then
+   * exits 0. A session still queued answers its turns and ends when it starts.
+   */
+  private endSession(id: string) {
+    const s = this.jobs.get(id);
+    if (!s || !this.takesTurns(s)) return;
+    const tmp = `${this.stopPath(id)}.tmp`;
+    writeFileSync(tmp, "stop");
+    renameSync(tmp, this.stopPath(id));
   }
 
   async start(command: string, formArgv: JobArgv): Promise<JobState> {
@@ -429,6 +467,11 @@ export class JobRunner {
       }
     }
     const s = newJob({ id, command, argv, gpu: cmd.gpu, cwd, paths, queuedAt: this.now() });
+    // A chat session holds the one GPU slot while nobody types: any other GPU
+    // job ends it, and starts once its last turn is answered.
+    if (cmd.gpu) {
+      for (const other of this.jobs.values()) if (isChatSession(other)) this.endSession(other.id);
+    }
     this.jobs.set(id, s);
     this.lineCount.set(id, 0);
     this.save(s);
@@ -782,6 +825,14 @@ export class JobRunner {
 }
 
 const CLOSED = "the app closed before this run finished";
+
+/** A chat session's turn file, written whole: the session reads `turn-<n>.json` only once it exists. */
+function writeTurn(dir: string, n: number, messages: ChatMessage[], maxTokens?: number) {
+  writeJson(
+    join(dir, `turn-${n}.json`),
+    maxTokens === undefined ? { messages } : { messages, maxTokens },
+  );
+}
 
 /** The run's record of its output, one JSON line per output line: `{"s":"out"|"err","t":text}`. */
 const RECORD = "log.jsonl";

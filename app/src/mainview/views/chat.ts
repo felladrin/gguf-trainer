@@ -1,6 +1,7 @@
 // The chat box: turns accumulate per model session, each request sends the whole
-// conversation, and each turn runs one `generate --chat` job that renders it
-// with the checkpoint's chat template or the default ChatML template.
+// conversation, and one `generate --chat --session` job per model answers the
+// turns with the model loaded once, rendering each with the checkpoint's chat
+// template or the default ChatML template.
 
 import type { ChatMessage, JobState } from "../../shared/jobs.ts";
 import { go, listen, rpc, state } from "../app.ts";
@@ -8,10 +9,19 @@ import { basename, button, el, kids, note } from "../dom.ts";
 
 interface Turn {
   prompt: string;
+  /** The session job that answers it, and the turn's number there. */
   jobId: string;
+  turn: number;
+  /** What it sent, to send again when its session ended before reading it. */
+  conversation: ChatMessage[];
+  maxTokens?: number;
+  resent: boolean;
   output: string | null;
   error: string | null;
 }
+
+/** A session's stdout line for one turn (`generate --chat --session`). */
+type ReplyLine = { turn: number; reply: string } | { turn: number; error: string };
 
 interface ChatSession {
   turns: Turn[];
@@ -21,8 +31,10 @@ interface ChatSession {
 
 /** The session's conversation per model, kept while the app runs. */
 const sessions = new Map<string, ChatSession>();
-/** Guards against reading one finished job's log twice while its update arrives. */
+/** Guards against reading one turn's reply twice while another update arrives. */
 const resolving = new Set<string>();
+/** How many Chat pages each model has open: its session ends when none is left. */
+const open = new Map<string, number>();
 
 export function renderChat(model: string, container: HTMLElement, withTitle = true): () => void {
   const session = sessions.get(model) ?? { turns: [], messages: [] };
@@ -30,6 +42,7 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
   const { turns, messages } = session;
   const genFlags = state.schema!.commands.find((c) => c.name === "generate")!.flags;
   const maxDefault = String(genFlags.find((f) => f.name === "max-tokens")?.default ?? "60");
+  const idleMinutes = Number(genFlags.find((f) => f.name === "idle-seconds")?.default) / 60;
 
   const list = el("ol", { className: "turns", "ariaLive": "polite" });
   const prompt = el("textarea", {
@@ -60,7 +73,9 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
         const run = state.runs.get(t.jobId);
         const waiting = run?.status === "queued"
           ? "Waiting for the GPU: another job is using it."
-          : "Loading the model and writing…";
+          : t.turn === 1
+          ? "Loading the model and writing…"
+          : "Writing…";
         return el(
           "li",
           { className: "turn" },
@@ -76,26 +91,44 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
   };
 
   const finish = async (job: JobState) => {
-    const t = turns.find((x) => x.jobId === job.id);
-    if (!t || t.output !== null || t.error !== null || resolving.has(job.id)) return;
-    resolving.add(job.id);
+    const t = turns.find((x) => x.jobId === job.id && x.output === null && x.error === null);
+    const key = `${job.id}#${t?.turn}`;
+    if (!t || resolving.has(key)) return;
+    resolving.add(key);
     try {
-      if (job.status === "succeeded") {
-        const { lines } = await rpc.request.getRunLog({ id: job.id, tail: 10_000 });
-        t.output = lines.filter((l) => l.stream === "out").map((l) => l.text).join("\n");
+      const { lines } = await rpc.request.getRunLog({ id: job.id, tail: 10_000 });
+      const line = lines
+        .filter((l) => l.stream === "out" && l.text.startsWith('{"turn":'))
+        .map((l) => JSON.parse(l.text) as ReplyLine)
+        .find((l) => l.turn === t.turn);
+      if (line && "reply" in line) {
+        t.output = line.reply;
         messages.push(
           { role: "user", content: t.prompt },
           { role: "assistant", content: t.output },
         );
-      } else if (
-        job.status === "failed" || job.status === "cancelled" || job.status === "ended"
-      ) {
+      } else if (line) {
+        t.error = `The model could not read this turn: ${line.error}`;
+      } else if (job.status === "succeeded" && !t.resent) {
+        // The session ended (idle, or another GPU job queued) as this turn
+        // arrived, so it never read it: a new session answers it.
+        const r = await rpc.request.sendChatTurn({
+          model,
+          messages: t.conversation,
+          ...(t.maxTokens === undefined ? {} : { maxTokens: t.maxTokens }),
+        });
+        Object.assign(t, { jobId: r.id, turn: r.turn, resent: true });
+      } else if (job.status !== "queued" && job.status !== "running") {
         t.error = `The run ${
-          job.status === "cancelled" ? "was cancelled" : job.status === "ended" ? "ended" : "failed"
+          job.status === "cancelled"
+            ? "was cancelled"
+            : job.status === "failed"
+            ? "failed"
+            : "ended before it answered"
         }. Open it to see why.`;
       } else return;
     } finally {
-      resolving.delete(job.id);
+      resolving.delete(key);
     }
     renderTurns();
   };
@@ -132,19 +165,28 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
       error.textContent = "Wait for the current reply before sending another prompt.";
       return;
     }
-    // The main process writes the complete conversation to a run input file and
-    // passes its absolute path, so a long session never grows one argv element.
+    // The main process writes the complete conversation to a turn file in the
+    // session's run folder, so a long session never grows one argv element.
     const conversation: ChatMessage[] = [...messages, { role: "user", content: text }];
-    const maxTokens = max.value.trim() !== maxDefault ? max.value.trim() : undefined;
+    const maxTokens = max.value.trim() !== maxDefault ? Number(max.value.trim()) : undefined;
     starting = true;
     renderTurns();
     try {
-      const { id } = await rpc.request.startChatJob({
+      const { id, turn } = await rpc.request.sendChatTurn({
         model,
         messages: conversation,
         ...(maxTokens === undefined ? {} : { maxTokens }),
       });
-      turns.push({ prompt: text, jobId: id, output: null, error: null });
+      turns.push({
+        prompt: text,
+        jobId: id,
+        turn,
+        conversation,
+        ...(maxTokens === undefined ? {} : { maxTokens }),
+        resent: false,
+        output: null,
+        error: null,
+      });
       prompt.value = "";
     } catch (e) {
       error.textContent = `Could not start the run: ${(e as Error).message}`;
@@ -191,7 +233,7 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
     el("p", { className: "summary mono", textContent: basename(model), title: model }),
     templateNote,
     note(
-      "Each turn sends the whole conversation to one generate --chat run, and each run loads the model again, so the first words take a moment. It is greedy: the same conversation gives the same text.",
+      `Each turn sends the whole conversation to one generate --chat session for this model, which loads the model once and keeps it while this page is open. The session ends after ${idleMinutes} minutes without a turn, when you leave the page, or when another GPU job is queued, and the next turn loads the model again. It is greedy: the same conversation gives the same text.`,
     ),
     list,
     form,
@@ -201,11 +243,21 @@ export function renderChat(model: string, container: HTMLElement, withTitle = tr
     const run = state.runs.get(t.jobId);
     if (run) void finish(run);
   }
-  return listen({
+  const stopListening = listen({
     jobUpdate: (job) => {
       if (!job || !turns.some((t) => t.jobId === job.id)) return;
       renderTurns();
       void finish(job);
     },
   });
+  open.set(model, (open.get(model) ?? 0) + 1);
+  return () => {
+    stopListening();
+    open.set(model, open.get(model)! - 1);
+    // A page that renders again (a guide that moves on) disposes and renders
+    // in one go: the session ends only when no Chat page for the model is left.
+    setTimeout(() => {
+      if (!open.get(model)) void rpc.request.endChat({ model });
+    }, 0);
+  };
 }
