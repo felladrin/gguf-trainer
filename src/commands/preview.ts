@@ -6,15 +6,21 @@
 // <prefix>.tokenizer.json beside it (agents.md, invariant 1), so wrong
 // language, repeats and damage show before tokenizing or training.
 //
+// A chat corpus also has the <prefix>.mask that chat-corpus wrote, and that
+// mask decides what an SFT run learns: a span supervised wrongly trains without
+// any error. So each supervised span is wrapped in [[ ]] (MARK_OPEN, MARK_CLOSE),
+// which no ChatML special contains, and the last line gives the supervised share.
+//
 // Samples are not repaired. The PTB rules (src/data/detokenize.ts) only count
 // the lines they would change, because a repaired preview would hide the damage
 // it exists to show; scripts/detokenize-corpus.ts is the repair.
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
 import { checkTokenFileId, diskTokenSource, tokenBytes } from "../data/tokens.ts";
+import type { TokenSource } from "../data/tokens.ts";
 import { detokenizeLine } from "../data/detokenize.ts";
 import { openReader, readFileTextIfPresent } from "../io.ts";
 import type { RandomReader } from "../io.ts";
@@ -36,6 +42,9 @@ const READ_BUDGET = 64 << 20;
  */
 const SAMPLE_CHARS = 1 << 20;
 const SAMPLE_TOKENS = 1 << 18;
+/** Around each span a chat corpus's mask supervises. */
+export const MARK_OPEN = "[[";
+export const MARK_CLOSE = "]]";
 
 function fail(msg: string): never {
   throw new UsageError(msg);
@@ -45,6 +54,8 @@ function fail(msg: string): never {
 export interface Sample {
   text: string;
   partial: boolean;
+  /** With a mask: the text with each supervised span in [[ ]], and the token counts kept. */
+  masked?: { text: string; supervised: number; tokens: number };
 }
 
 /** The first `n` documents of raw text parts, split on <|endoftext|> and trimmed
@@ -117,19 +128,37 @@ export async function textSamples(
 /**
  * `ids` as text with its control tokens written out. decode() drops them, which
  * is right for generation, but a preview exists to show a missing <|im_end|>.
+ * With `mask`, each run of supervised ids (mask nonzero, as maskWindow reads it)
+ * is wrapped in [[ ]].
  */
-function decodeVisible(tok: BPETokenizer, specials: Set<string>, ids: number[]): string {
-  let out = "", run: number[] = [];
-  for (const id of ids) {
-    const t = tok.tokens[id];
+function decodeVisible(
+  tok: BPETokenizer,
+  specials: Set<string>,
+  ids: number[],
+  mask?: number[],
+): string {
+  let out = "", run: number[] = [], inside = false;
+  const flush = () => {
+    out += tok.decode(run);
+    run = [];
+  };
+  for (let k = 0; k < ids.length; k++) {
+    const on = mask !== undefined && mask[k] !== 0;
+    if (on !== inside) {
+      flush();
+      out += on ? MARK_OPEN : MARK_CLOSE;
+      inside = on;
+    }
+    const t = tok.tokens[ids[k]];
     if (t === undefined || !specials.has(t)) {
-      run.push(id);
+      run.push(ids[k]);
       continue;
     }
-    out += tok.decode(run) + t;
-    run = [];
+    flush();
+    out += t;
   }
-  return out + tok.decode(run);
+  flush();
+  return inside ? out + MARK_CLOSE : out;
 }
 
 /**
@@ -151,7 +180,9 @@ export function sampleSeparator(
 }
 
 /** The first `n` documents of a .tokens file, split at `sep` and decoded with
- * `tok`, reading at most `budget` tokens and keeping at most `cap` of each. */
+ * `tok`, reading at most `budget` tokens and keeping at most `cap` of each.
+ * With `mask` (the chat corpus's .mask, as long as the file), each sample also
+ * carries its supervised spans marked and counted. */
 export async function tokenSamples(
   path: string,
   tok: BPETokenizer,
@@ -159,30 +190,45 @@ export async function tokenSamples(
   n: number,
   budget = READ_BUDGET / 4,
   cap = SAMPLE_TOKENS,
+  mask?: TokenSource,
 ): Promise<Sample[]> {
   const out: Sample[] = [];
   const specials = new Set(tok.specials);
-  const push = (ids: number[], partial: boolean) => {
+  const push = (ids: number[], bits: number[], partial: boolean) => {
     const t = decodeVisible(tok, specials, ids).trim();
-    if (t.length > 0 && out.length < n) out.push({ text: t, partial });
+    if (t.length === 0 || out.length >= n) return;
+    const s: Sample = { text: t, partial };
+    if (mask) {
+      s.masked = {
+        text: decodeVisible(tok, specials, ids, bits).trim(),
+        supervised: bits.reduce((a, b) => a + (b !== 0 ? 1 : 0), 0),
+        tokens: ids.length,
+      };
+    }
+    out.push(s);
   };
   const src = await diskTokenSource(path, tokenBytes(tok.vocabSize));
   try {
     const limit = Math.min(src.length, budget);
-    let cur: number[] = [], over = false, pos = 0;
+    let cur: number[] = [], bits: number[] = [], over = false, pos = 0;
     while (out.length < n && pos < limit) {
       const len = Math.min(1 << 16, limit - pos);
-      for (const id of src.window(pos, len)) {
-        if (id === sep) {
-          push(cur, over);
+      const ids = src.window(pos, len);
+      const m = mask?.window(pos, len);
+      for (let k = 0; k < ids.length; k++) {
+        if (ids[k] === sep) {
+          push(cur, bits, over);
           cur = [];
+          bits = [];
           over = false;
-        } else if (cur.length < cap) cur.push(id);
-        else over = true;
+        } else if (cur.length < cap) {
+          cur.push(ids[k]);
+          if (m) bits.push(m[k]);
+        } else over = true;
       }
       pos += len;
     }
-    push(cur, over || pos < src.length);
+    push(cur, bits, over || pos < src.length);
   } finally {
     src.close();
   }
@@ -245,17 +291,37 @@ async function run(v: Values) {
     const maskPath = path.replace(/\.tokens$/, ".mask");
     const chatCorpus = existsSync(maskPath);
     const sep = sampleSeparator(tok, chatCorpus);
+    const bpt = tokenBytes(tok.vocabSize);
+    if (chatCorpus) {
+      // The mask is written at the token file's width, so equal sizes mean equal
+      // lengths; finetune refuses the same pair before it trains.
+      const maskBytes = statSync(maskPath).size, fileBytes = statSync(path).size;
+      if (maskBytes !== fileBytes) {
+        fail(
+          `mask length ${maskBytes / bpt} != tokens ${fileBytes / bpt}: ${maskPath} and ` +
+            `${path} are from different chat-corpus runs, so rebuild both together`,
+        );
+      }
+    }
     console.log(
       `Preview: ${path}, decoded with ${basename(jsonPath)} ` +
         `(${tok.vocabSize} tokens), samples split on ${sep.name}` +
-        (chatCorpus ? ` (a chat corpus: ${basename(maskPath)} is beside it)` : " (its EOS)"),
+        (chatCorpus
+          ? ` (a chat corpus: ${basename(maskPath)} is beside it, and ${MARK_OPEN} ${MARK_CLOSE} ` +
+            `marks each span it supervises, the tokens the loss trains on)`
+          : " (its EOS)"),
     );
     if (verdict.status === "unstamped") {
       console.log(
         `Tokenizer match: ${path} predates the .id stamp, so the pair cannot be checked.`,
       );
     }
-    samples = await tokenSamples(path, tok, sep.id, n);
+    const mask = chatCorpus ? await diskTokenSource(maskPath, bpt) : undefined;
+    try {
+      samples = await tokenSamples(path, tok, sep.id, n, undefined, undefined, mask);
+    } finally {
+      mask?.close();
+    }
   } else {
     console.log(`Preview: ${paths.join(", ")}, raw text, documents split on ${DOC_SEP}`);
     samples = await textSamples(paths, n);
@@ -263,14 +329,15 @@ async function run(v: Values) {
 
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
-    const size = s.partial ? `${s.text.length}+ chars` : `${s.text.length} chars`;
+    const text = s.masked?.text ?? s.text;
+    const size = s.partial ? `${text.length}+ chars` : `${text.length} chars`;
     console.log(`\n--- sample ${i + 1} of ${samples.length} (${size}) ---`);
-    console.log(s.text.length > chars ? s.text.slice(0, chars) : s.text);
-    if (s.text.length > chars) {
+    console.log(text.length > chars ? text.slice(0, chars) : text);
+    if (text.length > chars) {
       console.log(
         s.partial
-          ? `... [${s.text.length - chars}+ more characters]`
-          : `... [${s.text.length - chars} more characters]`,
+          ? `... [${text.length - chars}+ more characters]`
+          : `... [${text.length - chars} more characters]`,
       );
     }
   }
@@ -287,6 +354,16 @@ async function run(v: Values) {
         `For prose, run it on the text before tokenizing; for code, indentation is meaning ` +
         `and those lines are not damage.`,
   );
+  const masked = samples.flatMap((s) => s.masked ? [s.masked] : []);
+  if (masked.length > 0) {
+    const sup = masked.reduce((a, m) => a + m.supervised, 0);
+    const all = masked.reduce((a, m) => a + m.tokens, 0);
+    console.log(
+      `\nSupervised: ${sup} of the ${all} tokens in these samples ` +
+        `(${(100 * sup / all).toFixed(1)}%) sit inside ${MARK_OPEN} ${MARK_CLOSE}, the share ` +
+        `the loss trains on.`,
+    );
+  }
 }
 
 export const previewCommand: Command = {
@@ -303,7 +380,10 @@ takes the same comma-separated parts. A .tokens file is decoded through the
 <prefix>.tokenizer.json), and refused when that file is missing or its .id stamp
 names another tokenizer. Samples end where the writer ended documents: at the tokenizer's EOS,
 or for a chat corpus (a <prefix>.mask beside it) at <|endoftext|>, so it shows whole
-conversations. Control tokens such as <|im_end|> are written out.
+conversations. Control tokens such as <|im_end|> are written out. In a chat corpus, each
+span the mask supervises (what an SFT run trains on) is wrapped in [[ ]], the last line
+gives the supervised share of the tokens in the samples, and a mask whose length differs
+from the token file is refused.
 
 Nothing is repaired. The last line counts the lines the PTB rules of
 scripts/detokenize-corpus.ts would change (\`\` quotes, "could n't", stray spaces), which is
@@ -312,6 +392,7 @@ the repair for a prose corpus. The rules also strip indentation, which is meanin
     "preview --data corpus/more.txt",
     "preview --data corpus/blend-p1.txt,corpus/blend-p2.txt --samples 50",
     "preview --data data/more.tokens --samples 10 --chars 2000",
+    "preview --data data/chat.tokens --samples 5",
   ],
   flags: [
     {

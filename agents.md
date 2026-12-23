@@ -326,6 +326,10 @@ bun cli.ts finetune --data data/chat.tokens --mask data/chat.mask \
   --hidden 640 --layers 12 --steps 300 --seq-len 1024 --batch 8 --lr 0.001
 ```
 
+`preview` finds `data/chat.mask` beside the tokens and wraps each span it supervises in `[[ ]]`:
+the assistant replies with their `<|im_end|>`, and nothing of the prompts. Its last line gives the
+supervised share of the samples shown, and a mask of another length is refused (exit 1).
+
 Use roughly a tenth of the pretraining learning rate. SFT nudges a base model; at the pretraining
 rate it overwrites it.
 
@@ -502,7 +506,7 @@ quits and prints each step's result. It needs a GPU and a display.
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. Verified on macOS arm64 only so far.
-Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run.
+Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
 
 Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
 Hardware reality). The
