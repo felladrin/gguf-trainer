@@ -4,6 +4,7 @@
 import type { FailureRow } from "./failures.ts";
 import type { RPCSchema } from "electrobun/view";
 import type { ChatMessage, JobState, LogLine } from "./jobs.ts";
+import type { ModelFile } from "./models.ts";
 import type { RecipeState } from "./recipes.ts";
 import type { ScoreRead } from "./compare.ts";
 import type { Checkpoint, HeldOutSeries, RunAgainPlan, RunShape, Series } from "./runs.ts";
@@ -85,6 +86,15 @@ export type AppRPC = {
       runQuick: {
         params: { args: string[] };
         response: { code: number | null; stdout: string; stderr: string };
+      };
+      /** Every .gguf under the workspace folder, with its run manifest, for the Models page. */
+      listModels: {
+        params: {};
+        response: {
+          workspace: string;
+          files: ModelFile[];
+          skipped: { path: string; error: string }[];
+        };
       };
       listRecipes: { params: {}; response: RecipeState[] };
       saveRecipe: { params: { state: RecipeState }; response: { ok: boolean } };

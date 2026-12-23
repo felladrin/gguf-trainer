@@ -46,8 +46,9 @@ The rest of the docs are consulted, not read. This is when each one earns openin
   input. `2` runtime failure: the work started and could not finish. An unknown flag suggests the
   closest real one.
 - **Streams.** Diagnostics go to stderr prefixed `error:`. Everything else is stdout. With
-  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `tokenize`,
-  `eval-loss` and `eval-choice` take it, and the last three move their progress text to stderr.
+  `--json`, stdout is one JSON document: `help`, `archs`, `bench`, `inspect`, `fetch-model`,
+  `tokenize`, `eval-loss` and `eval-choice` take it, and the last four move their progress text
+  to stderr.
   Parse the document; do not scrape the text.
 - **Long runs report continuously.** Training prints one line per step with loss, rate and ETA, and
   `[ckpt @ N]` when it writes. Parse those lines to follow a run; do not poll the file. Since #147
@@ -233,8 +234,9 @@ The most common task. Take [Minueza-3-95M-Base](https://huggingface.co/Felladrin
 and train it on more data.
 
 ```
-# 1. Get the model, its optimizer state, and its tokenizer
-hf download Felladrin/Minueza-3-95M-Base --local-dir base/
+# 1. Get the model, its optimizer state, and its tokenizer (--list shows the repo's .gguf files)
+bun cli.ts fetch-model --repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf \
+  --out-dir base
 
 # 2. Find the architecture flags the checkpoint needs. If the file records an unfinished
 #    run, inspect also prints the schedule flags that continue it.
@@ -508,9 +510,9 @@ app runs the copy inside its bundle.
 
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
 it drives its own window through the guides (Check my setup, a tiny model from scratch, the model
-page and Chat, Cancel and Resume, the run page's section bar and a failed guide step), clicking what
-a person clicks, in a temporary workspace, then quits and prints each step's result. It needs a GPU
-and a display.
+page and Chat, Cancel and Resume, the run page's section bar and a failed guide step, the Models
+page), clicking what a person clicks, in a temporary workspace, then quits and prints each step's
+result. It needs a GPU and a display.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
@@ -527,6 +529,8 @@ notifies too, as `ended`: the app is not its parent, so its exit code is unknown
 quick queries never notify.
 Its data steps (scratch Train, continue Tokenize, chat Fine-tune) offer "Look at the data first", which runs `preview` on the step's corpus as a quick query that is not recorded as a run. On chat Fine-tune that corpus has its `.mask` beside it, so the samples show the supervised spans in `[[ ]]`.
 
+The continue and chat guides open on a .gguf of your own, and offer a download from a public Hugging Face model repo instead: "List the repo's .gguf files" runs `fetch-model --list --json` as a quick query that downloads nothing, and the download itself is a `fetch-model --json` job whose `model` path becomes the guide's model.
+
 Its home page shows what this machine can train: the `bench --suite shapes --json` table (see
 Hardware reality). The
 app starts that job once, at first launch (never in the self-test), and it queues behind a running
@@ -540,6 +544,11 @@ another GPU job is queued: the app creates its stop file, and it answers the tur
 before it exits 0. Cancel stops it like any job. A session's end never notifies.
 It runs `inspect --json --full` to show which template is in use: the checkpoint's own
 `tokenizer.chat_template` when present, otherwise the default ChatML template from `src/data/chat.ts`.
+
+Its Models page lists every `.gguf` under the workspace folder, newest first, with each
+`--keep-checkpoints` step file under its run's file. It reads each file's architecture, parameter
+count and run-record step with `inspect --json` as a quick query, not a recorded run, and names the
+command from the `<file>.run.json` beside it. A file `inspect` cannot read is listed with its error.
 
 Its Compare evals page reads the `--json` result every finished `eval-loss` and `eval-choice` run
 recorded (`app/src/shared/compare.ts`); it never runs an eval. One row per checkpoint file and step,
@@ -733,7 +742,7 @@ src/train/          optimizers (Muon, AdamW), LR schedule, the trainer loop
 src/gguf/           GGUF reader and writer, quantizers
 src/export/         model to GGUF, GGUF back to model
 src/tokenizer/      byte-level BPE
-src/data/           token files, chat templates, HF dataset fetching and parsing
+src/data/           token files, chat templates, HF dataset fetching and parsing, HF model download
 tests/              gradcheck (finite differences), gpu-parity (kernels vs the reference), pure-logic checks
 docs/               design, performance, correctness, evaluation, how to add an architecture
 docs/notes/         point-in-time records of the Minueza-3 run, kept as evidence
