@@ -87,6 +87,10 @@ async function run(v: Values) {
   const json = v.bool("json");
   // With --json, stdout holds only the document.
   const say = json ? console.error : console.log;
+  // No default: a --list writes nothing, and without --out-dir it also gets no
+  // run manifest (src/cli/run-manifest.ts records every command that has one).
+  const outDir = v.opt("out-dir");
+  if (!v.bool("list") && !outDir) throw new UsageError("--out-dir is required to download");
   let id: string;
   try {
     id = resolveModelRepo(v.str("repo"));
@@ -114,7 +118,7 @@ async function run(v: Values) {
   }
   if ("error" in sel) throw new UsageError(sel.error);
 
-  const result = await fetchModelFiles(id, sel, v.str("out-dir"), say);
+  const result = await fetchModelFiles(id, sel, outDir!, say);
   if (json) {
     console.log(JSON.stringify(result, null, 2));
     return;
@@ -163,10 +167,9 @@ safetensors checkpoint) exits 1: convert it with llama.cpp's convert_hf_to_gguf.
     {
       name: "out-dir",
       type: "string",
-      default: "base",
       placeholder: "DIR",
       path: "dir-out",
-      describe: "the folder to download into, created when missing",
+      describe: "the folder to download into, created when missing (required to download)",
     },
     {
       name: "list",

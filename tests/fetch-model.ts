@@ -13,8 +13,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { UsageError } from "../src/cli/args.ts";
-import { fetchModelFiles } from "../src/commands/fetch-model.ts";
+import { parse, UsageError } from "../src/cli/args.ts";
+import { fetchModelCommand, fetchModelFiles } from "../src/commands/fetch-model.ts";
+import { outputOf } from "../src/train/manifest.ts";
 import {
   downloadModelFile,
   fetchModelTree,
@@ -69,6 +70,19 @@ check(
   refuses("https://huggingface.co/datasets/a/b", /dataset, not a model/) &&
     refuses("Minueza", /expected owner\/name/),
 );
+
+console.log("\n=== the run manifest ===");
+{
+  const out = (argv: string[]) => {
+    const v = parse(fetchModelCommand, argv);
+    return outputOf(fetchModelCommand, (n) => v.opt(n));
+  };
+  check(
+    "a --list has no output, so it leaves no run manifest; a download records one beside its folder",
+    out(["--repo", MINUEZA, "--list", "--json"]) === null &&
+      out(["--repo", MINUEZA, "--file", "m.gguf", "--out-dir", "base"]) === "base",
+  );
+}
 
 console.log("\n=== which files, from a recorded listing ===");
 {
