@@ -1,7 +1,8 @@
 // A command whose output folder does not exist refuses before it writes or
 // reads anything big, with the usage error pretrain and grpo give: exit 1,
 // naming the folder. Before, tokenize, chat-corpus and export crashed with a
-// raw ENOENT from their first write (exit 2).
+// raw ENOENT from their first write (exit 2), and inspect --dump-tokenizer and
+// --card crashed the same way before they printed anything.
 //
 // Run: bun --no-install tests/missing-out-folder.ts
 
@@ -24,7 +25,7 @@ function check(name: string, cond: boolean, detail = "") {
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 function cli(...args: string[]) {
   const r = Bun.spawnSync([process.execPath, "--no-install", path.join(root, "cli.ts"), ...args]);
-  return { code: r.exitCode, err: r.stderr.toString() };
+  return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 }
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gguf-trainer-out-folder-"));
@@ -76,6 +77,18 @@ try {
     `exit ${r.code}: ${r.err.trim()}`,
   );
   check("export: the refusal makes no folder", !fs.existsSync(missing));
+
+  for (const flag of ["--dump-tokenizer", "--card"]) {
+    const noFolder = path.join(dir, `no-inspect${flag}`);
+    const r = cli("inspect", "--model", model, flag, path.join(noFolder, "o"));
+    check(
+      `inspect: a ${flag} in a missing folder is a usage error naming the folder`,
+      r.code === 1 && r.err.includes(`the folder of ${flag} does not exist: ${noFolder}`),
+      `exit ${r.code}: ${r.err.trim()}`,
+    );
+    check(`inspect ${flag}: the refusal comes before any output`, r.out === "", r.out.slice(0, 80));
+    check(`inspect ${flag}: the refusal makes no folder`, !fs.existsSync(noFolder));
+  }
 
   // Without --out-dir the folder is the model's own: a missing one means the
   // --model path is wrong, so the message must be about --model.

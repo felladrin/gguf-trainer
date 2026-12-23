@@ -6,6 +6,7 @@
 /out/
 /data/
 /demo-out/
+/demo-out.run.json
 # Downloaded base checkpoints, converted on the way in.
 /base/
 

@@ -6,7 +6,7 @@
 // caller is a script or an agent, not a person squinting at a table.
 
 import { existsSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { readGGUFFileHeader } from "../gguf/gguf.ts";
 import type { GGUFInfo } from "../gguf/gguf.ts";
 import { QUANT_NAMES } from "../gguf/quantize.ts";
@@ -36,6 +36,13 @@ async function run(v: Values) {
   const path = v.str("model");
   if (!v.has("card") && (v.has("evals") || v.has("data-card"))) {
     die("--evals and --data-card need --card: they only add to the model card");
+  }
+  // Before the header is read, as pretrain refuses a missing --out folder: the
+  // write would end the run with a raw ENOENT, and nothing printed before it.
+  for (const flag of ["dump-tokenizer", "card"]) {
+    if (!v.has(flag)) continue;
+    const outDir = dirname(resolve(v.str(flag)));
+    if (!existsSync(outDir)) die(`the folder of --${flag} does not exist: ${outDir}`);
   }
   // The header alone: everything printed here is metadata, tensor names, dims
   // and types. The desktop app runs this on every model page view, and a full

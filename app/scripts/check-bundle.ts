@@ -6,8 +6,8 @@
 // A stable build keeps the app inside a .tar.zst that its launcher unpacks on
 // first run. This unpacks the engine and the Bun binary from it with Bun's own
 // zstd and tar, so no system tar or zstd is needed on any OS. A build with no
-// .tar.zst in it is searched as it is. CI runs this after the build on Linux,
-// macOS and Windows. On Windows the build folder also holds the installer as a
+// .tar.zst in it is searched as it is. CI runs this after the build on Linux
+// and Windows. On Windows the build folder also holds the installer as a
 // .tar.zst; the app's own archive is the one under a Resources folder.
 
 import {
@@ -16,6 +16,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -25,18 +27,73 @@ import { parseFailureTable } from "../src/shared/failures.ts";
 
 const appDir = resolve(import.meta.dir, "..");
 
-function buildDir(): string {
-  const arg = Bun.argv[2];
-  if (arg) return resolve(arg);
-  const root = join(appDir, "build");
+/** The one build/stable-* folder under `root` (app/build): there is one per system. */
+export function stableBuild(root: string): string {
   const found = existsSync(root) ? readdirSync(root).filter((d) => d.startsWith("stable-")) : [];
   if (found.length !== 1) {
     throw new Error(
       `expected one build/stable-* folder, found ${found.length} (${found.join(", ")}): ` +
-        `pass the build folder`,
+        `build it with bunx electrobun build --env=stable, or pass its path`,
     );
   }
   return join(root, found[0]);
+}
+
+/** The launcher a built app starts from, or null: Contents/MacOS/launcher in a
+ * macOS bundle, bin/launcher on Linux, bin/launcher.exe on Windows. */
+export function launcherIn(app: string): string | null {
+  return ["Contents/MacOS/launcher", "bin/launcher", "bin/launcher.exe"]
+    .map((p) => join(app, p))
+    .find((p) => existsSync(p)) ?? null;
+}
+
+/** The app in a build folder: the one entry with a launcher. A macOS build also
+ * holds its .dmg there, and a Windows build its installer. */
+export function builtApp(dir: string): string {
+  const apps = readdirSync(dir).map((e) => join(dir, e)).filter((p) => launcherIn(p) !== null);
+  if (apps.length !== 1) {
+    throw new Error(`expected one app with a launcher in ${dir}, found ${apps.length}`);
+  }
+  return apps[0];
+}
+
+/** HOME and the XDG folders, all inside `home`. The Linux launcher installs the app
+ * into $XDG_DATA_HOME (by default ~/.local/share), with a shortcut in the
+ * applications menu and on the Desktop; it also reads XDG_CACHE_HOME and
+ * XDG_STATE_HOME. */
+export function scratchHome(home: string): Record<string, string> {
+  return {
+    HOME: home,
+    XDG_DATA_HOME: join(home, ".local", "share"),
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_CACHE_HOME: join(home, ".cache"),
+    XDG_STATE_HOME: join(home, ".local", "state"),
+  };
+}
+
+/** The running processes whose executable is inside `dir` (Linux): a launcher,
+ * the installed app and its Bun. A process that only names `dir` in its
+ * arguments, as a `tail -F` on the results file does, is not one of them. */
+export function processesIn(dir: string): number[] {
+  const root = `${realpathSync(dir)}/`;
+  const pids: number[] = [];
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      if (readlinkSync(`/proc/${entry}/exe`).startsWith(root)) pids.push(+entry);
+    } catch (e) {
+      // ENOENT: the process ended after the listing. EACCES: another user's
+      // process, or a kernel thread, whose executable is not shown.
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "EACCES") throw e;
+    }
+  }
+  return pids;
+}
+
+function buildDir(): string {
+  const arg = Bun.argv[2];
+  return arg ? resolve(arg) : stableBuild(join(appDir, "build"));
 }
 
 /** Every file under `dir`, as paths with forward slashes. */

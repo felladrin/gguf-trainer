@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Pinned rather than `latest`: Bun has no LTS line, so `latest` would turn
-      # this red on a release date rather than on a change. 1.4.5 is what
+      # this red on a release date rather than on a change. 1.5.0 is what
       # @types/bun in package.json describes.
       - uses: oven-sh/setup-bun@v2
         with:

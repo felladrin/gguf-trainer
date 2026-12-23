@@ -10,7 +10,7 @@ I trained [Minueza-3-95M-Base](https://huggingface.co/Felladrin/Minueza-3-95M-Ba
 
 ## Requirements
 
-Bun (CI uses 1.4.5), and one install step: `bun install`. Bun has no WebGPU of its own, so that step fetches it as a native addon: dawn.node, from the [`webgpu`](https://github.com/dawn-gpu/node-webgpu) npm package, built by the Dawn team. On Linux, dawn.node also needs the Vulkan loader. There's no build step.
+Bun (CI uses 1.5.0), and one install step: `bun install`. Bun has no WebGPU of its own, so that step fetches it as a native addon: dawn.node, from the [`webgpu`](https://github.com/dawn-gpu/node-webgpu) npm package, built by the Dawn team. On Linux, dawn.node also needs the Vulkan loader. There's no build step.
 
 Looking for the version that runs on Deno? It's [v1.0.0](https://github.com/felladrin/gguf-trainer/releases/tag/v1.0.0), the code that trained Minueza-3.
 
@@ -32,11 +32,13 @@ bun cli.ts demo     # trains a tiny model on the GPU, exports 3 GGUFs, verifies 
 bun cli.ts help     # every command
 ```
 
-To continue training a published model:
+To continue training a published model on your own text (`your.txt`):
 
 ```sh
 bun cli.ts fetch-model --repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf --out-dir base
 bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
+bun cli.ts tokenize --text your.txt --tokenizer base/tokenizer.json --out your
+mkdir -p out
 bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
   --resume base/Minueza-3-95M-Base.F32.gguf \
   --hidden 640 --layers 12 --steps 5000 --seq-len 2048 --batch 8
@@ -52,12 +54,12 @@ To run it from a checkout, after the `bun install` above:
 cd app
 bun install                          # the app's own dev dependencies, Electrobun and its types
 bunx electrobun dev                  # builds the app and opens its window
-bunx electrobun build --env=stable   # the packaged app, in app/build/stable-macos-arm64/
+bunx electrobun build --env=stable   # the packaged app, in app/build/stable-<system>/
 ```
 
-The first `bunx electrobun` downloads Electrobun's toolchain into `~/.hutch`. The build also writes a `.dmg` to `app/artifacts/`.
+The first `bunx electrobun` downloads Electrobun's toolchain into `~/.hutch`. The build writes the app to `app/build/stable-linux-x64/`, `stable-win-x64/` or `stable-macos-arm64/`, and its installer to `app/artifacts/` (a `.dmg` on macOS).
 
-Its limits, for now. It is verified on macOS arm64 only: the Linux and Windows builds are not verified yet. The packaged app is not signed with a Developer ID and not notarized; it has an ad-hoc signature only. The app does not train in its own process: each job is a CLI child process (`bun --no-install cli.ts <command> <flags>`), so a crash or an out-of-memory error ends that job and nothing else, and only one job that needs the GPU runs at a time.
+Its limits, for now. On Linux, the app's self-test (`bun run selftest dev` and `packaged` in `app/`) passes for the dev app and the packaged build, headless under Xvfb with WebKitGTK. The packaged Linux app installs itself under `~/.local/share` the first time it opens, with a shortcut in the applications menu, and one on the Desktop when `~/Desktop` exists. The Windows build is made in CI, where its bundled engine runs, but it has not been opened yet. macOS arm64 was last verified with v2.0.0, and CI no longer builds it. The packaged app is not signed: on macOS it has an ad-hoc signature only, with no Developer ID and no notarization. The app does not train in its own process: each job is a CLI child process (`bun --no-install cli.ts <command> <flags>`), so a crash or an out-of-memory error ends that job and nothing else, and only one job that needs the GPU runs at a time.
 
 ## Base models to fine-tune
 
@@ -85,6 +87,7 @@ What rules a model out, in the order worth checking. **Architecture** first, sin
 Checking one that's not listed takes a single command. Convert it with llama.cpp's `convert_hf_to_gguf.py`, then:
 
 ```sh
+mkdir -p data
 bun cli.ts inspect --model your-base.gguf --dump-tokenizer data/your-base.tokenizer.json
 ```
 

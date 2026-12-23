@@ -1,18 +1,23 @@
 // Run the app's self-test (src/bun/selftest.ts) and print what it found.
 //
 //   bun scripts/selftest.ts dev                 build and run the dev app (electrobun dev)
-//   bun scripts/selftest.ts packaged [APP]      run a built app, by default
-//                                               build/stable-macos-arm64/GGUF Trainer.app
+//   bun scripts/selftest.ts packaged [APP]      run a built app, by default the one
+//                                               in build/stable-* (GGUF Trainer.app on
+//                                               macOS, GGUFTrainer on Linux)
 //
 // The app opens its window, drives it through the real UI and quits itself;
 // this waits for that and prints one line per step. Exit 0 only when every
 // asserted step passed. A packaged app is copied into a temporary folder first,
 // because its first launch unpacks itself in place, and the build stays as built.
 // Its workspace and data folders are temporary too: nothing touches Documents.
+// On Linux the launcher installs the app instead, under the home folder, starts
+// the installed copy in a session of its own and exits. So HOME points into the
+// temporary folder there, and the app is whatever runs from that folder.
 
-import { cpSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { builtApp, launcherIn, processesIn, scratchHome, stableBuild } from "./check-bundle.ts";
 
 const appDir = resolve(dirname(Bun.main), "..");
 const [mode, appArg] = Bun.argv.slice(2);
@@ -24,24 +29,39 @@ if (mode !== "dev" && mode !== "packaged") {
 const scratch = mkdtempSync(join(tmpdir(), "gguf-trainer-selftest-run-"));
 const results = join(scratch, "results.jsonl");
 
+const env: Record<string, string | undefined> = { ...Bun.env, GGUF_TRAINER_APP_SELFTEST: results };
+const installs = mode === "packaged" && process.platform === "linux";
+if (installs) {
+  const home = join(scratch, "home");
+  mkdirSync(home);
+  Object.assign(env, scratchHome(home));
+}
+
 let argv: string[];
 if (mode === "dev") {
   argv = [process.execPath, "run", "dev"];
 } else {
-  const built = resolve(appArg ?? join(appDir, "build/stable-macos-arm64/GGUF Trainer.app"));
-  if (!existsSync(built)) {
-    console.error(`no app at ${built}: build it with bunx electrobun build --env=stable`);
+  let built: string;
+  try {
+    built = resolve(appArg ?? builtApp(stableBuild(join(appDir, "build"))));
+  } catch (e) {
+    console.error((e as Error).message);
+    process.exit(1);
+  }
+  const launcher = launcherIn(built);
+  if (!launcher) {
+    console.error(`no app launcher in ${built}: build it with bunx electrobun build --env=stable`);
     process.exit(1);
   }
   const copy = join(scratch, basename(built));
   cpSync(built, copy, { recursive: true, verbatimSymlinks: true });
-  argv = [join(copy, "Contents/MacOS/launcher")];
+  argv = [join(copy, relative(built, launcher))];
 }
 
 console.log(`self-test (${mode}): ${argv.join(" ")}\nresults: ${results}`);
 const proc = Bun.spawn(argv, {
   cwd: appDir,
-  env: { ...Bun.env, GGUF_TRAINER_APP_SELFTEST: results },
+  env,
   stdout: "inherit",
   stderr: "inherit",
   // Its own process group: the app, and whatever it started, can be ended
@@ -60,6 +80,23 @@ const read = (): Entry[] =>
     ? readFileSync(results, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
     : [];
 
+const launcherRuns = () => proc.exitCode === null && proc.signalCode === null;
+// The installed Linux app runs in a session of its own, out of the launcher's
+// process group: it is found by the folder its executables run from. The
+// launcher counts too, because until its exec it still runs this script's Bun.
+const running = () => launcherRuns() || (installs && processesIn(scratch).length > 0);
+function end() {
+  if (launcherRuns()) process.kill(-proc.pid, "SIGTERM");
+  if (!installs) return;
+  for (const pid of processesIn(scratch)) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+    }
+  }
+}
+
 // The app has its own 30-minute limit; this one is the backstop for an app that
 // never started the self-test at all.
 const deadline = Date.now() + 35 * 60_000;
@@ -74,10 +111,10 @@ for (;;) {
   }
   printed = entries.length;
   if (entries.some((e) => e.done !== undefined)) break;
-  if (proc.exitCode !== null || proc.signalCode !== null) break;
+  if (!running()) break;
   if (Date.now() > deadline) {
     console.error("the app never finished the self-test: ending it");
-    process.kill(-proc.pid, "SIGTERM");
+    end();
     break;
   }
   await Bun.sleep(500);
@@ -85,13 +122,11 @@ for (;;) {
 
 // It quits itself after the last step. A dev session or a launcher that stays
 // behind afterwards is this script's to end.
-const exited = await Promise.race([
-  proc.exited.then(() => true),
-  Bun.sleep(60_000).then(() => false),
-]);
-if (!exited) {
-  console.log("the app did not exit within a minute of finishing: ending its process group");
-  process.kill(-proc.pid, "SIGTERM");
+const quitBy = Date.now() + 60_000;
+while (running() && Date.now() < quitBy) await Bun.sleep(500);
+if (running()) {
+  console.log("the app did not exit within a minute of finishing: ending it");
+  end();
 }
 
 const entries = read();
