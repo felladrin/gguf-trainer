@@ -682,6 +682,36 @@ try {
       );
     }
 
+    // A file with no record (an older checkpoint) cannot be read as finished, so the
+    // range check refuses --start-step at its last step: nothing is left to train.
+    const noRecordPath = path.join(dir, "no-record.gguf");
+    fs.writeFileSync(
+      noRecordPath,
+      gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f32" }).build(),
+    );
+    const lastStep = cli(
+      "pretrain",
+      "--data",
+      "missing.tokens",
+      "--out",
+      "last-out.gguf",
+      "--resume",
+      noRecordPath,
+      "--steps",
+      "8",
+      "--start-step",
+      "7",
+    );
+    check(
+      "CLI refuses --start-step at the last step of a file with no record, before the adapter",
+      lastStep.exitCode === 1 &&
+        lastStep.stderr.toString().includes(
+          "--start-step 7 leaves no step to train: the checkpoint after step 7 holds all 8 steps " +
+            "of its schedule. Pass --start-step 0",
+        ) && !lastStep.stdout.toString().includes("Device:"),
+      `code=${lastStep.exitCode} ${lastStep.stderr.toString().trim()}`,
+    );
+
     const warmOverride = cli(
       "finetune",
       "--data",
