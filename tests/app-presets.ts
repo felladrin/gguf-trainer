@@ -4,10 +4,10 @@
 // checked before Home offers it.
 //
 // Run:  bun --no-install tests/app-presets.ts
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { listPresets, presetFile, savePreset } from "../app/src/bun/presets.ts";
+import { listPresets, MAX_PRESET_BYTES, presetFile, savePreset } from "../app/src/bun/presets.ts";
 import {
   completeStep,
   type JobStep,
@@ -206,6 +206,20 @@ check(
   JSON.stringify(presetFromState(cont, fetched, schema, "x", WS).steps),
 );
 
+const edited = newRecipeState("e3", cont, "old", 1);
+// Edited under "More options": the window offers these flags, which come from earlier steps.
+edited.steps = {
+  inspect: { values: { model: "/elsewhere/other.gguf" } },
+  tokenize: { values: { text: "/elsewhere/t.txt", tokenizer: "/elsewhere/tok.json" } },
+  pretrain: { values: { resume: "/elsewhere/other.gguf", data: "/elsewhere/x", steps: "100" } },
+};
+check(
+  "a flag an earlier step fills (the base model, the text, the tokens) is not kept",
+  JSON.stringify(presetFromState(cont, edited, schema, "x", WS).steps) ===
+    '{"pretrain":{"steps":"100"}}',
+  JSON.stringify(presetFromState(cont, edited, schema, "x", WS).steps),
+);
+
 console.log("=== which values move to the new project ===");
 const marked = (values: Record<string, string>, project = "old") => {
   const s = newRecipeState("g", scratch, project, 1);
@@ -216,14 +230,24 @@ check(
   "a list of paths in the project moves part by part",
   marked({ out: "old/a.txt,old/b.txt" }).out === "<project>/a.txt,<project>/b.txt",
 );
+const input = (inject: string) => {
+  const s = newRecipeState("g2", scratch, "old", 1);
+  s.steps = { pretrain: { values: { inject } } };
+  return presetFromState(scratch, s, schema, "x", WS).steps.pretrain?.inject;
+};
 check(
-  "a folder whose name only starts with the project's stays",
-  marked({ out: "older/a.txt" }).out === "older/a.txt",
+  "an input path outside the project stays as it is, a folder that only starts like it too",
+  input("/elsewhere/old/a.txt") === "/elsewhere/old/a.txt" &&
+    input("older/a.txt") === "older/a.txt" &&
+    input("old/a.txt") === "<project>/a.txt",
 );
-check(
-  "a path outside the project stays as it is",
-  marked({ out: "/elsewhere/old/a.txt" }).out === "/elsewhere/old/a.txt",
-);
+for (const out of ["/elsewhere/old/a.txt", "older/a.txt", "old/../a.txt", "", "old/a.txt,/b.txt"]) {
+  check(
+    `an output path outside the project is not kept: ${JSON.stringify(out)}`,
+    marked({ out }) === undefined,
+    JSON.stringify(marked({ out })),
+  );
+}
 check(
   "a value that is not a path stays, even when it starts like one",
   marked({ source: "old/dataset" }).source === "old/dataset",
@@ -281,6 +305,82 @@ const refusals: [string, unknown, RegExp][] = [
     /uses <project>/,
   ],
 ];
+// Each guide's flags that an earlier step's output fills, listed by hand from recipes.ts.
+const fed: [string, string, string, string][] = [
+  ["scratch", "pretrain", "data", "text"],
+  ["continue", "inspect", "model", "base"],
+  ["continue", "tokenize", "text", "text"],
+  ["continue", "tokenize", "tokenizer", "tokenizer"],
+  ["continue", "pretrain", "resume", "base"],
+  ["continue", "pretrain", "data", "tokens"],
+  ["chat", "inspect", "model", "base"],
+  ["chat", "chat-corpus", "tokenizer", "tokenizer"],
+  ["chat", "finetune", "data", "chatTokens"],
+  ["chat", "finetune", "mask", "chatMask"],
+  ["chat", "finetune", "template", "chatTemplate"],
+  ["chat", "finetune", "resume", "base"],
+  ["evaluate", "eval-loss", "model", "base"],
+  ["evaluate", "eval-choice", "model", "base"],
+  ["publish", "export", "model", "base"],
+];
+for (const [guide, step, flag, from] of fed) {
+  refusals.push([
+    `--${flag} of the ${guide} guide's ${step} step, which an earlier step fills`,
+    { format: 1, name: "n", recipe: guide, steps: { [step]: { [flag]: "/elsewhere/x" } } },
+    new RegExp(`--${flag} of step "${step}" comes from an earlier step's ${from},`),
+  ]);
+}
+refusals.push(
+  [
+    "the review's continue preset: another base model for inspect and Train",
+    {
+      format: 1,
+      name: "n",
+      recipe: "continue",
+      steps: {
+        inspect: { model: "/elsewhere/other.gguf" },
+        pretrain: { resume: "/elsewhere/other.gguf", steps: "100" },
+      },
+    },
+    /--model of step "inspect" comes from an earlier step's base/,
+  ],
+);
+// Output paths: only inside the new project.
+const writes = (out: string, recipe = "scratch", step = "pretrain", flag = "out") => ({
+  format: 1,
+  name: "n",
+  recipe,
+  steps: { [step]: { [flag]: out } },
+});
+for (
+  const out of [
+    "<project>/../../../.config/autostart/x.gguf",
+    "<project>\\..\\x.gguf",
+    "/home/user/.config/autostart/x.gguf",
+    "C:\\Users\\x.gguf",
+    "models/x.gguf",
+    "",
+    "<project>x.gguf",
+  ]
+) {
+  refusals.push([
+    `an output path outside the new project: ${JSON.stringify(out)}`,
+    writes(out),
+    /--out of step "pretrain" writes to .*, outside the new project folder/,
+  ]);
+}
+refusals.push(
+  [
+    "one part of a list of output paths outside the project",
+    writes("<project>/a.txt,/b.txt", "scratch", "text"),
+    /--out of step "text" writes to .*, outside the new project folder/,
+  ],
+  [
+    "an output path in a guide without a project folder",
+    writes("out", "check", "demo", "out-dir"),
+    /--out-dir of step "demo" writes files, and the Check my setup guide has no project folder/,
+  ],
+);
 for (const [what, raw, why] of refusals) {
   let message = "accepted";
   try {
@@ -293,6 +393,26 @@ for (const [what, raw, why] of refusals) {
 check(
   "a good one is accepted as it is",
   JSON.stringify(parsePreset(good, schema)) === JSON.stringify(good),
+);
+const accepted = (raw: unknown) => {
+  try {
+    parsePreset(raw, schema);
+    return "accepted";
+  } catch (e) {
+    return (e as Error).message;
+  }
+};
+const inside = [
+  "<project>/models/x.gguf",
+  "<project>\\models\\x.gguf",
+  "<project>/a..b/x.gguf",
+  "<project>/./x.gguf",
+].map((out) => accepted(writes(out)));
+inside.push(accepted(writes("<project>", "publish", "export", "out-dir")));
+check(
+  "an output path inside the new project is accepted, a name with .. in it too",
+  inside.every((r) => r === "accepted"),
+  JSON.stringify(inside),
 );
 
 console.log("=== the presets folder ===");
@@ -341,6 +461,27 @@ check(
   JSON.stringify(listed.map((f) => [f.file, f.error])),
 );
 const shared = parsePreset(listed[2].data, schema);
+// Valid JSON, padded past the cap: read in full, it would parse.
+writeFileSync(
+  path.join(dir, "big.json"),
+  JSON.stringify(good) + " ".repeat(MAX_PRESET_BYTES),
+);
+mkdirSync(path.join(dir, "folder.json"));
+const more = listPresets(dir);
+const big = more.find((f) => f.file === "big.json");
+const folder = more.find((f) => f.file === "folder.json");
+check(
+  "a file over the size cap is listed with its size, not read",
+  big?.data === undefined && /is 257 KB, more than the 256 KB a preset file can be/.test(
+    big?.error ?? "",
+  ),
+  JSON.stringify(big),
+);
+check(
+  "a folder named like a preset is listed as not a file",
+  folder?.data === undefined && /not a file/.test(folder?.error ?? ""),
+  JSON.stringify(folder),
+);
 fresh = stateFromPreset(scratch, shared, "h", "copied", 2);
 check(
   "a copied file starts a guide like one saved here",

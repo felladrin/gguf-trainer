@@ -517,10 +517,12 @@ refuses a project folder or `notes.md` that resolves outside the workspace.
 
 A guide's "Save as preset" writes `<userData>/presets/<name>.json`: the recipe id, each job step's
 changed values and the size step's choice, never the base model (picked, or the step that fetches
-it), a step's own file or a flag `inspect` locked. A path inside the old project is stored as
-`<project>/...` and lands in the new project when Home starts a guide from the preset. Home lists
-every `.json` in that folder, a copied one too, after `parsePreset` checks it against this app's
-recipes and CLI.
+it), a step's own file, a flag an earlier step's output fills (found by running the step's
+`prefill`) or a flag `inspect` locked. A path inside the old project is stored as `<project>/...`
+and lands in the new project when Home starts a guide from the preset; an output path is kept only
+there, with no `..` segment. Home lists every `.json` in that folder, a copied one too, after
+`parsePreset` checks it against this app's recipes and CLI, and refuses the same values. A file
+over 256 KB, or one that is not a regular file, is listed with why and never read.
 
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the

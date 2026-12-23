@@ -749,8 +749,9 @@ export const PROJECT_MARK = "<project>";
 /**
  * A guide's settings, to start another guide of the same recipe with them: what
  * the user changed on each job step and the size step's choice. Never a picked
- * file, a step's own file (`alternative`), the step that sets the base model or a
- * locked flag: those come from the new guide's base and machine.
+ * file, a step's own file (`alternative`), the step that sets the base model, a
+ * flag an earlier step fills or a locked flag: those come from the new guide's
+ * base and machine. Output paths are only ever inside the new project.
  */
 export interface Preset {
   format: 1;
@@ -765,6 +766,31 @@ export interface Preset {
 /** A step that sets the base model: picks it, or fetches it with the own file as the other choice. */
 const setsBase = (step: RecipeStep) =>
   step.kind === "pick" || (step.kind === "job" && step.alternative?.output === "base");
+
+/**
+ * The flags a job step fills from earlier steps' outputs (the base model, the
+ * text, the token files), each with the output's name: the step's own prefill,
+ * run on outputs that read as their names.
+ */
+function fedFlags(step: JobStep, schema: CliSchema): Map<string, string> {
+  const outputs = new Proxy({}, {
+    get: (_t, k) => (typeof k === "string" ? `<output:${k}>` : undefined),
+  }) as Outputs;
+  const fed = new Map<string, string>();
+  for (const [flag, v] of Object.entries(step.prefill({ project: "", outputs, schema }))) {
+    const from = typeof v === "string" ? /<output:([^>]+)>/.exec(v)?.[1] : undefined;
+    if (from) fed.set(flag, from);
+  }
+  return fed;
+}
+
+/** Whether every comma-separated part is `<project>` or under it, with no ".." segment. */
+const inProject = (value: string) =>
+  value.split(",").every((part) => {
+    const p = part.trim();
+    return (p === PROJECT_MARK || p.startsWith(`${PROJECT_MARK}/`) ||
+      p.startsWith(`${PROJECT_MARK}\\`)) && !p.split(/[\\/]/).includes("..");
+  });
 
 /** Each comma-separated path under `project` (workspace-relative or absolute), with PROJECT_MARK for it. */
 function markProject(value: string, project: string, workspace: string): string {
@@ -797,13 +823,16 @@ export function presetFromState(
     const locked = new Set(
       (step.locked?.(ctx)?.argv ?? []).filter((t) => t.startsWith("--")).map((t) => t.slice(2)),
     );
+    const fed = fedFlags(step, schema);
     const kept: FormValues = {};
     for (const [k, v] of Object.entries(s.steps[step.id]?.values ?? {})) {
-      if (locked.has(k)) continue;
-      const isPath = cmd.flags.find((f) => f.name === k)?.path;
-      kept[k] = typeof v === "string" && isPath && s.project
+      if (locked.has(k) || fed.has(k)) continue;
+      const path = cmd.flags.find((f) => f.name === k)?.path;
+      const value = typeof v === "string" && path && s.project
         ? markProject(v, s.project, workspace)
         : v;
+      if (path?.endsWith("-out") && !(recipe.project && inProject(String(value)))) continue;
+      kept[k] = value;
     }
     if (Object.keys(kept).length) steps[step.id] = kept;
   }
@@ -843,11 +872,31 @@ export function parsePreset(raw: unknown, schema: CliSchema): Preset {
     }
     if (!isObject(values)) throw new Error(`step "${id}" is not an object`);
     const cmd = command(schema, step.command);
+    const fed = fedFlags(step, schema);
     for (const [k, v] of Object.entries(values)) {
       const flag = cmd.flags.find((f) => f.name === k);
       if (!flag) throw new Error(`${cmd.name} has no flag --${k}`);
       if (typeof v !== (flag.type === "boolean" ? "boolean" : "string")) {
         throw new Error(`--${k} of step "${id}" is ${JSON.stringify(v)}`);
+      }
+      if (fed.has(k)) {
+        throw new Error(
+          `--${k} of step "${id}" comes from an earlier step's ${fed.get(k)}, ` +
+            "which a preset leaves to the new guide",
+        );
+      }
+      // A file from elsewhere writes only into the new project, never beside it.
+      if (flag.path?.endsWith("-out")) {
+        if (!recipe.project) {
+          throw new Error(
+            `--${k} of step "${id}" writes files, and the ${recipe.title} guide has no project folder`,
+          );
+        }
+        if (!inProject(v as string)) {
+          throw new Error(
+            `--${k} of step "${id}" writes to ${JSON.stringify(v)}, outside the new project folder`,
+          );
+        }
       }
       if (!recipe.project && typeof v === "string" && v.includes(PROJECT_MARK)) {
         throw new Error(`--${k} uses ${PROJECT_MARK}, but the ${recipe.title} guide has none`);
