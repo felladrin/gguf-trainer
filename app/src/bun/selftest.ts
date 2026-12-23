@@ -533,7 +533,6 @@ async function driver(cfg: DriverConfig): Promise<void> {
         };
       },
     ],
-
     [
       "i",
       "Models lists the workspace's files with inspect's facts, and a row opens the model page",
@@ -585,6 +584,74 @@ async function driver(cfg: DriverConfig): Promise<void> {
               broken ? cells(broken).join(" | ") : "not listed"
             }; its pretrain link opened ` +
             `"${linked}"; a click on its row opened "${opened}"`,
+        };
+      },
+    ],
+
+    [
+      "j",
+      "A project's guide page keeps notes in its notes.md; a guide without a project has no Notes box",
+      async () => {
+        const guide = () =>
+          [...document.querySelectorAll("#guides .nav-item")].find((b) =>
+            text(b).endsWith(": fails")
+          );
+        const notes = () =>
+          until("the Notes box, read from the file", () => {
+            const b = document.getElementById("notes") as HTMLTextAreaElement | null;
+            return b && !b.disabled ? b : null;
+          });
+        const home = async () => {
+          await click("Home", () => buttonNamed("Home", document.getElementById("top-nav")!));
+          await until("the home page", () => main().querySelector(".cards .card"));
+        };
+        // A reopened page shows a failed save's text too, so each reopen also checks that the
+        // box reports no failed save.
+        const errors: string[] = [];
+        const errorLine = () => text(main().querySelector(".notes .field-error"));
+        const first = "Run 1 failed: three words are too few for one training window.";
+        const second = "Next: a longer corpus.";
+
+        await click("the failed guide in the sidebar", guide);
+        let box = await notes();
+        const atFirst = box.value;
+        fill(box, first);
+        // The window is often not focused here, so focus() and blur() would fire nothing.
+        box.dispatchEvent(new FocusEvent("blur"));
+        await home();
+        await click("the failed guide again", guide);
+        box = await notes();
+        const afterBlur = box.value;
+        errors.push(errorLine());
+        fill(box, `${first}\n${second}`);
+        await home(); // closes the guide page without leaving the box
+        await click("the failed guide a third time", guide);
+        box = await notes();
+        const afterClose = box.value;
+        errors.push(errorLine());
+
+        const without: string[] = [];
+        for (const title of ["Check my setup", "Evaluate a model"]) {
+          await home();
+          await click(
+            `the ${title} card`,
+            () =>
+              [...main().querySelectorAll(".cards .card")].find((c) =>
+                text(c.querySelector(".card-title")) === title
+              ),
+          );
+          await until(`the ${title} guide page`, () => heading() === title);
+          if (!document.getElementById("notes")) without.push(title);
+        }
+        return {
+          pass: atFirst === "" && afterBlur === first && afterClose === `${first}\n${second}` &&
+            without.length === 2 && errors.every((e) => e === ""),
+          evidence: `a new project's box held ${JSON.stringify(atFirst)}; after typing and ` +
+            `leaving the box, the reopened page read ${JSON.stringify(afterBlur)}; after one ` +
+            `more line and closing the page, it read ${JSON.stringify(afterClose)}; no Notes ` +
+            `box on: ${without.join(", ") || "none"}; error line after each reopen: ${
+              JSON.stringify(errors)
+            }`,
         };
       },
     ],

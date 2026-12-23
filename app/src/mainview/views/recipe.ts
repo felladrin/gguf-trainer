@@ -22,6 +22,7 @@ import { go, listen, recipeById, rpc, saveRecipe, state } from "../app.ts";
 import { badge, button, compact, el, kids, note } from "../dom.ts";
 import { field, readonlyRow } from "../fields.ts";
 import { renderChat } from "./chat.ts";
+import { notesBox } from "./notes.ts";
 import { progressBar, statusText } from "./run.ts";
 
 const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -116,6 +117,8 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     return () => {};
   }
   let selected = s.current;
+  // Guides without a project folder (Check my setup, Evaluate) have nowhere to keep notes.
+  const notes = recipe.project && s.project ? notesBox(s.project) : null;
   const stepper = el("ol", { className: "stepper" });
   const panel = el("div", { className: "step-panel" });
   const disposers: (() => void)[] = [];
@@ -145,6 +148,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
         })
         : null,
       el("div", { className: "recipe" }, stepper, panel),
+      notes?.section ?? null,
       remove,
     ),
   );
@@ -761,6 +765,7 @@ export function renderRecipe(id: string, main: HTMLElement): () => void {
     },
   });
   return () => {
+    notes?.dispose();
     stop();
     for (const d of disposers.splice(0)) d();
   };
