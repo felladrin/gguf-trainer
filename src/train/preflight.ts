@@ -13,6 +13,7 @@ import { requireGPU } from "../backend/webgpu.ts";
 import { assertCorpusFitsVocab, type TokenSource } from "../data/tokens.ts";
 import type { GGUFHeader } from "../gguf/gguf.ts";
 import type { Architecture, ModelConfig } from "../model/arch.ts";
+import { windowShortfall } from "./trainer.ts";
 import {
   type AdapterId,
   parseManifest,
@@ -379,7 +380,8 @@ export function reportMachine(report: unknown): {
 /** The corpus as the run will read it, or the raw text it would tokenize first. */
 export type PreflightData =
   | { tokens: TokenSource; path: string; mask: string | undefined }
-  | { pending: string };
+  // mostTokens: an upper bound on what the run will tokenize, when the caller has one.
+  | { pending: string; path: string; mostTokens: number | undefined };
 
 export interface PreflightInput {
   // oxlint-disable-next-line typescript/no-explicit-any
@@ -417,19 +419,41 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
   const params = arch.paramCount(cfg);
 
   if ("pending" in p.data) {
-    add({ name: "data", status: "WARN", detail: p.data.pending });
+    const short = p.data.mostTokens === undefined
+      ? null
+      : windowShortfall(p.data.mostTokens, p.seqLen);
+    add(
+      short
+        ? {
+          name: "data",
+          status: "FAIL",
+          detail: `${p.data.path} is not tokenized yet, and holds at most ${short.detail}`,
+          fix: "a larger corpus, or a smaller --seq-len",
+        }
+        : { name: "data", status: "WARN", detail: p.data.pending },
+    );
   } else {
     // The stamp and mask checks ran on the way here; this adds the id scan the run
     // does only after the GPU is requested.
     try {
       assertCorpusFitsVocab(p.data.tokens, cfg.vocabSize, p.data.path);
-      add({
-        name: "data",
-        status: "PASS",
-        detail: `${p.data.path}: ${p.data.tokens.length} tokens, every id under vocab ` +
-          `${cfg.vocabSize}, tokenizer stamp matches` +
-          (p.data.mask ? `, mask ${p.data.mask} has the same count` : ""),
-      });
+      const short = windowShortfall(p.data.tokens.length, p.seqLen);
+      add(
+        short
+          ? {
+            name: "data",
+            status: "FAIL",
+            detail: `${p.data.path}: ${short.detail}`,
+            fix: short.fix,
+          }
+          : {
+            name: "data",
+            status: "PASS",
+            detail: `${p.data.path}: ${p.data.tokens.length} tokens, every id under vocab ` +
+              `${cfg.vocabSize}, tokenizer stamp matches` +
+              (p.data.mask ? `, mask ${p.data.mask} has the same count` : ""),
+          },
+      );
     } catch (e) {
       add({
         name: "data",

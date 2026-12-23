@@ -61,8 +61,10 @@ try {
     "1",
     "--head-dim",
     "16",
+    // One window (--seq-len + 1 tokens) has to fit this small corpus, or the run
+    // refuses it before it reaches the LoRA guard.
     "--seq-len",
-    "64",
+    "16",
     "--batch",
     "1",
     "--lora-rank",
