@@ -22,15 +22,21 @@
 // dumps use it) and rejoined with the single EOS token id, so the model sees a
 // clean boundary token between documents instead of the literal characters.
 //
+// The same pass counts what predicts a bad run, for the data card and --json:
+// text bytes per token (how well the tokenizer fits), the share of the vocab
+// that appears, each special token's count, and exact duplicate documents. They
+// are counted while encoding, so the input is still read once.
+//
 // --curriculum-specials is kept for compatibility and is ignored when reusing a
 // tokenizer. ChatML, think and tool specials must already be in that tokenizer;
 // the vocab and embeddings freeze at pretraining.
 
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
+import { Buffer } from "node:buffer";
 import { existsSync, renameSync } from "node:fs";
 import { access, constants } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { fileSize, readFileText, removeIfPresent, writeFileBytes } from "../io.ts";
 import { sharedPath } from "../train/manifest.ts";
 import {
@@ -62,24 +68,110 @@ function fail(msg: string): never {
   throw new UsageError(msg);
 }
 
-/** Encode docs into a growable Uint32Array (a number[] hits V8's max-array-length
- * near 10^8 tokens), one document at a time with EOS between documents. */
-/** How many times `id` occurs in a token file, read in chunks. */
-async function countToken(path: string, bpt: 2 | 4, id: number): Promise<number> {
+/** How many times each id occurs in a token file, read in chunks. */
+async function countTokens(path: string, bpt: 2 | 4, vocabSize: number): Promise<Float64Array> {
   const src = await diskTokenSource(path, bpt);
-  let n = 0;
+  const counts = new Float64Array(vocabSize);
   try {
     for (let off = 0; off < src.length; off += 1 << 20) {
       const w = src.window(off, Math.min(1 << 20, src.length - off));
-      for (let i = 0; i < w.length; i++) if (w[i] === id) n++;
+      for (let i = 0; i < w.length; i++) counts[w[i]]++;
     }
   } finally {
     src.close();
   }
-  return n;
+  return counts;
 }
 
-function encodeDocs(tok: BPETokenizer, docs: string[]): Uint32Array {
+/**
+ * What the encode pass records for the diagnostics: each id's count, and per
+ * document a 64-bit hash of its ids (two 32-bit halves), its UTF-8 bytes and
+ * the stream offset just past its EOS. Equal text encodes to equal ids, so equal
+ * hashes find exact duplicates without keeping the text.
+ */
+interface EncodeLog {
+  counts: Float64Array;
+  hashA: number[];
+  hashB: number[];
+  bytes: number[];
+  end: number[];
+}
+
+/** One murmur3 round of `k` into `h`, so the two seeds give independent halves. */
+function mix(h: number, k: number): number {
+  k = Math.imul(k, 0xcc9e2d51);
+  k = Math.imul((k << 15) | (k >>> 17), 0x1b873593);
+  h ^= k;
+  return (Math.imul((h << 13) | (h >>> 19), 5) + 0xe6546b64) | 0;
+}
+
+/** murmur3's finalizer, with the length folded in. */
+function fmix(h: number, len: number): number {
+  h ^= len;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+/** The diagnostics of one token file, as the card and --json carry them. */
+interface Diagnostics {
+  textBytesPerToken: number;
+  vocabCoverage: number;
+  specialCounts: Record<string, number>;
+  duplicateDocs: number;
+}
+
+/**
+ * The diagnostics of a file holding `tokens` tokens, the documents
+ * [from, to) of `log`, and the id counts `counts`. A document the holdout cut
+ * splits counts whole in both halves, as `docs` does.
+ */
+function diagnose(
+  tok: BPETokenizer,
+  log: EncodeLog,
+  counts: Float64Array,
+  tokens: number,
+  from: number,
+  to: number,
+): Diagnostics {
+  let textBytes = 0;
+  for (let i = from; i < to; i++) textBytes += log.bytes[i];
+  // Sorted by hash, a duplicate sits next to its first copy.
+  const order = Array.from({ length: to - from }, (_, k) => from + k)
+    .sort((a, b) => log.hashA[a] - log.hashA[b] || log.hashB[a] - log.hashB[b]);
+  let duplicateDocs = 0;
+  for (let k = 1; k < order.length; k++) {
+    const a = order[k - 1], b = order[k];
+    if (log.hashA[a] === log.hashA[b] && log.hashB[a] === log.hashB[b]) duplicateDocs++;
+  }
+  let seen = 0;
+  for (let id = 0; id < counts.length; id++) if (counts[id] > 0) seen++;
+  return {
+    textBytesPerToken: textBytes / tokens,
+    vocabCoverage: seen / tok.vocabSize,
+    specialCounts: Object.fromEntries(tok.specials.map((sp) => [sp, counts[tok.idOf(sp)!]])),
+    duplicateDocs,
+  };
+}
+
+/** The diagnostics as one line, plus the special counts on the next. */
+function diagnosticsText(file: string, d: Diagnostics, vocabSize: number): string {
+  const specials = Object.entries(d.specialCounts).map(([sp, n]) => `${sp} ${n}`).join(", ");
+  return `Diagnostics for ${file}: ${d.textBytesPerToken.toFixed(2)} text bytes per token, ` +
+    `${Math.round(d.vocabCoverage * vocabSize)} of ${vocabSize} vocab ids appear ` +
+    `(${(100 * d.vocabCoverage).toFixed(1)}%), ${d.duplicateDocs} exact duplicate ` +
+    `document${d.duplicateDocs === 1 ? "" : "s"}\n  special tokens: ${specials || "none"}`;
+}
+
+/** Encode docs into a growable Uint32Array (a number[] hits V8's max-array-length
+ * near 10^8 tokens), one document at a time with EOS between documents. `offset`
+ * is where this part starts in the whole stream, for `log`. */
+function encodeDocs(
+  tok: BPETokenizer,
+  docs: string[],
+  log: EncodeLog,
+  offset: number,
+): Uint32Array {
   let cap = 1 << 20, n = 0;
   let ids = new Uint32Array(cap);
   const push = (id: number) => {
@@ -91,9 +183,22 @@ function encodeDocs(tok: BPETokenizer, docs: string[]): Uint32Array {
     }
     ids[n++] = id;
   };
+  const { counts } = log;
   for (let i = 0; i < docs.length; i++) {
-    for (const id of tok.encode(docs[i])) push(id);
+    const ids = tok.encode(docs[i]);
+    let a = 0x9747b28c, b = 0x2f0e1d3b;
+    for (const id of ids) {
+      push(id);
+      counts[id]++;
+      a = mix(a, id);
+      b = mix(b, id);
+    }
     push(tok.eosId);
+    counts[tok.eosId]++;
+    log.hashA.push(fmix(a, ids.length));
+    log.hashB.push(fmix(b, ids.length));
+    log.bytes.push(Buffer.byteLength(docs[i], "utf8"));
+    log.end.push(offset + n);
     if (i > 0 && i % 20000 === 0) {
       console.log(`  encoded ${i}/${docs.length} docs (${(i / docs.length * 100).toFixed(0)}%)`);
     }
@@ -203,6 +308,13 @@ async function tokenize(v: Values) {
   const heldPartPath = `${holdoutPath(tokensPath)}.part`;
   const out = await openTokenFile(partPath, bpt);
   let totalTokens = 0, totalChars = 0, totalDocs = 0;
+  const log: EncodeLog = {
+    counts: new Float64Array(tok.vocabSize),
+    hashA: [],
+    hashB: [],
+    bytes: [],
+    end: [],
+  };
   const parts: { path: string; chars: number; docs: number; tokens: number }[] = [];
   const probes: { offset: number; ids: number[] }[] = [];
   let verified = false;
@@ -219,7 +331,7 @@ async function tokenize(v: Values) {
             `${docs.length} docs`,
         );
         const tEnc = Date.now();
-        const ids = encodeDocs(tok, docs);
+        const ids = encodeDocs(tok, docs, log, totalTokens);
         probes.push({ offset: totalTokens, ids: Array.from(ids.subarray(0, 32)) });
         out.write(ids);
         const chars = docs.reduce((s, d) => s + d.length, 0);
@@ -297,7 +409,12 @@ async function tokenize(v: Values) {
   //    With --holdout each half gets its own, counting what that file holds:
   //    every document ends with EOS, so a file's documents are its EOS count,
   //    plus the one the cut splits when it is not at a boundary.
-  const tokenCard = async (path: string, docs: number, part?: "train" | "holdout") => {
+  const tokenCard = async (
+    path: string,
+    docs: number,
+    diag: Diagnostics,
+    part?: "train" | "holdout",
+  ) => {
     const head = await diskTokenSource(path, bpt);
     let firstDoc: number[];
     try {
@@ -321,16 +438,37 @@ async function tokenize(v: Values) {
         .tokenizer,
       date: new Date().toISOString(),
       sample: tok.decode(firstDoc).trim().slice(0, CARD_SAMPLE_CHARS),
+      ...diag,
       ...(part && split ? { split: { part, percent: holdout, atBoundary: split.atBoundary } } : {}),
       inputs,
     });
   };
+  // Each half's counts come from the held-out file, read once (it is the small
+  // half), and the train counts are the rest. Its documents are those that start
+  // before the cut, and the held-out file's those that end after it.
+  let diag: Diagnostics, heldDiag: Diagnostics | null = null;
   if (split) {
-    const heldEos = await countToken(holdoutPath(tokensPath), bpt, tok.eosId);
-    await tokenCard(tokensPath, totalDocs - heldEos + (split.atBoundary ? 0 : 1), "train");
-    await tokenCard(holdoutPath(tokensPath), heldEos, "holdout");
+    const cut = split.train;
+    const heldCounts = await countTokens(holdoutPath(tokensPath), bpt, tok.vocabSize);
+    const trainCounts = log.counts.map((c, id) => c - heldCounts[id]);
+    let trainDocs = 0;
+    while (trainDocs < totalDocs && (trainDocs === 0 ? 0 : log.end[trainDocs - 1]) < cut) {
+      trainDocs++;
+    }
+    let heldFrom = 0;
+    while (heldFrom < totalDocs && log.end[heldFrom] <= cut) heldFrom++;
+    diag = diagnose(tok, log, trainCounts, split.train, 0, trainDocs);
+    heldDiag = diagnose(tok, log, heldCounts, split.holdout, heldFrom, totalDocs);
+    const heldEos = heldCounts[tok.eosId];
+    await tokenCard(tokensPath, totalDocs - heldEos + (split.atBoundary ? 0 : 1), diag, "train");
+    await tokenCard(holdoutPath(tokensPath), heldEos, heldDiag, "holdout");
   } else {
-    await tokenCard(tokensPath, totalDocs);
+    diag = diagnose(tok, log, log.counts, totalTokens, 0, totalDocs);
+    await tokenCard(tokensPath, totalDocs, diag);
+  }
+  console.log(diagnosticsText(basename(tokensPath), diag, tok.vocabSize));
+  if (heldDiag) {
+    console.log(diagnosticsText(basename(holdoutPath(tokensPath)), heldDiag, tok.vocabSize));
   }
   console.log(
     `Card: ${cardPath(tokensPath)}${split ? ` and ${cardPath(holdoutPath(tokensPath))}` : ""} ` +
@@ -349,12 +487,15 @@ async function tokenize(v: Values) {
       tokenCount: split ? split.train : totalTokens,
       chars: totalChars,
       docs: totalDocs,
+      // With --holdout, these describe tokensPath, the train part, as tokenCount does.
+      ...diag,
       holdout: split
         ? {
           percent: holdout,
           path: holdoutPath(tokensPath),
           tokenCount: split.holdout,
           atBoundary: split.atBoundary,
+          ...heldDiag,
         }
         : null,
       seconds,
@@ -373,7 +514,15 @@ export const tokenizeCommand: Command = {
   <out>.tokenizer.json   the vocab and merges, which every later stage MUST reuse verbatim
   <out>.tokens.id        which tokenizer produced the stream; later stages refuse a mismatch
   <out>.tokens.card.json the data card: token and byte counts, vocab size, the tokenizer hash,
-                         a decoded sample, and each part's hash with the card corpus wrote
+                         a decoded sample, the diagnostics below, and each part's hash with
+                         the card corpus wrote
+
+It prints diagnostics, counted while encoding, and writes them into the card and --json:
+textBytesPerToken (UTF-8 bytes of document text per token, EOS included: how well the
+tokenizer fits; not bytesPerToken, the width of one id in the file), vocabCoverage (the
+share of the vocab that appears at least once), specialCounts (each special token's
+count) and duplicateDocs (documents that repeat an earlier one exactly). With --holdout
+each half reports its own file; a document the cut splits counts in both.
 
 Pass --tokenizer to name the base model's tokenizer.json. If a tokenizer.json already sits
 beside the output prefix, it is reused. When neither exists, the command aborts before
