@@ -10,6 +10,7 @@ import {
   type StepLine,
 } from "../../../src/train/progress.ts";
 import type { ResolvedPath } from "./argv.ts";
+import { flagValue } from "./runs.ts";
 
 /** One line of a job's output, as the window shows it. */
 export interface LogLine {
@@ -119,7 +120,7 @@ export function newJob(
   };
 }
 
-const ended = (s: JobState) =>
+const ended = (s: Pick<JobState, "status">) =>
   s.status === "succeeded" || s.status === "failed" || s.status === "cancelled" ||
   s.status === "ended";
 
@@ -226,4 +227,52 @@ export function stepsAtRisk(s: JobState): number | null {
   if (!s.lastStep) return null;
   const base = s.lastCkpt?.step ?? s.firstStep ?? s.lastStep.step;
   return Math.max(0, s.lastStep.step - base);
+}
+
+/** How long a job must have run for its end to show a desktop notification. */
+export const NOTIFY_AFTER_MS = 60_000;
+
+/**
+ * Whether a job's status change from `from` to `to.status` shows a desktop
+ * notification: a running job that ends after running at least NOTIFY_AFTER_MS,
+ * whatever the outcome. A queued job that is cancelled never ran, a short one
+ * (a tiny eval) ends before anyone looks away, and the self-test is the app
+ * driving itself.
+ */
+export function shouldNotify(
+  from: JobStatus,
+  to: Pick<JobState, "status" | "startedAt" | "endedAt">,
+  selftest: boolean,
+): boolean {
+  if (selftest || from !== "running" || !ended(to)) return false;
+  if (to.startedAt === null || to.endedAt === null) return false;
+  return to.endedAt - to.startedAt >= NOTIFY_AFTER_MS;
+}
+
+/**
+ * The notification for a job that ended: the outcome and the command, the file
+ * name of its `--out`, and for a failure the failure-table row's meaning (the
+ * row the run page shows) or else its last `error:` line. `lines` is the end of
+ * its log.
+ */
+export function endNotice(
+  s: JobState,
+  meaning: string | null,
+  lines: string[],
+): { title: string; body: string } {
+  const out = flagValue(s.argv, "out")?.split(/[\\/]/).pop();
+  const lastError = lines.findLast((l) => l.startsWith("error:")) ?? null;
+  const detail = s.status === "failed"
+    ? meaning?.replaceAll("`", "") ?? lastError ?? s.note ??
+      `It exited with code ${s.exitCode ?? "none"}.`
+    : s.status === "ended"
+    ? [
+      "It started before the app last opened, so its outcome is unknown: see its files.",
+      lastError,
+    ].filter((l) => l !== null).join("\n")
+    : null;
+  return {
+    title: `${s.command} ${s.status}`,
+    body: [out, detail].filter((l) => l).join("\n"),
+  };
 }
