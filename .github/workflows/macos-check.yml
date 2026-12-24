@@ -261,8 +261,9 @@ jobs:
       # `open` waits while Gatekeeper's dialog shows (it hung run 1), so it runs
       # in the background, every command has a time limit, and screenshots
       # record each screen. System Events clicks Done, then Open Anyway. The
-      # step fails when Privacy & Security shows no Open Anyway button; what
-      # comes after the click (a password prompt) is reported.
+      # step fails when the text read from the Privacy & Security screenshot
+      # does not show the download blocked with Open Anyway; what comes after
+      # the click (a password prompt) is reported.
       - name: The first open of the downloaded app
         id: gatekeeper
         continue-on-error: true
@@ -330,50 +331,86 @@ jobs:
             open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Security" 2>&1 || echo "open settings exit $?"
             sleep 8
             shot 3-settings
-            cat > "$RUNNER_TEMP/open-anyway.applescript" <<'APPLESCRIPT'
-          tell application "System Events"
-            tell process "System Settings"
-              set frontmost to true
-              set found to {}
-              set target to missing value
-              repeat 6 times
-                set found to {}
-                repeat with e in (entire contents of front window)
-                  try
-                    set r to role of e
-                    if r is "AXStaticText" then
-                      set v to value of e
-                      if v contains "GGUF" then set end of found to v
-                    else if r is "AXButton" then
-                      set n to ""
-                      try
-                        set n to name of e
-                      end try
-                      if n is missing value or n is "" then
-                        try
-                          set n to description of e
-                        end try
-                      end if
-                      if n is "Open Anyway" then set target to e
-                    end if
-                  end try
-                end repeat
-                if target is not missing value then exit repeat
-                delay 2
-              end repeat
-              set AppleScript's text item delimiters to " / "
-              if target is missing value then return "texts: " & (found as text) & " | no Open Anyway button"
-              try
-                perform action "AXScrollToVisible" of target
-              end try
-              delay 1
-              click target
-              return "texts: " & (found as text) & " | clicked Open Anyway"
-            end tell
-          end tell
-          APPLESCRIPT
+            # The text on that screen, read by macOS's own text recognition
+            # (Vision). Run 5's screenshot shows Open Anyway, and its
+            # AppleScript, walking `entire contents`, did not find the button.
+            cat > "$RUNNER_TEMP/ocr.swift" <<'SWIFT'
+          import AppKit
+          import Vision
+
+          let path = CommandLine.arguments[1]
+          guard let image = NSImage(contentsOfFile: path),
+                let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+          else {
+            FileHandle.standardError.write("cannot read \(path)\n".data(using: .utf8)!)
+            exit(2)
+          }
+          let request = VNRecognizeTextRequest()
+          request.recognitionLevel = .accurate
+          request.usesLanguageCorrection = false
+          do {
+            try VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
+          } catch {
+            FileHandle.standardError.write("text recognition failed: \(error)\n".data(using: .utf8)!)
+            exit(2)
+          }
+          for observation in request.results ?? [] {
+            if let best = observation.topCandidates(1).first { print(best.string) }
+          }
+          SWIFT
+            echo "== the text on the Privacy & Security screen"
+            seen=$(limit 240 swift "$RUNNER_TEMP/ocr.swift" "$RUNNER_TEMP/screens/first-open-3-settings.png" 2>&1) || seen="$seen (swift exit $?)"
+            echo "$seen"
+
+            # Open Anyway, found by walking the accessibility tree one attribute
+            # at a time, and pressed. Reported: a password prompt follows it.
+            cat > "$RUNNER_TEMP/open-anyway.js" <<'JXA'
+          function run() {
+            const p = Application("System Events").processes.byName("System Settings");
+            const attr = (el, name) => {
+              try {
+                const v = el.attributes.byName(name).value();
+                return v === null || v === undefined ? "" : String(v);
+              } catch (e) {
+                return "";
+              }
+            };
+            let target = null;
+            let found = [];
+            const walk = (el, depth) => {
+              if (depth > 40 || target) return;
+              let kids = [];
+              try {
+                kids = el.uiElements();
+              } catch (e) {
+                return;
+              }
+              for (const k of kids) {
+                const labels = ["AXTitle", "AXDescription", "AXValue"].map((n) => attr(k, n)).filter((l) => l);
+                if (labels.some((l) => l.includes("GGUF"))) found.push(labels.join(" "));
+                if (attr(k, "AXRole") === "AXButton" && labels.includes("Open Anyway")) {
+                  target = k;
+                  return;
+                }
+                walk(k, depth + 1);
+              }
+            };
+            for (let i = 0; i < 3 && !target; i++) {
+              found = [];
+              walk(p.windows[0], 0);
+              if (!target) delay(2);
+            }
+            if (!target) return "texts: " + found.join(" / ") + " | no Open Anyway button";
+            try {
+              target.actions.byName("AXScrollToVisible").perform();
+            } catch (e) {}
+            delay(1);
+            target.actions.byName("AXPress").perform();
+            return "texts: " + found.join(" / ") + " | clicked Open Anyway";
+          }
+          JXA
             echo "== Open Anyway"
-            anyway=$(limit 180 osascript "$RUNNER_TEMP/open-anyway.applescript" 2>&1) || anyway="$anyway (osascript exit $?)"
+            anyway=$(limit 240 osascript -l JavaScript "$RUNNER_TEMP/open-anyway.js" 2>&1) || anyway="$anyway (osascript exit $?)"
             echo "$anyway"
             sleep 4
             shot 4-after-open-anyway
@@ -384,10 +421,12 @@ jobs:
             echo "== what runs from $APP_NAME"; pgrep -fl "$APP_NAME" || echo "nothing"
             pkill -f "$APP_NAME/Contents/MacOS" || true
             pkill -x "System Settings" || true
-            case "$anyway" in
-              *"clicked Open Anyway"*) echo "Privacy & Security showed Open Anyway for the download" ;;
-              *) echo "Privacy & Security showed no Open Anyway button"; exit 1 ;;
-            esac
+            if grep -q "was blocked to protect your Mac" <<<"$seen" && grep -q "Open Anyway" <<<"$seen"; then
+              echo "Privacy & Security showed the download as blocked, with Open Anyway"
+            else
+              echo "the Privacy & Security screen showed no Open Anyway for the download"
+              exit 1
+            fi
           } 2>&1 | tee "$RUNNER_TEMP/logs/gatekeeper.log"
 
       - name: Zip the signed app
