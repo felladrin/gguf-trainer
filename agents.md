@@ -534,9 +534,14 @@ dry-run checks and a shape that cannot run, the model page and Chat, Cancel and 
 page's section bar and a failed guide step, the Models page, a project's notes, a preset), clicking
 what a person clicks, in a temporary workspace, then quits and prints each step's result. It needs
 a GPU and a display. When the app's window has not opened within 5 minutes (a dev run builds the
-app first), the run ends the app, says the window never opened (with `DISPLAY` on Linux) and exits
-1; `GGUF_TRAINER_APP_SELFTEST_START_MS` sets that limit in ms. A run that started has 35 minutes. `packaged` runs the app in `build/stable-*`, or the app at the path passed
-after it.
+app first), the run ends the app (with SIGKILL when it still runs 10 s after SIGTERM), says the
+window never opened (with `DISPLAY` on Linux) and exits 1; `GGUF_TRAINER_APP_SELFTEST_START_MS`
+sets that limit in ms. A run that started has 35 minutes. After a pass it removes its two temporary
+folders (the script's `gguf-trainer-selftest-run-*`, with the results, and the app's
+`gguf-trainer-selftest-*`, with its data and the workspace that holds every model it trained).
+After a failure, or a run it ends at its time limit, it keeps both and names them on its last lines
+(the app's only once the app has started the self-test, because its `start` entry carries that
+path). `packaged` runs the app in `build/stable-*`, or the app at the path passed after it.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
