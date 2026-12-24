@@ -8,6 +8,10 @@
 // These carry the non-trivial logic of the export-ergonomics + OOM-guard work;
 // importing webgpu.ts here is safe (no top-level GPU access).
 // Run:  bun tests/export-extras.ts
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import process from "node:process";
 import { dequantize, GGMLType, parseQuantList, serializeF32 } from "../src/gguf/quantize.ts";
 import { addMatrix, addVector, tensorLoader } from "../src/arch/common.ts";
 import { GGUFWriter, readGGUF } from "../src/gguf/gguf.ts";
@@ -55,8 +59,61 @@ const cfg = gemma3Config(256, 128, 2, 8192, 64, 1024);
 const script = llamaRunScript("pretrain-base.gguf", cfg);
 ok(script.includes("pretrain-base.gguf"), "run script names the model file");
 ok(script.includes("-c 8192"), "run script uses the model's context length");
-ok(script.includes("llama-cli"), "run script has a completion command");
 ok(script.includes("llama-server"), "run script has a serve command");
+ok(
+  script.includes('MODEL="${1:-$(dirname "$0")/pretrain-base.gguf}"'),
+  "the default model path is the script's own folder, and only the default",
+);
+const commands = script.split("\n").filter((l) => l.startsWith("llama-"));
+ok(
+  commands.length === 1 &&
+    commands[0] ===
+      'llama-completion -m "$MODEL" -c 8192 -n 128 -no-cnv -p "Once upon a time, there was a little"',
+  `the one command it runs is a raw completion that exits when done: ${JSON.stringify(commands)}`,
+);
+ok(
+  script.includes('\n# llama-cli -m "$MODEL" -c 8192 -n 128 -no-cnv -p '),
+  "a commented llama-cli line for a llama.cpp without llama-completion",
+);
+
+// The written script, run by bash from two folders, with a stand-in llama-completion
+// first on PATH that reports whether the -m path opens from where it runs.
+if (process.platform === "win32") {
+  console.log("SKIP running the run script: the stand-in llama-completion is a bash script");
+} else {
+  const tmp = mkdtempSync(join(tmpdir(), "gguf-run-script-"));
+  try {
+    const out = join(tmp, "out"), bin = join(tmp, "bin");
+    mkdirSync(out);
+    mkdirSync(bin);
+    for (const f of ["m.gguf", "m.Q8_0.gguf"]) writeFileSync(join(out, f), "");
+    writeFileSync(join(out, "m.gguf.run.sh"), llamaRunScript("m.gguf", cfg));
+    writeFileSync(
+      join(bin, "llama-completion"),
+      '#!/usr/bin/env bash\nif [ -f "$2" ]; then echo "found $2"; else echo "missing $2"; fi\n',
+      { mode: 0o755 },
+    );
+    const runIn = (cwd: string, ...args: string[]) => {
+      const r = Bun.spawnSync(["bash", "-c", 'PATH="$0:$PATH" exec bash "$@"', bin, ...args], {
+        cwd,
+      });
+      return `${r.exitCode} ${r.stdout.toString().trim()}${r.stderr.toString().trim()}`;
+    };
+    eq(
+      runIn(tmp, "out/m.gguf.run.sh"),
+      "0 found out/m.gguf",
+      "run from the folder the run started in, as pretrain prints it",
+    );
+    eq(runIn(out, "m.gguf.run.sh"), "0 found ./m.gguf", "run from inside out/");
+    eq(
+      runIn(tmp, "out/m.gguf.run.sh", "out/m.Q8_0.gguf"),
+      "0 found out/m.Q8_0.gguf",
+      "a path given as the first argument wins, relative to where the command runs",
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
 
 // --- guardBufferSize ---
 guardBufferSize(1024, 2048); // under the limit: no throw

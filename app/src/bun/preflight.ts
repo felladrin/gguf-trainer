@@ -95,6 +95,18 @@ export interface DryRunChild {
   kill(): void;
 }
 
+/** The dry runs of the window's requests, one request at a time. */
+export interface DryRuns {
+  /**
+   * A new request: ends the older request's dry run. Every run of the returned
+   * function belongs to this request, so the second run `dryRun` may make is not a
+   * newer request that would end the dry run of one that came in between.
+   */
+  request(): (args: string[]) => Promise<DryRunOutput>;
+  /** Ends the dry run in progress and any still starting (the app quits). */
+  stop(): void;
+}
+
 /**
  * Runs one dry run at a time. A newer request ends the older one, whose answer the
  * window drops anyway, and a dry run still going after `ms` is ended: the window
@@ -104,12 +116,12 @@ export interface DryRunChild {
 export function latestOnly(
   spawn: (args: string[]) => Promise<DryRunChild>,
   ms: number,
-): (args: string[]) => Promise<DryRunOutput> {
+): DryRuns {
   let latest = 0;
   let current: DryRunChild | null = null;
-  return async (args) => {
-    const mine = ++latest;
-    current?.kill();
+  const run = (mine: number) => async (args: string[]): Promise<DryRunOutput> => {
+    // A newer request came (or the app quits), so this answer is dropped: start nothing.
+    if (mine !== latest) return { code: null, stdout: "", stderr: "" };
     const child = await spawn(args);
     // A newer request came while this one was starting.
     if (mine !== latest) child.kill();
@@ -133,6 +145,17 @@ export function latestOnly(
       clearTimeout(timer);
       if (current === child) current = null;
     }
+  };
+  const stop = () => {
+    latest++;
+    current?.kill();
+  };
+  return {
+    request() {
+      stop();
+      return run(latest);
+    },
+    stop,
   };
 }
 

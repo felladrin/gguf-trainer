@@ -113,7 +113,7 @@ async function quick(
 
 // Under the window's 60 s request limit (app/src/mainview/app.ts), so the window
 // gets the reason instead of a timeout.
-const runDry = latestOnly(spawnQuick, 55_000);
+const dryRuns = latestOnly(spawnQuick, 55_000);
 
 /** The self-test driver was sent to the window (see selftestReady). */
 let selftestStarted = false;
@@ -210,7 +210,7 @@ const rpc = BrowserView.defineRPC<AppRPC>({
         return await dryRun(
           (report) => preflightArgs(cmd, argv, { ...where, report }, ops),
           reportFile(runs, runsDir, ops),
-          runDry,
+          dryRuns.request(),
         );
       },
       listModels: async () => ({ workspace, ...(await scanModels(workspace)) }),
@@ -328,5 +328,9 @@ if (selftest) {
   }, 30 * 60_000);
 }
 
-// before-quit does not wait for a promise, so this has to finish synchronously.
-Electrobun.events.on("before-quit", () => runnerNow?.shutdown());
+// before-quit does not wait for a promise, so this has to finish synchronously. A dry
+// run is a child process, and one that hangs would outlive the app.
+Electrobun.events.on("before-quit", () => {
+  dryRuns.stop();
+  runnerNow?.shutdown();
+});

@@ -2,9 +2,16 @@
 
 Train a language model from scratch, in TypeScript, straight to GGUF.
 
-This one is for web developers: the whole trainer is WGSL compute shaders (forward and backward) on WebGPU, so the same code runs on AMD, Apple Silicon and NVIDIA. It runs on [Bun](https://bun.com).
+![The desktop app continues training Minueza-3-95M-Base on a text file: it downloads the model, tokenizes the text, trains for 50 steps while the loss chart draws, then shows a sample of the text the model writes.](docs/media/app-demo.gif)
 
-The weights live in a GGUF file from the first step to the last, so every checkpoint is already something [llama.cpp](https://github.com/ggml-org/llama.cpp) can load.
+What you can do with it:
+
+- Train a new model from raw text, or continue training a published GGUF on your own text.
+- Fine-tune a base model for chat, score it on held-out text and on benchmarks (ARC, HellaSwag, PIQA), and talk to it.
+- Load every checkpoint in [llama.cpp](https://github.com/ggml-org/llama.cpp) as it is: the weights live in a GGUF file from the first step to the last.
+- Work from the CLI, or from the desktop app above, which runs the same commands and shows the command line of each step.
+
+This one is for web developers: the whole trainer is WGSL compute shaders (forward and backward) on WebGPU, so the same code runs on AMD, Apple Silicon and NVIDIA. It runs on [Bun](https://bun.com).
 
 I trained [Minueza-3-95M-Base](https://huggingface.co/Felladrin/Minueza-3-95M-Base) with it: 94.7M parameters, 1.95B tokens, one APU.
 
