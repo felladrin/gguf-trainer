@@ -588,8 +588,10 @@ shows its fix; a WARN is a note. A manifest the CLI cannot read only feeds the e
 note too, and the estimate leaves it out. A report it cannot use would leave the buffer and memory
 checks without limits, so the dry run runs again without it. With no report yet, the dry run opens
 the adapter to read its limits, and the plan has the CLI's own no-ETA line. An `--out` folder the
-run will create is checked at its nearest existing parent. One dry run runs at a time: a newer one
-ends the older, and one still going after 55 s is stopped, under the window's 60 s request limit.
+run will create is checked at its nearest existing parent. One dry run runs at a time: a newer
+request ends the older one's, and the run again without the report belongs to its own request, so it
+never ends a newer one. One still going after 55 s is stopped, under the window's 60 s request
+limit, and quitting the app stops the one in progress, which would otherwise outlive the app.
 
 The continue and chat guides open on a .gguf of your own, and offer a download from a public Hugging Face model repo instead: "List the repo's .gguf files" runs `fetch-model --list --json` as a quick query that downloads nothing, and the download itself is a `fetch-model --json` job whose `model` path becomes the guide's model.
 
@@ -679,8 +681,9 @@ against. A report from before that field matches no run, and the plan says to me
 exception is a corpus too small in bytes: a byte-level token holds at least one byte, so a part of
 b bytes tokenizes to at most b + 1 tokens, and a total under one training window (`--seq-len` + 1
 tokens: the inputs and their next-token targets) fails. A `.tokens` file under one window fails
-the data check too. The run counts the tokens and refuses either one in the same words before it
-asks for the GPU. With
+the data check too, and a `pretrain --inject` file under one window fails an `inject` check, which
+names that file in its fix. The run counts the tokens and refuses each of them in the same words
+before it asks for the GPU. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
 

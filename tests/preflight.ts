@@ -492,6 +492,28 @@ try {
       ) && !refused.out.includes("Device:"),
     `${refused.code}: ${refused.err.trim().split("\n").at(-1)}`,
   );
+  // --inject takes the same rule and words (#245): before this, a run injected nothing
+  // from such a file, said so in no line, and exited 0.
+  const injected = run(
+    "--data",
+    tokens,
+    "--inject",
+    t16,
+    "--inject-fraction",
+    "0.5",
+    "--inject-from-step",
+    "0",
+    "--out",
+    path.join(dir, "i16.gguf"),
+  );
+  check(
+    "an --inject file shorter than one window is refused before the GPU, the same way",
+    injected.code === 1 &&
+      injected.err.includes(
+        `--inject ${t16}: ${short16}; pass --seq-len 15 or less, or a larger --inject file`,
+      ) && !injected.out.includes("Device:"),
+    `${injected.code}: ${injected.err.trim().split("\n").at(-1)}`,
+  );
   const tinyRun = path.join(dir, "tiny-run.txt");
   fs.writeFileSync(tinyRun, "the quick fox\n");
   const rawRefused = run("--data", tinyRun, "--out", path.join(dir, "rt.gguf"));
@@ -733,6 +755,25 @@ try {
         pf(dry17.out, "data").startsWith(`preflight data: PASS ${t17}: 17 tokens`),
       `${dry17.code} ${pf(dry17.out, "data")}`,
     );
+    const dryInject = (file: string) => dry("--data", tokens, "--out", out, "--inject", file);
+    const injectDry16 = dryInject(t16);
+    check(
+      "--inject: fewer tokens than one window fail an inject check, whose fix names the --inject file",
+      injectDry16.code === 1 &&
+        pf(injectDry16.out, "inject") ===
+          `preflight inject: FAIL --inject ${t16}: ${short16}; ` +
+            "fix: pass --seq-len 15 or less, or a larger --inject file",
+      `${injectDry16.code} ${pf(injectDry16.out, "inject")}`,
+    );
+    const injectDry17 = dryInject(t17);
+    check(
+      "--inject: one window's worth passes",
+      injectDry17.code === 0 &&
+        pf(injectDry17.out, "inject").startsWith(
+          `preflight inject: PASS --inject ${t17}: 17 tokens`,
+        ),
+      `${injectDry17.code} ${pf(injectDry17.out, "inject")}`,
+    );
     const mask16 = path.join(dir, "t16.mask");
     await writeTokenFile(mask16, new Array(16).fill(1), bytes);
     const fineShort = cli(
@@ -792,6 +833,29 @@ try {
       t9,
       "--out",
       path.join(dir, "edge.gguf"),
+    );
+    // An --inject file of one window exactly trains, and is drawn: every window of this
+    // one-step run comes from it, so the model differs from the run without it.
+    const plain = path.join(dir, "plain.gguf"), with17 = path.join(dir, "inject17.gguf");
+    const plainRun = run("--data", tokens, "--out", plain);
+    const injectRun = run(
+      "--data",
+      tokens,
+      "--inject",
+      t17,
+      "--inject-fraction",
+      "1",
+      "--inject-from-step",
+      "0",
+      "--out",
+      with17,
+    );
+    check(
+      "--inject of 17 tokens trains at --seq-len 16, and its model differs from one without it",
+      plainRun.code === 0 && injectRun.code === 0 &&
+        injectRun.out.includes(`Inject: ${t17} (0.0M tokens), frac 1 from step 0`) &&
+        !fs.readFileSync(plain).equals(fs.readFileSync(with17)),
+      `${plainRun.code} ${injectRun.code}: ${injectRun.err.trim().split("\n").at(-1)}`,
     );
     check(
       "9 tokens train at --seq-len 8, one window exactly",

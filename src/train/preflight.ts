@@ -383,11 +383,19 @@ export type PreflightData =
   // mostTokens: an upper bound on what the run will tokenize, when the caller has one.
   | { pending: string; path: string; mostTokens: number | undefined };
 
+/** pretrain's --inject stream, opened and stamp-checked as --data is. */
+export interface PreflightInject {
+  tokens: TokenSource;
+  path: string;
+}
+
 export interface PreflightInput {
   // oxlint-disable-next-line typescript/no-explicit-any
   arch: Architecture<any>;
   cfg: ModelConfig & { nHeads: number; headDim: number; hiddenSize: number; nLayers: number };
   data: PreflightData;
+  /** Null without --inject, and while raw --data waits to be tokenized. */
+  inject: PreflightInject | null;
   seqLen: number;
   batch: number;
   steps: number;
@@ -460,6 +468,37 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
         status: "FAIL",
         detail: (e as Error).message,
         fix: "rebuild the .tokens file with this tokenizer",
+      });
+    }
+  }
+
+  if (p.inject) {
+    // The --data rule and words: a stream shorter than one window would never be drawn.
+    const { tokens, path } = p.inject;
+    try {
+      assertCorpusFitsVocab(tokens, cfg.vocabSize, path);
+      const short = windowShortfall(tokens.length, p.seqLen, "--inject file");
+      add(
+        short
+          ? {
+            name: "inject",
+            status: "FAIL",
+            detail: `--inject ${path}: ${short.detail}`,
+            fix: short.fix,
+          }
+          : {
+            name: "inject",
+            status: "PASS",
+            detail: `--inject ${path}: ${tokens.length} tokens, every id under vocab ` +
+              `${cfg.vocabSize}, tokenizer stamp matches`,
+          },
+      );
+    } catch (e) {
+      add({
+        name: "inject",
+        status: "FAIL",
+        detail: (e as Error).message,
+        fix: "rebuild the --inject .tokens file with this tokenizer",
       });
     }
   }

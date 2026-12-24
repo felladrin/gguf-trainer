@@ -128,6 +128,17 @@ const same = (a: unknown[], b: unknown[]) => JSON.stringify(a) === JSON.stringif
     ),
     "steps before injection draw the windows a run without --inject draws",
   );
+  // An inject stream shorter than one window is an error, not injection turned off: at
+  // seq-len 8 a window needs 9 tokens. pretrain refuses it first (tests/preflight.ts).
+  throws(
+    () => stepWindows({ ...base, inject: { ...inject, length: 8 }, step: 0 }),
+    "an 8-token inject stream at seq-len 8, even before its first step",
+  );
+  ok(
+    stepWindows({ ...base, inject: { length: 9, frac: 1, fromStep: 0 }, step: 0 })
+      .every((d) => d.inject && d.start === 0),
+    "a 9-token inject stream at seq-len 8 is drawn, at its only start",
+  );
   // Neighboring steps get unrelated generators, not shifted copies of one.
   const seeds = new Set(Array.from({ length: 10000 }, (_, s) => hash32(7, s)));
   eq(seeds.size, 10000, "hash32 gives 10000 steps 10000 different seeds");
