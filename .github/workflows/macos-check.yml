@@ -28,7 +28,7 @@ defaults:
 # release candidate's commit, the build is that exact tree (the workflow file
 # itself is read from this branch).
 env:
-  BUILD_REF: ""
+  BUILD_REF: "4c67eb104449bb9c3851577e6f0ba22324a78f51"
 
 jobs:
   macos:
