@@ -581,7 +581,8 @@ if (!gpu) {
         "a stopped run resumes at its next update with its optimizer state",
         continued.code === 0 &&
           continued.stdout.includes(`Resumed optimizer state from ${stopOut}.optstate`) &&
-          !continued.stdout.includes("cannot be matched") &&
+          // Only checkOptStatePair's unchecked lines start this way: the stamped pair matched.
+          !continued.stdout.includes("Optimizer state:") &&
           stoppedAt !== null &&
           continuedUpdates.join(",") === String(stoppedAt + 1) &&
           continued.stdout.includes(`[ckpt @ ${stoppedAt + 1}]`) && fs.existsSync(continuedOut) &&
