@@ -57,14 +57,14 @@ To run it from a checkout, after the `bun install` above:
 
 ```sh
 cd app
-bun install                          # the app's own dev dependencies, Electrobun and its types
+bun install                          # Electrobun's npm bootstrap and Bun's types
 bunx electrobun dev                  # builds the app and opens its window
 bunx electrobun build --env=stable   # the packaged app, in app/build/stable-<system>/
 ```
 
 The first `bunx electrobun` downloads Electrobun's toolchain into `~/.hutch`. The build writes the app to `app/build/stable-linux-x64/`, `stable-win-x64/` or `stable-macos-arm64/`, and its installer to `app/artifacts/` (a `.dmg` on macOS).
 
-Its limits, for now. On Linux, the app's self-test (`bun run selftest dev` and `packaged` in `app/`) passes for the dev app and the packaged build, headless under Xvfb with WebKitGTK. The packaged Linux app installs itself under `~/.local/share` the first time it opens, with a shortcut in the applications menu, and one on the Desktop when `~/Desktop` exists. The Windows build is made in CI, where its bundled engine runs, but it has not been opened yet. macOS arm64 was last verified with v2.0.0, and CI no longer builds it. The packaged app is not signed: on macOS it has an ad-hoc signature only, with no Developer ID and no notarization. The app does not train in its own process: each job is a CLI child process (`bun --no-install cli.ts <command> <flags>`), so a crash or an out-of-memory error ends that job and nothing else, and only one job that needs the GPU runs at a time.
+Its limits, for now. On Linux, the app's self-test (`bun run selftest dev` and `packaged` in `app/`) passes for the dev app and the packaged build, headless under Xvfb with WebKitGTK. The packaged Linux app installs itself under `~/.local/share` the first time it opens, with a shortcut in the applications menu, and one on the Desktop when `~/Desktop` exists. The Windows build is made in CI, where its bundled engine runs, but it has not been opened yet. macOS arm64 was verified with v3.1.0 on a GitHub-hosted Apple Silicon runner (macOS 15.8.3, an Apple M1 virtual machine with its Metal GPU): the CLI's checks and both self-tests pass there, and that runner builds the release's disk image. The checks on pull requests still leave macOS out. The packaged app is not signed with a developer certificate: on macOS it has an ad-hoc signature, with no Developer ID and no notarization, so its first open needs Open Anyway in System Settings > Privacy & Security. The app does not train in its own process: each job is a CLI child process (`bun --no-install cli.ts <command> <flags>`), so a crash or an out-of-memory error ends that job and nothing else, and only one job that needs the GPU runs at a time.
 
 ## Base models to fine-tune
 
