@@ -218,13 +218,19 @@ export type RunVerdict =
  */
 export function decideRunVerdict(input: VerdictInput): RunVerdict {
   const { file, record, startStepGiven, startStep, steps, lr, auxLr } = input;
-  // Case 1: no keys at all (older file or downloaded model).
+  // Case 1: no keys at all (older file or downloaded model). Every quick-start
+  // run on a published base prints this, so it says the case is expected and
+  // what the run does instead (#249): a positive --start-step is taken as given.
   if (record === null) {
+    const instead = startStepGiven && startStep > 0
+      ? `continues from --start-step ${startStep} without checking the schedule`
+      : "starts a new schedule";
     return {
       kind: "new",
       record: null,
       lines: [
-        `Run record: ${file} predates the run record, so the schedule cannot be checked`,
+        `Run record: ${file} has none, as expected for a downloaded model or an older file, ` +
+        `so this run ${instead}`,
       ],
     };
   }
@@ -376,7 +382,8 @@ export type PairVerdict =
  * A checkpoint is two files, and a hard kill between the two renames (or a
  * sidecar moved by hand) can pair one step's weights with another step's
  * momentum. Compare the step each file records. A file from before its stamp
- * existed cannot be checked; say so and go on, as the .tokens stamp does.
+ * existed (a downloaded model, too) cannot be checked; say so and go on, as the
+ * .tokens stamp does. Both callers load the sidecar after an `unchecked`.
  */
 export function checkOptStatePair(
   file: string,
@@ -387,15 +394,15 @@ export function checkOptStatePair(
   if (sidecarStep === undefined) {
     return {
       kind: "unchecked",
-      line:
-        `Optimizer state: ${sidecar} predates the step stamp, so it cannot be matched to the checkpoint`,
+      line: `Optimizer state: ${sidecar} has no step stamp, as expected for a downloaded model ` +
+        `or an older file, so this run uses it without matching it to the checkpoint`,
     };
   }
   if (ggufStep === undefined) {
     return {
       kind: "unchecked",
-      line:
-        `Optimizer state: ${file} predates the step stamp, so it cannot be matched to ${sidecar}`,
+      line: `Optimizer state: ${file} has no step stamp, as expected for a downloaded model ` +
+        `or an older file, so this run uses ${sidecar} without matching the two`,
     };
   }
   if (ggufStep === sidecarStep) return { kind: "match" };
