@@ -10,16 +10,25 @@
 // asserted step passed. A packaged app is copied into a temporary folder first,
 // because its first launch unpacks itself in place, and the build stays as built.
 // Its workspace and data folders are temporary too: nothing touches Documents.
+// A pass removes them and this run's own folder; anything else keeps both
+// folders, and the last lines name them.
 // On Linux HOME and the XDG folders point into the temporary folder in both
 // modes: the window keeps its WebKit data and cache under the home, whatever
 // userData the app uses, and the packaged launcher installs the app there,
 // starts the installed copy in a session of its own and exits, so the app is
 // whatever runs from that folder.
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { builtApp, launcherIn, processesIn, scratchHome, stableBuild } from "./check-bundle.ts";
+import {
+  builtApp,
+  launcherIn,
+  processesIn,
+  runFolders,
+  scratchHome,
+  stableBuild,
+} from "./check-bundle.ts";
 
 const appDir = resolve(dirname(Bun.main), "..");
 const [mode, appArg] = Bun.argv.slice(2);
@@ -136,14 +145,28 @@ if (running()) {
   console.log("the app did not exit within a minute of finishing: ending it");
   end();
 }
+// What end() stopped gets a moment to exit before its folder is removed.
+const goneBy = Date.now() + 10_000;
+while (running() && Date.now() < goneBy) await Bun.sleep(200);
 
 const entries = read();
 const steps = entries.flatMap((e) => (e.step ? [e.step] : []));
 const failed = steps.filter((s) => s.pass === false);
 const done = entries.find((e) => e.done !== undefined);
+const passed = failed.length === 0 && done?.done === true && steps.length > 0;
 console.log(
   `\n${steps.filter((s) => s.pass === true).length} passed, ${failed.length} failed, ` +
     `${steps.filter((s) => s.pass === null).length} reported` +
     (done?.done ? "" : `; the self-test did not finish${done?.error ? `: ${done.error}` : ""}`),
 );
-process.exit(failed.length === 0 && done?.done === true && steps.length > 0 ? 0 : 1);
+// A pass leaves nothing behind: the app's workspace holds every model the
+// self-test trained, hundreds of MB. Otherwise both folders stay, because the
+// runs and logs in them explain the failure.
+const folders = runFolders(scratch, entries.find((e) => e.start)?.start, tmpdir());
+if (passed && !running()) {
+  for (const f of folders) rmSync(f, { recursive: true, force: true });
+  console.log(`removed: ${folders.join(" ")}`);
+} else {
+  for (const f of folders) console.log(`kept: ${f}`);
+}
+process.exit(passed ? 0 : 1);
