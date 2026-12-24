@@ -40,6 +40,11 @@ turns that SKIP into a FAIL, for a machine that should have one. `GGUF_TRAINER_B
 file tests past 4 GiB in `tests/large-file-write.ts`, which need about 10 GB of RAM, 4.6 GB of disk
 and a POSIX shell.
 
+The desktop app has a type check of its own: `cd app && bun install && bun run check`, after the
+root install. The root check covers only the app files that need no Electrobun types. Those come
+from the devkit Hutch projects into `app/.hutch/devkit`, so the app's check makes it first, which
+downloads Electrobun's toolchain into `~/.hutch` the first time. CI runs both checks.
+
 ## Adding an architecture
 
 One file in `src/arch/`, one line in `src/model/registry.ts`, and it inherits the gradient checks
