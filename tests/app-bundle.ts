@@ -146,14 +146,30 @@ try {
     check(name, typeof want === "string" ? got === want : want.test(got), got);
   }
 
+  console.log("\n=== the start limit's setting ===\n");
+  const bad = Bun.spawnSync(
+    [process.execPath, path.join(import.meta.dir, "../app/scripts/selftest.ts"), "packaged", tmp],
+    { env: { ...Bun.env, TMPDIR: tmp, GGUF_TRAINER_APP_SELFTEST_START_MS: "5m" } },
+  );
+  check(
+    "a start limit that is not a whole number of ms is refused before anything starts",
+    bad.exitCode === 1 && bad.stderr.toString().includes(`not "5m"`) &&
+      !fs.readdirSync(tmp).some((n) => n.startsWith("gguf-trainer-selftest-run-")),
+    `exit ${bad.exitCode}: ${bad.stderr.toString().trim()}`,
+  );
+
   console.log("\n=== selftest packaged, with an app that installs itself ===\n");
   if (process.platform !== "linux") {
     console.log("  skipped: only the Linux launcher installs the app");
   } else {
     const selftest = path.join(import.meta.dir, "../app/scripts/selftest.ts");
-    /** Run `selftest packaged` on a fake Linux app whose installed copy runs
-     * `body`, with a `tail -F` on the results file it prints for the whole run. */
-    async function fakeRun(body: string) {
+    /** Run `selftest packaged` on a fake Linux app whose installed copy writes
+     * its start entry (unless `start` is false), then runs `body`, with a
+     * `tail -F` on the results file it prints for the whole run. */
+    async function fakeRun(
+      body: string,
+      opts: { start?: boolean; env?: Record<string, string> } = {},
+    ) {
       const app = path.join(tmp, String(seq++), "GGUFTrainer");
       fs.mkdirSync(path.join(app, "bin"), { recursive: true });
       // As the real launcher does: install into $XDG_DATA_HOME (by default
@@ -167,16 +183,20 @@ try {
           `setsid "$d/sh" "$d/app" </dev/null >/dev/null 2>&1 &\n`,
         { mode: 0o755 },
       );
+      const startEntry = opts.start === false
+        ? ""
+        : `echo "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\"}}" >> "$r"\n`;
       fs.writeFileSync(
         path.join(app, "bin/app"),
-        `r="$GGUF_TRAINER_APP_SELFTEST"\necho "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\"}}" >> "$r"\nsleep 2\n${body}\n`,
+        `r="$GGUF_TRAINER_APP_SELFTEST"\n${startEntry}sleep 2\n${body}\n`,
       );
       const t0 = Date.now();
       const run = Bun.spawn([process.execPath, selftest, "packaged", app], {
-        env: { ...Bun.env, TMPDIR: tmp },
+        env: { ...Bun.env, TMPDIR: tmp, ...opts.env },
         stdout: "pipe",
-        stderr: "ignore",
+        stderr: "pipe",
       });
+      const errText = new Response(run.stderr).text();
       // Someone following the run the way the script invites: it names the run
       // folder, but it is not the app, so it must be neither waited for nor ended.
       let out = "";
@@ -192,6 +212,7 @@ try {
       }
       await run.exited;
       clearTimeout(timer);
+      const err = await errText;
       const results = out.match(/^results: (.*)$/m)?.[1];
       const left = results ? processesIn(path.dirname(results)) : [];
       for (const pid of left) process.kill(pid, "SIGTERM");
@@ -201,7 +222,7 @@ try {
       ]);
       tail?.kill();
       const start = JSON.parse(out.match(/^started: (.*)$/m)?.[1] ?? "{}");
-      return { code: run.exitCode, out, ms: Date.now() - t0, left, start, tailEnded };
+      return { code: run.exitCode, out, err, ms: Date.now() - t0, left, start, tailEnded };
     }
 
     const done = await fakeRun(
@@ -240,6 +261,31 @@ try {
       stays.code === 0 && stays.out.includes("did not exit within a minute") &&
         stays.left.length === 0 && !stays.tailEnded,
       `exit ${stays.code}, left [${stays.left}], tail ${stays.tailEnded ? "ended" : "running"}`,
+    );
+
+    // A window that never opens writes no start entry: the run ends the app at
+    // the start limit, not at its 35-minute backstop, and says why.
+    const never = await fakeRun("while :; do sleep 1; done", {
+      start: false,
+      env: { GGUF_TRAINER_APP_SELFTEST_START_MS: "3000", DISPLAY: ":42" },
+    });
+    check(
+      "an app whose window never opens is ended at the start limit, and the run says why",
+      never.code === 1 && never.err.includes("window never opened within 3 s (DISPLAY is :42)") &&
+        never.ms < 30_000 && never.left.length === 0 && !never.tailEnded,
+      `exit ${never.code} after ${never.ms} ms, left [${never.left}]: ${never.err.trim()}`,
+    );
+
+    // The limit is for the start only: a run that started keeps going past it.
+    const slow = await fakeRun(
+      `sleep 3\necho '{"step":{"id":"a","name":"slow","pass":true,"evidence":"-"}}' >> "$r"\n` +
+        `echo '{"done":true}' >> "$r"`,
+      { env: { GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" } },
+    );
+    check(
+      "a run that started keeps going past the start limit",
+      slow.code === 0 && !slow.err.includes("never opened") && slow.ms > 5000,
+      `exit ${slow.code} after ${slow.ms} ms`,
     );
   }
 } finally {

@@ -25,6 +25,15 @@ if (mode !== "dev" && mode !== "packaged") {
   console.error("usage: bun scripts/selftest.ts dev | packaged [path/to/GGUF Trainer.app]");
   process.exit(1);
 }
+/** How long the app's window gets to open, in ms (see the wait loop below). */
+const startLimit = Number(Bun.env.GGUF_TRAINER_APP_SELFTEST_START_MS ?? 5 * 60_000);
+if (!Number.isInteger(startLimit) || startLimit <= 0) {
+  console.error(
+    `GGUF_TRAINER_APP_SELFTEST_START_MS must be a whole number of ms above 0, ` +
+      `not "${Bun.env.GGUF_TRAINER_APP_SELFTEST_START_MS}"`,
+  );
+  process.exit(1);
+}
 
 const scratch = mkdtempSync(join(tmpdir(), "gguf-trainer-selftest-run-"));
 const results = join(scratch, "results.jsonl");
@@ -97,8 +106,13 @@ function end() {
   }
 }
 
-// The app has its own 30-minute limit; this one is the backstop for an app that
-// never started the self-test at all.
+// The app writes its start entry once its window has loaded. The window gets 5
+// minutes (GGUF_TRAINER_APP_SELFTEST_START_MS overrides it, in ms): a dev run
+// builds the app first, and the first one on a machine also downloads
+// Electrobun's toolchain. A window that never opens ends there: the app's own
+// 30-minute limit is a timer set after the window, in a process whose event loop
+// may have stopped. 35 minutes is the backstop for a run that started.
+const startBy = Date.now() + startLimit;
 const deadline = Date.now() + 35 * 60_000;
 let printed = 0;
 for (;;) {
@@ -112,6 +126,16 @@ for (;;) {
   printed = entries.length;
   if (entries.some((e) => e.done !== undefined)) break;
   if (!running()) break;
+  if (!entries.some((e) => e.start) && Date.now() > startBy) {
+    const display = process.platform === "linux"
+      ? ` (DISPLAY ${env.DISPLAY ? `is ${env.DISPLAY}` : "is not set"})`
+      : "";
+    console.error(
+      `the app's window never opened within ${startLimit / 1000} s${display}: ending it`,
+    );
+    end();
+    break;
+  }
   if (Date.now() > deadline) {
     console.error("the app never finished the self-test: ending it");
     end();

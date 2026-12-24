@@ -526,7 +526,9 @@ it drives its own window through the guides (Check my setup, a tiny model from s
 dry-run checks and a shape that cannot run, the model page and Chat, Cancel and Resume, the run
 page's section bar and a failed guide step, the Models page, a project's notes, a preset), clicking
 what a person clicks, in a temporary workspace, then quits and prints each step's result. It needs
-a GPU and a display. `packaged` runs the app in `build/stable-*`, or the app at the path passed
+a GPU and a display. When the app's window has not opened within 5 minutes (a dev run builds the
+app first), the run ends the app, says the window never opened (with `DISPLAY` on Linux) and exits
+1; `GGUF_TRAINER_APP_SELFTEST_START_MS` sets that limit in ms. A run that started has 35 minutes. `packaged` runs the app in `build/stable-*`, or the app at the path passed
 after it.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
