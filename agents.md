@@ -569,9 +569,8 @@ the GPU shader caches, and the packaged app's install. `selftest dev` points `HU
 project files there). The packaged Linux launcher
 installs the app under `~/.local/share`, starts that copy in a session of its own and exits, so
 `selftest packaged` follows the processes that run from the temporary folder. The Windows build
-is built in CI, where its bundled engine runs, but has not been opened. TODO (true only once the
-macos-check run at the release commit passes): macOS arm64 was verified with v3.1.0 on a
-GitHub-hosted `macos-15` runner (macOS 15.8.3, an Apple M1 virtual machine with
+is built in CI, where its bundled engine runs, but has not been opened. macOS arm64 was verified
+with v3.1.0 on a GitHub-hosted `macos-15` runner (macOS 15.8.3, an Apple M1 virtual machine with
 a Metal adapter): `demo`, the suite with `GGUF_TRAINER_REQUIRE_GPU=1` (Homebrew's llama.cpp for the
 GRPO checks) and both self-test modes pass there. `electrobun build` signs only the launcher binary
 (the linker's ad-hoc signature, no sealed resources), which `codesign --verify` rejects and which
