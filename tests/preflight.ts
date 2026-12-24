@@ -526,6 +526,62 @@ try {
     `${rawRefused.code}: ${rawRefused.err.trim().split("\n").at(-1)}`,
   );
 
+  const base = path.join(dir, "base.gguf");
+  const tiny = gemma3.tinyConfig(tok.vocabSize);
+  fs.writeFileSync(
+    base,
+    gemma3.exportGGUF(gemma3.build(tiny, mulberry32(1)), tok.export(), tiny, { quant: "f32" })
+      .build(),
+  );
+
+  // finetune checks its mask on the way in, before a dry run's checks and before a run
+  // asks for the GPU, so these need no adapter. Both forms name the mask, and a size
+  // that is not a whole number of tokens is a usage error, not a runtime failure.
+  const mask = path.join(dir, "c.mask");
+  const maskOf = (n: number) =>
+    Buffer.from((bytes === 2 ? new Uint16Array(n) : new Uint32Array(n)).fill(1).buffer);
+  const fine = (maskFile: Uint8Array, ...extra: string[]) => {
+    fs.writeFileSync(mask, maskFile);
+    return cli(
+      "finetune",
+      "--steps",
+      "10",
+      ...shapeFlags,
+      "--data",
+      tokens,
+      "--mask",
+      mask,
+      "--resume",
+      base,
+      "--out",
+      out,
+      ...extra,
+    );
+  };
+  const maskCases: [string, Buffer, string][] = [
+    [
+      "a mask one token short",
+      maskOf(ids.length - 1),
+      `mask ${mask} has ${ids.length - 1} tokens, corpus has ${ids.length}`,
+    ],
+    [
+      "a mask one byte short",
+      maskOf(ids.length).subarray(0, ids.length * bytes - 1),
+      `${mask} is ${ids.length * bytes - 1} bytes, not a whole number of ${bytes}-byte tokens`,
+    ],
+  ];
+  for (const [what, file, words] of maskCases) {
+    for (const extra of [[], ["--dry-run"]]) {
+      const r = fine(file, ...extra);
+      check(
+        `finetune${extra.length ? " --dry-run" : ""}: ${what} exits 1 with the failure table's ` +
+          "message, before the GPU",
+        r.code === 1 && r.err.includes(`error: ${words}; `) && !r.out.includes("Device:"),
+        `${r.code}: ${r.err.trim().split("\n").at(-1)}`,
+      );
+    }
+  }
+
   const ok = dry("--data", tokens, "--out", out);
   if (/no GPU adapter found/.test(ok.out + ok.err)) {
     if (process.env.GGUF_TRAINER_REQUIRE_GPU === "1") {
@@ -613,13 +669,6 @@ try {
       pf(noDir.out, "disk"),
     );
 
-    const base = path.join(dir, "base.gguf");
-    const tiny = gemma3.tinyConfig(tok.vocabSize);
-    fs.writeFileSync(
-      base,
-      gemma3.exportGGUF(gemma3.build(tiny, mulberry32(1)), tok.export(), tiny, { quant: "f32" })
-        .build(),
-    );
     const resumed = dry("--data", tokens, "--out", out, "--resume", base);
     check(
       "a --resume of another shape fails with the resume gate's message",
@@ -672,35 +721,8 @@ try {
       `${pf(projected.out, "disk")} | ${pf(full.out, "disk")}`,
     );
 
-    // finetune takes the same pass; its mask count check runs on the way in.
-    const mask = path.join(dir, "c.mask");
-    const fine = (maskIds: number[]) => {
-      return writeTokenFile(mask, maskIds, bytes).then(() =>
-        cli(
-          "finetune",
-          "--dry-run",
-          "--steps",
-          "10",
-          ...shapeFlags,
-          "--data",
-          tokens,
-          "--mask",
-          mask,
-          "--resume",
-          base,
-          "--out",
-          out,
-        )
-      );
-    };
-    const short = await fine(new Array(ids.length - 1).fill(1));
-    check(
-      "finetune: a mask of another length stops it with the failure table's message",
-      short.code === 1 &&
-        short.err.includes(`has ${ids.length - 1} tokens, corpus has ${ids.length}`),
-      short.err.trim().split("\n").at(-1),
-    );
-    const same = await fine(new Array(ids.length).fill(1));
+    // finetune takes the same pass; its mask check ran on the way in (above).
+    const same = fine(maskOf(ids.length), "--dry-run");
     check(
       "finetune: a matching mask is named in the data line",
       pf(same.out, "data").includes(`mask ${mask} has the same count`),

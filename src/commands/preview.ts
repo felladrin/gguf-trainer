@@ -19,7 +19,7 @@ import { existsSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { BPETokenizer } from "../tokenizer/bpe.ts";
 import type { TokenizerData } from "../tokenizer/bpe.ts";
-import { checkTokenFileId, diskTokenSource, tokenBytes } from "../data/tokens.ts";
+import { checkTokenFileId, diskTokenSource, maskMismatch, tokenBytes } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
 import { detokenizeLine } from "../data/detokenize.ts";
 import { openReader, readFileTextIfPresent } from "../io.ts";
@@ -293,15 +293,13 @@ async function run(v: Values) {
     const sep = sampleSeparator(tok, chatCorpus);
     const bpt = tokenBytes(tok.vocabSize);
     if (chatCorpus) {
-      // The mask is written at the token file's width, so equal sizes mean equal
-      // lengths; finetune refuses the same pair before it trains.
-      const maskBytes = statSync(maskPath).size, fileBytes = statSync(path).size;
-      if (maskBytes !== fileBytes) {
-        fail(
-          `mask length ${maskBytes / bpt} != tokens ${fileBytes / bpt}: ${maskPath} and ` +
-            `${path} are from different chat-corpus runs, so rebuild both together`,
-        );
-      }
+      // finetune refuses the same pair, in the same words, before it trains.
+      const mismatch = maskMismatch(
+        { path: maskPath, bytes: statSync(maskPath).size },
+        { path, tokens: statSync(path).size / bpt },
+        bpt,
+      );
+      if (mismatch) fail(mismatch);
     }
     console.log(
       `Preview: ${path}, decoded with ${basename(jsonPath)} ` +

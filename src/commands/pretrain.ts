@@ -91,6 +91,7 @@ import {
   dropHoldout,
   holdoutPath,
   idArrayFor,
+  maskMismatch,
   openTokenFile,
   splitHoldout,
   stampTokenFile,
@@ -774,10 +775,14 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // token is a target, which is right for pretraining and wrong for chat.
   let supervised: TokenSource | undefined;
   if (maskPath) {
-    supervised = await diskTokenSource(maskPath, tokenBytes(tok.vocabSize));
-    if (supervised.length !== src.length) {
-      die(`mask ${maskPath} has ${supervised.length} tokens, corpus has ${src.length}`);
-    }
+    const bpt = tokenBytes(tok.vocabSize);
+    const mismatch = maskMismatch(
+      { path: maskPath, bytes: statSync(maskPath).size },
+      { path: srcPath, tokens: src.length },
+      bpt,
+    );
+    if (mismatch) die(mismatch);
+    supervised = await diskTokenSource(maskPath, bpt);
     console.log(`Mask: ${maskPath} (assistant-only loss over ${src.length} tokens)`);
   }
 
