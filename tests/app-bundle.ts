@@ -7,7 +7,8 @@
 // keeps both and names them. `selftest dev` on Linux gives the app a home inside
 // its run folder, where the window keeps its WebKit data, and leaves
 // Electrobun's toolchain where it is. An app whose window never opens is ended
-// at the start limit, with SIGKILL when it ignores SIGTERM, in either mode.
+// at the start limit, with SIGKILL when it ignores SIGTERM, in either mode; a dev
+// run exits only once the killed app is reaped.
 //
 // The Windows CI build failed this check with "more than one .tar.zst": a
 // Windows build holds its installer, GGUF Trainer-Setup.tar.zst, at the top
@@ -420,9 +421,9 @@ try {
   if (process.platform !== "linux") {
     console.log("  skipped: the run gets a home of its own on Linux only");
   } else {
-    /** Run a copy of the script beside a fake app whose `bun run dev` runs
-     * `devScript`: the script finds the app from its own folder. */
-    function devRun(devScript: string, env: Record<string, string | undefined>) {
+    /** A copy of the script beside a fake app whose `bun run dev` runs `devScript`:
+     * the script finds the app from its own folder. */
+    function devApp(devScript: string) {
       const app = path.join(tmp, String(seq++), "app");
       for (
         const f of ["scripts/selftest.ts", "scripts/check-bundle.ts", "src/shared/failures.ts"]
@@ -435,6 +436,11 @@ try {
         JSON.stringify({ scripts: { dev: "sh dev.sh" } }),
       );
       fs.writeFileSync(path.join(app, "dev.sh"), devScript);
+      return app;
+    }
+    /** Run the script for a fake app whose `bun run dev` runs `devScript`. */
+    function devRun(devScript: string, env: Record<string, string | undefined>) {
+      const app = devApp(devScript);
       const t0 = Date.now();
       const run = Bun.spawnSync([process.execPath, path.join(app, "scripts/selftest.ts"), "dev"], {
         env: { ...env, TMPDIR: tmp },
@@ -475,28 +481,47 @@ try {
     // A dev app that hangs before its window, as Electrobun's does on a display
     // that never answers: it ignores SIGTERM and stays in the process group of
     // `bun run dev`, while what started it (here the dev.sh shell) ends on
-    // SIGTERM, and `bun run dev` with it.
-    const hung = devRun(
-      `sh -c 'echo $$ > "$(dirname "$GGUF_TRAINER_APP_SELFTEST")/app.pid"; ` +
-        `trap "" TERM; while :; do sleep 1; done' &\nwait\n`,
-      { ...outer, GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" },
-    );
-    const pid = Number(fs.readFileSync(path.join(hung.runDir, "app.pid"), "utf8"));
-    let alive = true;
-    try {
-      process.kill(pid, 0);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
-      alive = false;
+    // SIGTERM, and `bun run dev` with it. Once dev.sh ends, the app's parent is
+    // init or a subreaper, and a killed process stays there as a zombie until that
+    // parent reaps it: here the parent is fixtures/subreaper.py, which reaps every
+    // 500 ms, and the run must not exit before the reap. fixtures/hung-dev-app.ts
+    // runs the script and checks for the app before that reap can come.
+    const python = Bun.which("python3");
+    if (!python) {
+      console.log(
+        "SKIP: python3 not found, so the hung dev app check was skipped (python3 adopts the " +
+          "app as a slow subreaper).",
+      );
+    } else {
+      const app = devApp(
+        `sh -c 'echo $$ > "$(dirname "$GGUF_TRAINER_APP_SELFTEST")/app.pid"; ` +
+          `trap "" TERM; while :; do sleep 1; done' &\nwait\n`,
+      );
+      const fixtures = path.join(import.meta.dir, "fixtures");
+      const run = Bun.spawnSync([
+        python,
+        "-I",
+        path.join(fixtures, "subreaper.py"),
+        "0.5",
+        process.execPath,
+        path.join(fixtures, "hung-dev-app.ts"),
+        app,
+      ], {
+        env: { ...outer, GGUF_TRAINER_APP_SELFTEST_START_MS: "2000", TMPDIR: tmp },
+        timeout: 90_000,
+      });
+      const out = run.stdout.toString().trim();
+      const hung = JSON.parse(out.split("\n").at(-1) || "{}");
+      check(
+        "a hung dev app that ignores SIGTERM is ended with SIGKILL, and reaped",
+        run.exitCode === 0 && hung.code === 1 &&
+          hung.err.includes("window never opened within 2 s") &&
+          hung.err.includes("sending SIGKILL") && hung.alive === false && hung.ms < 30_000,
+        `exit ${hung.code} after ${hung.ms} ms, app ${hung.alive ? "still there" : "ended"}: ` +
+          `${hung.err ?? out}`.trim().replaceAll("\n", " | ") +
+          (run.exitCode === 0 ? "" : ` | subreaper exit ${run.exitCode}: ${run.stderr}`),
+      );
     }
-    if (alive) process.kill(pid, "SIGKILL");
-    check(
-      "a hung dev app that ignores SIGTERM is ended with SIGKILL",
-      hung.code === 1 && hung.err.includes("window never opened within 2 s") &&
-        hung.err.includes("sending SIGKILL") && !alive && hung.ms < 30_000,
-      `exit ${hung.code} after ${hung.ms} ms, app ${alive ? "still running" : "ended"}: ` +
-        hung.err.trim().replaceAll("\n", " | "),
-    );
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
