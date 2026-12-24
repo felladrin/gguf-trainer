@@ -95,8 +95,9 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Resume checks the run's record.** Every checkpoint and the final export write the run's
   schedule and provenance as `gguf_trainer.run.*` metadata, outside the llama.cpp keys
   (invariant 6). `--resume` reads it from the header before it asks for a GPU adapter:
-  - no record keys (an older file or a downloaded model): a new run, after one line saying the
-    record predates the run and the schedule cannot be checked;
+  - no record keys (an older file or a downloaded model): one line says the file has none, that
+    this is expected for such a file, and what the run does instead: a new run, or with
+    `--start-step` above 0 a continuation from that step that nothing checks;
   - a recorded mode different from the command: refused before the GPU adapter for a continuation
     or an unfinished resume. Explicit `--start-step 0`, or a finished run, starts a new run in the
     current mode instead, cold, and refuses `--no-cold-optimizer` because the other mode's sidecar
