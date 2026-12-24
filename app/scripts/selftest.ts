@@ -10,12 +10,14 @@
 // asserted step passed. A packaged app is copied into a temporary folder first,
 // because its first launch unpacks itself in place, and the build stays as built.
 // Its workspace and data folders are temporary too: nothing touches Documents.
-// On Linux the launcher installs the app instead, under the home folder, starts
-// the installed copy in a session of its own and exits. So HOME points into the
-// temporary folder there, and the app is whatever runs from that folder.
+// On Linux HOME and the XDG folders point into the temporary folder in both
+// modes: the window keeps its WebKit data and cache under the home, whatever
+// userData the app uses, and the packaged launcher installs the app there,
+// starts the installed copy in a session of its own and exits, so the app is
+// whatever runs from that folder.
 
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { builtApp, launcherIn, processesIn, scratchHome, stableBuild } from "./check-bundle.ts";
 
@@ -31,10 +33,16 @@ const results = join(scratch, "results.jsonl");
 
 const env: Record<string, string | undefined> = { ...Bun.env, GGUF_TRAINER_APP_SELFTEST: results };
 const installs = mode === "packaged" && process.platform === "linux";
-if (installs) {
+if (process.platform === "linux") {
   const home = join(scratch, "home");
   mkdirSync(home);
   Object.assign(env, scratchHome(home));
+  // `electrobun dev` builds with the toolchain kept in ~/.hutch, and would
+  // download it again under the new HOME. The same lookup as its bootstrap,
+  // node_modules/electrobun/bin/resolve-hutch.cjs (hutchHomePath).
+  if (mode === "dev") {
+    env.HUTCH_HOME = Bun.env.HUTCH_HOME || Bun.env.DASH_HOME || join(homedir(), ".hutch");
+  }
 }
 
 let argv: string[];
