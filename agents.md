@@ -541,7 +541,8 @@ folders (the script's `gguf-trainer-selftest-run-*`, with the results, and the a
 `gguf-trainer-selftest-*`, with its data and the workspace that holds every model it trained).
 After a failure, or a run it ends at its time limit, it keeps both and names them on its last lines
 (the app's only once the app has started the self-test, because its `start` entry carries that
-path). `packaged` runs the app in `build/stable-*`, or the app at the path passed after it.
+path). A folder a pass cannot remove is kept, and its `kept:` line names the error; the run still
+passes. `packaged` runs the app in `build/stable-*`, or the app at the path passed after it.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open

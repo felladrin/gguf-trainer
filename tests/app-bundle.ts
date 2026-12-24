@@ -322,6 +322,27 @@ try {
       `left [${done.made}], last line: ${done.last[1]}`,
     );
 
+    // A pass whose app folder cannot be removed (here a folder without write
+    // permission; on Windows a file still held open) still passes, and the
+    // kept line names the folder and the error.
+    const locked = await fakeRun(
+      `mkdir "$b/workspace/locked" && touch "$b/workspace/locked/f" && chmod 555 "$b/workspace/locked"\n` +
+        `echo '{"step":{"id":"a","name":"locked","pass":true,"evidence":"-"}}' >> "$r"\n` +
+        `echo '{"done":true}' >> "$r"`,
+    );
+    for (const f of locked.made) {
+      const dir = path.join(f, "workspace", "locked");
+      if (fs.existsSync(dir)) fs.chmodSync(dir, 0o755);
+    }
+    check(
+      "a pass whose folder cannot be removed still passes, and the kept line says why",
+      locked.code === 0 && locked.made.length === 1 &&
+        locked.last.includes(`kept: ${locked.made[0]} (could not remove: EACCES)`) &&
+        locked.last.some((l) => /^removed: \S+gguf-trainer-selftest-run-\S+$/.test(l)),
+      `exit ${locked.code}, left [${locked.made}], last lines: ${locked.last.join(" | ")}` +
+        (locked.err.trim() ? `, stderr: ${locked.err.trim().split("\n")[0]}` : ""),
+    );
+
     const died = await fakeRun("exit 1");
     check(
       "an installed copy that ends without finishing ends the run, whatever names its folder",

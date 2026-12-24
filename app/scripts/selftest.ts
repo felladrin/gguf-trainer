@@ -18,7 +18,7 @@
 // starts the installed copy in a session of its own and exits, so the app is
 // whatever runs from that folder.
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import {
@@ -28,6 +28,7 @@ import {
   runFolders,
   scratchHome,
   stableBuild,
+  tryRemove,
 } from "./check-bundle.ts";
 
 const appDir = resolve(dirname(Bun.main), "..");
@@ -206,12 +207,14 @@ console.log(
 );
 // A pass leaves nothing behind: the app's workspace holds every model the
 // self-test trained, hundreds of MB. Otherwise both folders stay, because the
-// runs and logs in them explain the failure.
+// runs and logs in them explain the failure. A folder that cannot be removed
+// is kept and named with the error, and the pass stands.
 const folders = runFolders(scratch, entries.find((e) => e.start)?.start, tmpdir());
 if (passed && !running()) {
-  for (const f of folders) rmSync(f, { recursive: true, force: true });
-  console.log(`removed: ${folders.join(" ")}`);
+  const removed = folders.filter(tryRemove);
+  if (removed.length > 0) console.log(`removed: ${removed.join(" ")}`);
 } else {
-  for (const f of folders) console.log(`kept: ${f}`);
+  const why = passed ? " (the app still runs)" : "";
+  for (const f of folders) console.log(`kept: ${f}${why}`);
 }
 process.exit(passed ? 0 : 1);
