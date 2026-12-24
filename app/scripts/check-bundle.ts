@@ -60,7 +60,8 @@ export function builtApp(dir: string): string {
 /** HOME and the XDG folders, all inside `home`. The Linux launcher installs the app
  * into $XDG_DATA_HOME (by default ~/.local/share), with a shortcut in the
  * applications menu and on the Desktop; it also reads XDG_CACHE_HOME and
- * XDG_STATE_HOME. */
+ * XDG_STATE_HOME. The window keeps its WebKit data in ~/.local/share and
+ * ~/.cache under HOME, and ignores the XDG folders. */
 export function scratchHome(home: string): Record<string, string> {
   return {
     HOME: home,
