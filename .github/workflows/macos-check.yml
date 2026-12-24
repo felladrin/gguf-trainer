@@ -210,12 +210,59 @@ jobs:
           trap 'kill $shooter 2>/dev/null || true' EXIT
           bun run selftest packaged 2>&1 | tee "$RUNNER_TEMP/logs/selftest-packaged.log"
 
+      # The fallback the notes give for a Mac that calls the download damaged:
+      # take the download's mark off, and the app opens. It runs before the
+      # Open Anyway step, whose password prompt stays on screen.
+      - name: The download opens after xattr -dr com.apple.quarantine
+        id: xattr_open
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          {
+            limit() { perl -e '$t = shift; alarm $t; exec @ARGV or die "exec: $!\n"' "$@"; }
+            dl="$RUNNER_TEMP/download-xattr"
+            mkdir -p "$dl/Applications"
+            cp "$RUNNER_TEMP/out/$ASSET.dmg" "$dl/"
+            xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$dl/$ASSET.dmg"
+            limit 60 hdiutil attach -nobrowse -readonly -mountpoint "$dl/mnt" "$dl/$ASSET.dmg" >/dev/null
+            ditto "$dl/mnt/$APP_NAME" "$dl/Applications/$APP_NAME"
+            limit 60 hdiutil detach "$dl/mnt" >/dev/null || true
+            x="$dl/Applications/$APP_NAME"
+            echo "== the mark before: [$(xattr -p com.apple.quarantine "$x" 2>/dev/null)]"
+            xattr -dr com.apple.quarantine "$x"
+            echo "== the mark after xattr -dr com.apple.quarantine: [$(xattr -p com.apple.quarantine "$x" 2>/dev/null)]"
+            if xattr -p com.apple.quarantine "$x" >/dev/null 2>&1; then echo "the mark is still there"; exit 1; fi
+            echo "== open"
+            open "$x" >"$RUNNER_TEMP/logs/open-xattr.log" 2>&1 &
+            opener=$!
+            # The launcher runs from the bundle; `open` itself only names the
+            # bundle, so it does not match "$x/Contents".
+            ok=0
+            for _ in $(seq 30); do
+              sleep 2
+              if pgrep -f "$x/Contents" >/dev/null; then ok=1; break; fi
+            done
+            sleep 10
+            screencapture -x "$RUNNER_TEMP/screens/xattr-open.png" 2>&1 || echo "screencapture exit $?"
+            if kill -0 "$opener" 2>/dev/null; then
+              echo "open was still waiting"; kill "$opener" 2>/dev/null || true; ok=0
+            else
+              wait "$opener" && echo "open exit 0" || { echo "open exit $?"; ok=0; }
+            fi
+            cat "$RUNNER_TEMP/logs/open-xattr.log"
+            echo "== what runs from it"; pgrep -fl "$x/Contents" || echo "nothing"
+            pkill -f "$x/Contents" || true
+            if [ "$ok" -ne 1 ]; then echo "the app did not open from $x"; exit 1; fi
+            echo "the app opened from $x after xattr -dr com.apple.quarantine"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/xattr-open.log"
+
       # The first open of a download: the browser marks the .dmg with
       # com.apple.quarantine, and the app dragged out of it carries the mark.
       # `open` waits while Gatekeeper's dialog shows (it hung run 1), so it runs
       # in the background, every command has a time limit, and screenshots
-      # record each screen. System Events clicks Open Anyway if this runner lets
-      # the shell drive the UI. Reported, not asserted.
+      # record each screen. System Events clicks Done, then Open Anyway. The
+      # step fails when Privacy & Security shows no Open Anyway button; what
+      # comes after the click (a password prompt) is reported.
       - name: The first open of the downloaded app
         id: gatekeeper
         continue-on-error: true
@@ -325,7 +372,9 @@ jobs:
             end tell
           end tell
           APPLESCRIPT
-            echo "== Open Anyway"; limit 180 osascript "$RUNNER_TEMP/open-anyway.applescript" 2>&1 || echo "osascript exit $?"
+            echo "== Open Anyway"
+            anyway=$(limit 180 osascript "$RUNNER_TEMP/open-anyway.applescript" 2>&1) || anyway="$anyway (osascript exit $?)"
+            echo "$anyway"
             sleep 4
             shot 4-after-open-anyway
             sleep 15
@@ -335,6 +384,10 @@ jobs:
             echo "== what runs from $APP_NAME"; pgrep -fl "$APP_NAME" || echo "nothing"
             pkill -f "$APP_NAME/Contents/MacOS" || true
             pkill -x "System Settings" || true
+            case "$anyway" in
+              *"clicked Open Anyway"*) echo "Privacy & Security showed Open Anyway for the download" ;;
+              *) echo "Privacy & Security showed no Open Anyway button"; exit 1 ;;
+            esac
           } 2>&1 | tee "$RUNNER_TEMP/logs/gatekeeper.log"
 
       - name: Zip the signed app
@@ -375,6 +428,7 @@ jobs:
           R_RESIGN: ${{ steps.resign.outcome }}
           R_DMG: ${{ steps.dmg.outcome }}
           R_SELFTEST_PACKAGED: ${{ steps.selftest_packaged.outcome }}
+          R_XATTR: ${{ steps.xattr_open.outcome }}
           R_GATEKEEPER: ${{ steps.gatekeeper.outcome }}
         run: |
           logs="$RUNNER_TEMP/logs"
@@ -391,7 +445,7 @@ jobs:
             echo "|---|---|---|"
             while IFS='|' read -r name var log; do
               result=${!var:-not run}
-              [ "$result" = failure ] && [ "$var" != R_GATEKEEPER ] && failed=1
+              [ "$result" = failure ] && failed=1
               echo "| $name | $result | $(last "$log") |"
             done <<'EOF'
           brew install llama.cpp|R_LLAMA|llama.log
@@ -405,7 +459,8 @@ jobs:
           codesign --force --deep --sign -, then --verify|R_RESIGN|resign.log
           the disk image of the signed app|R_DMG|dmg.log
           app: bun run selftest packaged|R_SELFTEST_PACKAGED|selftest-packaged.log
-          first open of the download (reported, not asserted)|R_GATEKEEPER|gatekeeper.log
+          the download opens after xattr -dr com.apple.quarantine|R_XATTR|xattr-open.log
+          first open of the download: Not Opened, then Open Anyway|R_GATEKEEPER|gatekeeper.log
           EOF
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"
