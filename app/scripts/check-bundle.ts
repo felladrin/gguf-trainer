@@ -144,6 +144,22 @@ export function pickArchive(files: string[]): string | null {
   return pool[0] ?? null;
 }
 
+/**
+ * Remove `dir` and say true, or keep it and say why on a `kept:` line: on
+ * Windows a file a process has just closed can stay locked (EBUSY), and that
+ * must not turn a passing run into a failed one. Bun ignores rmSync's
+ * maxRetries (1.4.5 throws EBUSY at once where Node retries), so no retry here.
+ */
+export function tryRemove(dir: string): boolean {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+    return true;
+  } catch (e) {
+    console.log(`kept: ${dir} (could not remove: ${(e as NodeJS.ErrnoException).code ?? e})`);
+    return false;
+  }
+}
+
 async function main() {
   const dir = buildDir();
   let files = walk(dir);
@@ -162,7 +178,7 @@ async function main() {
   try {
     await check(files);
   } finally {
-    if (unpacked) rmSync(unpacked, { recursive: true, force: true });
+    if (unpacked) tryRemove(unpacked);
   }
 }
 

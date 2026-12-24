@@ -6,7 +6,8 @@
 // After a pass it removes its own folder and the app's; after a failure it
 // keeps both and names them. `selftest dev` on Linux gives the app a home inside
 // its run folder, where the window keeps its WebKit data, and leaves
-// Electrobun's toolchain where it is.
+// Electrobun's toolchain where it is. An app whose window never opens is ended
+// at the start limit, with SIGKILL when it ignores SIGTERM, in either mode.
 //
 // The Windows CI build failed this check with "more than one .tar.zst": a
 // Windows build holds its installer, GGUF Trainer-Setup.tar.zst, at the top
@@ -195,14 +196,31 @@ try {
     check(name, JSON.stringify(got) === JSON.stringify(want), got.join(", "));
   }
 
+  console.log("\n=== the start limit's setting ===\n");
+  const bad = Bun.spawnSync(
+    [process.execPath, path.join(import.meta.dir, "../app/scripts/selftest.ts"), "packaged", tmp],
+    { env: { ...Bun.env, TMPDIR: tmp, GGUF_TRAINER_APP_SELFTEST_START_MS: "5m" } },
+  );
+  check(
+    "a start limit that is not a whole number of ms is refused before anything starts",
+    bad.exitCode === 1 && bad.stderr.toString().includes(`not "5m"`) &&
+      !fs.readdirSync(tmp).some((n) => n.startsWith("gguf-trainer-selftest-run-")),
+    `exit ${bad.exitCode}: ${bad.stderr.toString().trim()}`,
+  );
+
   console.log("\n=== selftest packaged, with an app that installs itself ===\n");
   if (process.platform !== "linux") {
     console.log("  skipped: only the Linux launcher installs the app");
   } else {
     const selftest = path.join(import.meta.dir, "../app/scripts/selftest.ts");
-    /** Run `selftest packaged` on a fake Linux app whose installed copy runs
-     * `body`, with a `tail -F` on the results file it prints for the whole run. */
-    async function fakeRun(body: string) {
+    /** Run `selftest packaged` on a fake Linux app whose installed copy writes
+     * its start entry (unless `start` is false), then runs `body`, with a
+     * `tail -F` on the results file it prints for the whole run. With `deaf`,
+     * the copy ignores SIGTERM from its first line. */
+    async function fakeRun(
+      body: string,
+      opts: { start?: boolean; deaf?: boolean; env?: Record<string, string> } = {},
+    ) {
       const app = path.join(tmp, String(seq++), "GGUFTrainer");
       fs.mkdirSync(path.join(app, "bin"), { recursive: true });
       // As the real launcher does: install into $XDG_DATA_HOME (by default
@@ -216,24 +234,31 @@ try {
           `setsid "$d/sh" "$d/app" </dev/null >/dev/null 2>&1 &\n`,
         { mode: 0o755 },
       );
-      // Its data and workspace in a folder of its own, as selftestSetup makes them.
+      // Its data and workspace in a folder of its own, as selftestSetup makes them,
+      // and named by its start entry, which a window that never opens never writes.
+      const startEntry = opts.start === false
+        ? ""
+        : `echo "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\",` +
+          `\\"userData\\":\\"$b/userdata\\",\\"workspace\\":\\"$b/workspace\\"}}" >> "$r"\n`;
+      // A trap in `body` would come after the sleep below: a SIGTERM during the
+      // sleep would end the copy before it ignores the signal (CI hit that).
       fs.writeFileSync(
         path.join(app, "bin/app"),
-        `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
+        (opts.deaf ? `trap '' TERM\n` : "") +
+          `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
           `b=$(mktemp -d "$TMPDIR/gguf-trainer-selftest-XXXXXX") && mkdir "$b/userdata" "$b/workspace"\n` +
-          `echo "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\",` +
-          `\\"userData\\":\\"$b/userdata\\",\\"workspace\\":\\"$b/workspace\\"}}" >> "$r"\n` +
-          `sleep 2\n${body}\n`,
+          `${startEntry}sleep 2\n${body}\n`,
       );
       const selftestFolders = () =>
         new Set(fs.readdirSync(tmp).filter((n) => n.startsWith("gguf-trainer-selftest-")));
       const before = selftestFolders();
       const t0 = Date.now();
       const run = Bun.spawn([process.execPath, selftest, "packaged", app], {
-        env: { ...Bun.env, TMPDIR: tmp },
+        env: { ...Bun.env, TMPDIR: tmp, ...opts.env },
         stdout: "pipe",
-        stderr: "ignore",
+        stderr: "pipe",
       });
+      const errText = new Response(run.stderr).text();
       // Someone following the run the way the script invites: it names the run
       // folder, but it is not the app, so it must be neither waited for nor ended.
       let out = "";
@@ -249,9 +274,11 @@ try {
       }
       await run.exited;
       clearTimeout(timer);
+      const err = await errText;
       const results = out.match(/^results: (.*)$/m)?.[1];
       const left = results ? processesIn(path.dirname(results)) : [];
-      for (const pid of left) process.kill(pid, "SIGTERM");
+      // SIGKILL: what is left may ignore SIGTERM, as a hung app does.
+      for (const pid of left) process.kill(pid, "SIGKILL");
       const tailEnded = await Promise.race([
         tail?.exited.then(() => true) ?? true,
         Bun.sleep(500).then(() => false),
@@ -263,7 +290,17 @@ try {
         path.join(tmp, n)
       );
       const last = out.trim().split("\n").slice(-2);
-      return { code: run.exitCode, out, ms: Date.now() - t0, left, start, tailEnded, made, last };
+      return {
+        code: run.exitCode,
+        out,
+        err,
+        ms: Date.now() - t0,
+        left,
+        start,
+        tailEnded,
+        made,
+        last,
+      };
     }
 
     const done = await fakeRun(
@@ -287,6 +324,27 @@ try {
       done.made.length === 0 &&
         /^removed: \S+gguf-trainer-selftest-run-\S+ \S+$/.test(done.last[1]),
       `left [${done.made}], last line: ${done.last[1]}`,
+    );
+
+    // A pass whose app folder cannot be removed (here a folder without write
+    // permission; on Windows a file still held open) still passes, and the
+    // kept line names the folder and the error.
+    const locked = await fakeRun(
+      `mkdir "$b/workspace/locked" && touch "$b/workspace/locked/f" && chmod 555 "$b/workspace/locked"\n` +
+        `echo '{"step":{"id":"a","name":"locked","pass":true,"evidence":"-"}}' >> "$r"\n` +
+        `echo '{"done":true}' >> "$r"`,
+    );
+    for (const f of locked.made) {
+      const dir = path.join(f, "workspace", "locked");
+      if (fs.existsSync(dir)) fs.chmodSync(dir, 0o755);
+    }
+    check(
+      "a pass whose folder cannot be removed still passes, and the kept line says why",
+      locked.code === 0 && locked.made.length === 1 &&
+        locked.last.includes(`kept: ${locked.made[0]} (could not remove: EACCES)`) &&
+        locked.last.some((l) => /^removed: \S+gguf-trainer-selftest-run-\S+$/.test(l)),
+      `exit ${locked.code}, left [${locked.made}], last lines: ${locked.last.join(" | ")}` +
+        (locked.err.trim() ? `, stderr: ${locked.err.trim().split("\n")[0]}` : ""),
     );
 
     const died = await fakeRun("exit 1");
@@ -316,23 +374,78 @@ try {
       `exit ${stays.code}, left [${stays.left}], tail ${stays.tailEnded ? "ended" : "running"}, ` +
         `folders [${stays.made}]`,
     );
+
+    // A window that never opens writes no start entry: the run ends the app at
+    // the start limit, not at its 35-minute backstop, and says why.
+    const never = await fakeRun("while :; do sleep 1; done", {
+      start: false,
+      env: { GGUF_TRAINER_APP_SELFTEST_START_MS: "3000", DISPLAY: ":42" },
+    });
+    check(
+      "an app whose window never opens is ended at the start limit, and the run says why",
+      never.code === 1 && never.err.includes("window never opened within 3 s (DISPLAY is :42)") &&
+        never.ms < 30_000 && never.left.length === 0 && !never.tailEnded &&
+        !never.err.includes("SIGKILL"),
+      `exit ${never.code} after ${never.ms} ms, left [${never.left}]: ${never.err.trim()}`,
+    );
+
+    // A hung app ignores SIGTERM (Electrobun handles it on the thread that
+    // hangs): 10 s later it gets SIGKILL.
+    const deaf = await fakeRun("while :; do sleep 1; done", {
+      start: false,
+      deaf: true,
+      env: { GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" },
+    });
+    check(
+      "an app that ignores SIGTERM gets SIGKILL 10 s later, and nothing is left",
+      deaf.code === 1 && deaf.err.includes("window never opened") &&
+        deaf.err.includes("sending SIGKILL") && deaf.left.length === 0 && deaf.ms < 30_000,
+      `exit ${deaf.code} after ${deaf.ms} ms, left [${deaf.left}]: ${deaf.err.trim()}`,
+    );
+
+    // The limit is for the start only: a run that started keeps going past it.
+    const slow = await fakeRun(
+      `sleep 3\necho '{"step":{"id":"a","name":"slow","pass":true,"evidence":"-"}}' >> "$r"\n` +
+        `echo '{"done":true}' >> "$r"`,
+      { env: { GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" } },
+    );
+    check(
+      "a run that started keeps going past the start limit",
+      slow.code === 0 && !slow.err.includes("never opened") && slow.ms > 5000,
+      `exit ${slow.code} after ${slow.ms} ms`,
+    );
   }
 
-  console.log("\n=== selftest dev, with a home in its run folder ===\n");
+  console.log("\n=== selftest dev, with a fake app ===\n");
   if (process.platform !== "linux") {
     console.log("  skipped: the run gets a home of its own on Linux only");
   } else {
-    // A copy of the script beside a fake app whose `bun run dev` reports the
-    // folders it was given: the script finds the app from its own folder.
-    const app = path.join(tmp, String(seq++), "app");
-    for (const f of ["scripts/selftest.ts", "scripts/check-bundle.ts", "src/shared/failures.ts"]) {
-      fs.mkdirSync(path.dirname(path.join(app, f)), { recursive: true });
-      fs.copyFileSync(path.join(import.meta.dir, "../app", f), path.join(app, f));
+    /** Run a copy of the script beside a fake app whose `bun run dev` runs
+     * `devScript`: the script finds the app from its own folder. */
+    function devRun(devScript: string, env: Record<string, string | undefined>) {
+      const app = path.join(tmp, String(seq++), "app");
+      for (
+        const f of ["scripts/selftest.ts", "scripts/check-bundle.ts", "src/shared/failures.ts"]
+      ) {
+        fs.mkdirSync(path.dirname(path.join(app, f)), { recursive: true });
+        fs.copyFileSync(path.join(import.meta.dir, "../app", f), path.join(app, f));
+      }
+      fs.writeFileSync(
+        path.join(app, "package.json"),
+        JSON.stringify({ scripts: { dev: "sh dev.sh" } }),
+      );
+      fs.writeFileSync(path.join(app, "dev.sh"), devScript);
+      const t0 = Date.now();
+      const run = Bun.spawnSync([process.execPath, path.join(app, "scripts/selftest.ts"), "dev"], {
+        env: { ...env, TMPDIR: tmp },
+        timeout: 90_000,
+      });
+      const out = run.stdout.toString();
+      const runDir = path.dirname(out.match(/^results: (.*)$/m)?.[1] ?? "");
+      return { code: run.exitCode, out, err: run.stderr.toString(), runDir, ms: Date.now() - t0 };
     }
-    fs.writeFileSync(
-      path.join(app, "package.json"),
-      JSON.stringify({ scripts: { dev: "sh dev.sh" } }),
-    );
+
+    // The fake app reports the folders it was given.
     const vars = [
       "HOME",
       "XDG_DATA_HOME",
@@ -341,28 +454,48 @@ try {
       "XDG_STATE_HOME",
       "HUTCH_HOME",
     ];
-    fs.writeFileSync(
-      path.join(app, "dev.sh"),
+    // With no HUTCH_HOME or DASH_HOME of its own, the toolchain is the one in ~/.hutch.
+    const { HUTCH_HOME: _hutch, DASH_HOME: _dash, ...outer } = Bun.env;
+    const homes = devRun(
       `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
         `echo "{\\"start\\":{${vars.map((v) => `\\"${v}\\":\\"$${v}\\"`).join(",")}}}" >> "$r"\n` +
         `echo '{"step":{"id":"a","name":"dev","pass":true,"evidence":"-"}}' >> "$r"\n` +
         `echo '{"done":true}' >> "$r"\n`,
+      outer,
     );
-    // With no HUTCH_HOME or DASH_HOME of its own, the toolchain is the one in ~/.hutch.
-    const { HUTCH_HOME: _hutch, DASH_HOME: _dash, ...outer } = Bun.env;
-    const run = Bun.spawnSync([process.execPath, path.join(app, "scripts/selftest.ts"), "dev"], {
-      env: { ...outer, TMPDIR: tmp },
-      timeout: 90_000,
-    });
-    const out = run.stdout.toString();
-    const runDir = path.dirname(out.match(/^results: (.*)$/m)?.[1] ?? "");
-    const start = JSON.parse(out.match(/^started: (.*)$/m)?.[1] ?? "{}");
+    const start = JSON.parse(homes.out.match(/^started: (.*)$/m)?.[1] ?? "{}");
     check(
       "HOME and the XDG folders are inside the run folder, and the toolchain stays in ~/.hutch",
-      run.exitCode === 0 &&
-        vars.slice(0, -1).every((v) => `${start[v]}`.startsWith(`${runDir}/`)) &&
+      homes.code === 0 &&
+        vars.slice(0, -1).every((v) => `${start[v]}`.startsWith(`${homes.runDir}/`)) &&
         start.HUTCH_HOME === path.join(os.homedir(), ".hutch"),
-      `exit ${run.exitCode}: ${JSON.stringify(start)}`,
+      `exit ${homes.code}: ${JSON.stringify(start)}`,
+    );
+
+    // A dev app that hangs before its window, as Electrobun's does on a display
+    // that never answers: it ignores SIGTERM and stays in the process group of
+    // `bun run dev`, while what started it (here the dev.sh shell) ends on
+    // SIGTERM, and `bun run dev` with it.
+    const hung = devRun(
+      `sh -c 'echo $$ > "$(dirname "$GGUF_TRAINER_APP_SELFTEST")/app.pid"; ` +
+        `trap "" TERM; while :; do sleep 1; done' &\nwait\n`,
+      { ...outer, GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" },
+    );
+    const pid = Number(fs.readFileSync(path.join(hung.runDir, "app.pid"), "utf8"));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+      alive = false;
+    }
+    if (alive) process.kill(pid, "SIGKILL");
+    check(
+      "a hung dev app that ignores SIGTERM is ended with SIGKILL",
+      hung.code === 1 && hung.err.includes("window never opened within 2 s") &&
+        hung.err.includes("sending SIGKILL") && !alive && hung.ms < 30_000,
+      `exit ${hung.code} after ${hung.ms} ms, app ${alive ? "still running" : "ended"}: ` +
+        hung.err.trim().replaceAll("\n", " | "),
     );
   }
 } finally {
