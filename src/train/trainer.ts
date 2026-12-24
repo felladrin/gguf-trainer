@@ -63,11 +63,13 @@ export function windowMaxStart(length: number, seqLen: number): number {
 
 /**
  * Why `length` tokens hold no training window, and the fix, or null when they hold one.
- * The dry run's data check and the run's refusal print the same words.
+ * The dry run's data check and the run's refusal print the same words. `source` names
+ * the file the fix asks to enlarge: --data's corpus, or pretrain's --inject file.
  */
 export function windowShortfall(
   length: number,
   seqLen: number,
+  source = "corpus",
 ): { detail: string; fix: string } | null {
   if (windowMaxStart(length, seqLen) >= 0) return null;
   return {
@@ -75,8 +77,8 @@ export function windowShortfall(
       seqLen + 1
     } one training window needs at --seq-len ${seqLen}`,
     fix: length > 1
-      ? `pass --seq-len ${length - 1} or less, or a larger corpus`
-      : "a larger corpus",
+      ? `pass --seq-len ${length - 1} or less, or a larger ${source}`
+      : `a larger ${source}`,
   };
 }
 
@@ -122,8 +124,14 @@ export interface StepWindowOpts {
 export function stepWindows(o: StepWindowOpts): { start: number; inject: boolean }[] {
   const rng = mulberry32(hash32(o.seed, o.step));
   const inj = o.inject;
-  const injectOn = inj !== undefined && o.step >= inj.fromStep && inj.frac > 0 &&
-    windowMaxStart(inj.length, o.seqLen) >= 0;
+  // pretrain refuses such a stream before the GPU (windowShortfall). Skipping it here
+  // instead would train a run without its injection, and say nothing.
+  if (inj !== undefined && windowMaxStart(inj.length, o.seqLen) < 0) {
+    throw new Error(
+      `the inject stream's ${inj.length} tokens hold no window at seq-len ${o.seqLen}`,
+    );
+  }
+  const injectOn = inj !== undefined && o.step >= inj.fromStep && inj.frac > 0;
   return Array.from({ length: o.batch }, () => {
     // The decision is drawn only while injection is on, so turning it on for
     // later steps does not move the windows of earlier ones.

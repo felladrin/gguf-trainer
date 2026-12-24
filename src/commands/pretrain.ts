@@ -104,7 +104,12 @@ import type { IdArray } from "../data/tokens.ts";
 import type { TokenSource } from "../data/tokens.ts";
 import { cardPath } from "../data/card.ts";
 import { parseQuantList } from "../gguf/quantize.ts";
-import { preflight, type PreflightData, rateKey } from "../train/preflight.ts";
+import {
+  preflight,
+  type PreflightData,
+  type PreflightInject,
+  rateKey,
+} from "../train/preflight.ts";
 import { noteRate } from "../train/manifest.ts";
 import { windowShortfall } from "../train/trainer.ts";
 import type { QuantName } from "../gguf/quantize.ts";
@@ -583,7 +588,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // --dry-run (src/train/preflight.ts): every check above has passed; the pass checks the
   // rest without building the model, and returns before the run asks for the GPU.
   const dryRun = v.bool("dry-run")
-    ? async (data: PreflightData, vocabSize: number) => {
+    ? async (data: PreflightData, vocabSize: number, inject: PreflightInject | null = null) => {
       const checks = await preflight({
         arch,
         cfg: arch.configFromFlags(
@@ -591,6 +596,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
           v,
         ),
         data,
+        inject,
         seqLen,
         batch,
         steps,
@@ -813,10 +819,30 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
     tokenizer: tokenizerHash,
     holdout,
   };
-  if (dryRun) return dryRun({ tokens: src, path: srcPath, mask: maskPath }, tok.vocabSize);
-  // The dry run's data check, in the same words, before the GPU is requested.
+  // --inject is opened here, before the dry run returns and before the GPU is requested,
+  // so a file that holds no window is refused as --data is: stepWindows would otherwise
+  // turn injection off without a word.
+  const injectPath = flags.get("inject");
+  let injectSource: TokenSource | undefined;
+  if (injectPath) {
+    // The same class as --data, and the same tokenizer in hand: this stream is
+    // instruct data encoded with THIS tokenizer, and a stale one lands on the
+    // cooldown phase, which is where the injection is doing its work.
+    await assertTokenFileId(injectPath, tok);
+    injectSource = await diskTokenSource(injectPath, tokenBytes(tok.vocabSize));
+  }
+  if (dryRun) {
+    return dryRun(
+      { tokens: src, path: srcPath, mask: maskPath },
+      tok.vocabSize,
+      injectPath && injectSource ? { tokens: injectSource, path: injectPath } : null,
+    );
+  }
+  // The dry run's data and inject checks, in the same words, before the GPU is requested.
   const short = windowShortfall(src.length, seqLen);
   if (short) die(`${srcPath}: ${short.detail}; ${short.fix}`);
+  const injectShort = injectSource && windowShortfall(injectSource.length, seqLen, "--inject file");
+  if (injectShort) die(`--inject ${injectPath}: ${injectShort.detail}; ${injectShort.fix}`);
   const gpu = await requireGPU("training");
   console.log("Device:");
   for (const line of gpu.describeDevice()) console.log(line);
@@ -1071,18 +1097,12 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
 
   // WSD decay-phase instruct injection (MiniCPM/Xmodel-2 trick): from the cooldown
   // start, draw injectFrac of micro-batches from a second .tokens stream (instruct
-  // data encoded with THIS tokenizer). Off unless --inject is given.
-  const injectPath = flags.get("inject");
-  let injectSource: TokenSource | undefined;
+  // data encoded with THIS tokenizer). Off unless --inject is given; the file was
+  // opened and its window count checked before the GPU was requested.
   const injectFrac = flags.get("injectFrac") ? Number(flags.get("injectFrac")) : 0;
   const cooldownStart = steps - Math.round(steps * 0.2);
   const injectFrom = flags.get("injectFrom") ? Number(flags.get("injectFrom")) : cooldownStart;
-  if (injectPath) {
-    // The same class as --data, and the same tokenizer in hand: this stream is
-    // instruct data encoded with THIS tokenizer, and a stale one lands on the
-    // cooldown phase, which is where the injection is doing its work.
-    await assertTokenFileId(injectPath, tok);
-    injectSource = await diskTokenSource(injectPath, tokenBytes(tok.vocabSize));
+  if (injectPath && injectSource) {
     assertCorpusFitsVocab(injectSource, cfg.vocabSize, injectPath);
     console.log(
       `Inject: ${injectPath} (${(injectSource.length / 1e6).toFixed(1)}M tokens), ` +
