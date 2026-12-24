@@ -348,7 +348,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && steps.package.outcome == 'success' }}
         with:
-          name: ${{ env.ASSET }}-${{ github.sha }}
+          name: ${{ env.ASSET }}-${{ env.BUILD_REF || github.sha }}
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
 
@@ -381,7 +381,7 @@ jobs:
           last() { [ -f "$logs/$1" ] && grep -v '^[[:space:]]*$' "$logs/$1" | tail -n 1 | cut -c1-200 | tr '|' '/'; }
           failed=0
           {
-            echo "## macOS arm64 checks at ${GITHUB_SHA:0:7}"
+            echo "## macOS arm64 checks at $(git rev-parse --short HEAD)"
             echo
             echo '```'
             sed -n '1,7p' "$logs/runner.log" 2>/dev/null
