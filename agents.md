@@ -594,8 +594,10 @@ system and format:
 On the runner, `hdiutil create` failed once with `Resource busy` (one run in four); run it again
 when it does. A download of that build first says "Not Opened". After Done, System Settings >
 Privacy & Security says it "was blocked to protect your Mac" and shows Open Anyway, Apple's way
-past it ([support.apple.com](https://support.apple.com/guide/mac-help/mh40616/15.0/mac/15.0)); the
-click and the password step were not run there. What was run: removing the download mark,
+past it ([support.apple.com](https://support.apple.com/guide/mac-help/mh40616/15.0/mac/15.0)).
+Pressing it there brought a second dialog, Open "GGUF Trainer"? (Move to Trash, Open Anyway,
+Done); its Open Anyway and any password prompt were not run. What was run: removing the download
+mark,
 
     xattr -dr com.apple.quarantine "/Applications/GGUF Trainer.app"
 
