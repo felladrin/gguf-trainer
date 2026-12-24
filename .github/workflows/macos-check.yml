@@ -1,0 +1,253 @@
+name: macos-check
+
+# Issue #242: build the macOS arm64 app on a GitHub-hosted Apple Silicon runner
+# and run the issue's checks there, each in a step of its own. It runs only on
+# pushes to this branch and by hand, never on main or a pull request: #223 took
+# macOS out of the regular CI on purpose. A check that fails does not stop the
+# ones after it; the last step lists every check's real result and fails the
+# job if any of them failed.
+on:
+  push:
+    branches: [macos-check]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      # Pinned to the commits the repository's own workflows resolve these tags to.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: The runner
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/screens" "$RUNNER_TEMP/out"
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "uname -m: $(uname -m)"
+            sw_vers
+            echo "chip: $(sysctl -n machdep.cpu.brand_string)"
+            echo "memory: $(sysctl -n hw.memsize) bytes"
+            system_profiler SPDisplaysDataType
+            echo "bun: $(bun --version) ($(bun -e 'console.log(process.platform, process.arch)'))"
+            echo "spctl --status: $(spctl --status 2>&1)"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/runner.log"
+
+      # tests/grpo.ts runs llama.cpp's llama-server, and GGUF_TRAINER_REQUIRE_GPU=1
+      # turns its no-server SKIP into a FAIL. Homebrew's llama.cpp is the one the
+      # Linux GPU box runs the suite with.
+      - name: Install llama.cpp for the GRPO checks
+        id: llama
+        continue-on-error: true
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install llama.cpp 2>&1 | tee "$RUNNER_TEMP/logs/llama.log"
+          { command -v llama-server; llama-server --version; } 2>&1 | tee -a "$RUNNER_TEMP/logs/llama.log"
+
+      - name: bun install --frozen-lockfile
+        id: install
+        continue-on-error: true
+        run: bun install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/logs/install.log"
+
+      - name: bun cli.ts demo
+        id: demo
+        continue-on-error: true
+        timeout-minutes: 20
+        run: bun cli.ts demo 2>&1 | tee "$RUNNER_TEMP/logs/demo.log"
+
+      - name: GGUF_TRAINER_REQUIRE_GPU=1 bun run test
+        id: test
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          GGUF_TRAINER_REQUIRE_GPU: "1"
+        run: bun run test 2>&1 | tee "$RUNNER_TEMP/logs/test.log"
+
+      - name: bun install (app)
+        id: app_install
+        continue-on-error: true
+        working-directory: app
+        run: bun install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/logs/app-install.log"
+
+      # A screenshot every 15 s while the app runs, so the run shows whether its
+      # window opened and what it drew.
+      - name: bun run selftest dev
+        id: selftest_dev
+        continue-on-error: true
+        timeout-minutes: 45
+        working-directory: app
+        run: |
+          ( i=0; while sleep 15; do i=$((i+1)); screencapture -x "$RUNNER_TEMP/screens/dev-$(printf %03d $i).png" 2>>"$RUNNER_TEMP/logs/screencapture.log" || true; done ) >/dev/null &
+          shooter=$!
+          trap 'kill $shooter 2>/dev/null || true' EXIT
+          bun run selftest dev 2>&1 | tee "$RUNNER_TEMP/logs/selftest-dev.log"
+
+      - name: bunx electrobun build --env=stable
+        id: build
+        continue-on-error: true
+        timeout-minutes: 30
+        working-directory: app
+        run: |
+          bunx electrobun build --env=stable 2>&1 | tee "$RUNNER_TEMP/logs/build.log"
+          ls -la build/stable-macos-arm64 artifacts 2>&1 | tee -a "$RUNNER_TEMP/logs/build.log"
+
+      # The regular CI's check of a build: the bundled Bun runs the bundled cli.ts.
+      - name: The bundled engine runs with the bundled Bun
+        id: check_bundle
+        continue-on-error: true
+        working-directory: app
+        run: bun scripts/check-bundle.ts 2>&1 | tee "$RUNNER_TEMP/logs/check-bundle.log"
+
+      # The disk image is what a person downloads: it must hold the very app the
+      # packaged self-test runs.
+      - name: The disk image holds the built app
+        id: dmg
+        continue-on-error: true
+        working-directory: app/build/stable-macos-arm64
+        run: |
+          {
+            ls -1d *.app *.dmg
+            if [ "$(ls -1d *.app | wc -l)" -ne 1 ] || [ "$(ls -1d *.dmg | wc -l)" -ne 1 ]; then
+              echo "expected one .app and one .dmg"; exit 1
+            fi
+            app=$(ls -1d *.app); dmg=$(ls -1d *.dmg)
+            shasum -a 256 "$dmg"
+            mnt="$RUNNER_TEMP/dmg-mount"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+            ls -la "$mnt"
+            status=0
+            diff -rq "$mnt/$app" "$app" || status=$?
+            hdiutil detach "$mnt"
+            [ "$status" -eq 0 ] && echo "the disk image holds the same $app as the build folder"
+            exit "$status"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/dmg.log"
+
+      - name: bun run selftest packaged
+        id: selftest_packaged
+        continue-on-error: true
+        timeout-minutes: 45
+        working-directory: app
+        run: |
+          ( i=0; while sleep 15; do i=$((i+1)); screencapture -x "$RUNNER_TEMP/screens/packaged-$(printf %03d $i).png" 2>>"$RUNNER_TEMP/logs/screencapture.log" || true; done ) >/dev/null &
+          shooter=$!
+          trap 'kill $shooter 2>/dev/null || true' EXIT
+          bun run selftest packaged 2>&1 | tee "$RUNNER_TEMP/logs/selftest-packaged.log"
+
+      # What a Mac makes of the signature, and of a downloaded copy: the browser
+      # marks a download with com.apple.quarantine, and Gatekeeper judges the app
+      # by it on the first open. Reported, not asserted.
+      - name: Gatekeeper and the signature
+        id: gatekeeper
+        continue-on-error: true
+        working-directory: app/build/stable-macos-arm64
+        run: |
+          {
+            app="$PWD/$(ls -1d *.app)"
+            echo "== codesign -dv"; codesign -dv --verbose=4 "$app" 2>&1 || echo "exit $?"
+            echo "== codesign --verify"; codesign --verify --deep --strict --verbose=2 "$app" 2>&1 || echo "exit $?"
+            echo "== spctl --status"; spctl --status 2>&1 || echo "exit $?"
+            echo "== spctl, as built"; spctl -a -t exec -vv "$app" 2>&1 || echo "exit $?"
+            echo "== syspolicy_check distribution"; syspolicy_check distribution "$app" 2>&1 || echo "exit $?"
+            q="$RUNNER_TEMP/quarantined/$(basename "$app")"
+            mkdir -p "$(dirname "$q")"
+            ditto "$app" "$q"
+            xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$q"
+            echo "== xattr, the downloaded copy"; xattr -l "$q"
+            echo "== spctl, the downloaded copy"; spctl -a -t exec -vv "$q" 2>&1 || echo "exit $?"
+            echo "== open, the downloaded copy"; open "$q" 2>&1 || echo "exit $?"
+            sleep 12
+            screencapture -x "$RUNNER_TEMP/screens/gatekeeper-first-open.png" 2>&1 || echo "screencapture exit $?"
+            echo "== what runs from GGUF Trainer.app"; pgrep -fl "GGUF Trainer.app" || echo "nothing"
+            pkill -f "GGUF Trainer.app/Contents/MacOS" || true
+          } 2>&1 | tee "$RUNNER_TEMP/logs/gatekeeper.log"
+
+      - name: Name the downloads
+        id: package
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        working-directory: app/build/stable-macos-arm64
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)",$/\1/p' ../../electrobun.config.ts)
+          [ -n "$version" ]
+          base="GGUF-Trainer-v$version-macos-arm64"
+          cp "$(ls -1d *.dmg)" "$RUNNER_TEMP/out/$base.dmg"
+          ditto -c -k --keepParent "$(ls -1d *.app)" "$RUNNER_TEMP/out/$base.app.zip"
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 ./* && ls -l) 2>&1 | tee "$RUNNER_TEMP/logs/package.log"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && steps.package.outcome == 'success' }}
+        with:
+          name: ${{ steps.package.outputs.base }}-${{ github.sha }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: macos-check-logs-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/screens/
+          if-no-files-found: warn
+
+      - name: Every check's result
+        if: ${{ always() }}
+        env:
+          R_LLAMA: ${{ steps.llama.outcome }}
+          R_INSTALL: ${{ steps.install.outcome }}
+          R_DEMO: ${{ steps.demo.outcome }}
+          R_TEST: ${{ steps.test.outcome }}
+          R_APP_INSTALL: ${{ steps.app_install.outcome }}
+          R_SELFTEST_DEV: ${{ steps.selftest_dev.outcome }}
+          R_BUILD: ${{ steps.build.outcome }}
+          R_CHECK_BUNDLE: ${{ steps.check_bundle.outcome }}
+          R_DMG: ${{ steps.dmg.outcome }}
+          R_SELFTEST_PACKAGED: ${{ steps.selftest_packaged.outcome }}
+          R_GATEKEEPER: ${{ steps.gatekeeper.outcome }}
+        run: |
+          logs="$RUNNER_TEMP/logs"
+          last() { [ -f "$logs/$1" ] && grep -v '^[[:space:]]*$' "$logs/$1" | tail -n 1 | cut -c1-200 | tr '|' '/'; }
+          failed=0
+          {
+            echo "## macOS arm64 checks at ${GITHUB_SHA:0:7}"
+            echo
+            echo '```'
+            sed -n '1,6p' "$logs/runner.log" 2>/dev/null
+            echo '```'
+            echo
+            echo "| Check | Result | Last line of its log |"
+            echo "|---|---|---|"
+            while IFS='|' read -r name var log; do
+              result=${!var:-not run}
+              [ "$result" = failure ] && [ "$var" != R_GATEKEEPER ] && failed=1
+              echo "| $name | $result | $(last "$log") |"
+            done <<'EOF'
+          brew install llama.cpp|R_LLAMA|llama.log
+          bun install --frozen-lockfile|R_INSTALL|install.log
+          bun cli.ts demo|R_DEMO|demo.log
+          GGUF_TRAINER_REQUIRE_GPU=1 bun run test|R_TEST|test.log
+          app: bun install --frozen-lockfile|R_APP_INSTALL|app-install.log
+          app: bun run selftest dev|R_SELFTEST_DEV|selftest-dev.log
+          app: bunx electrobun build --env=stable|R_BUILD|build.log
+          app: bun scripts/check-bundle.ts|R_CHECK_BUNDLE|check-bundle.log
+          the disk image holds the built app|R_DMG|dmg.log
+          app: bun run selftest packaged|R_SELFTEST_PACKAGED|selftest-packaged.log
+          Gatekeeper (reported, not asserted)|R_GATEKEEPER|gatekeeper.log
+          EOF
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
