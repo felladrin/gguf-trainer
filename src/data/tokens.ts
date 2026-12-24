@@ -248,6 +248,28 @@ export async function diskTokenSource(
 }
 
 /**
+ * Why a chat corpus's mask cannot go with its token file, or null when it can.
+ * `chat-corpus` writes one mask entry per token, at the token file's width.
+ * `preview` and `finetune` both ask, before either opens the mask: a size that is
+ * not a whole number of entries would otherwise come back from diskTokenSource
+ * naming no file, or as a fractional length.
+ */
+export function maskMismatch(
+  mask: { path: string; bytes: number },
+  corpus: { path: string; tokens: number },
+  bytesPerToken: 2 | 4,
+): string | null {
+  const problem = mask.bytes % bytesPerToken !== 0
+    ? `${mask.path} is ${mask.bytes} bytes, not a whole number of ${bytesPerToken}-byte tokens`
+    : mask.bytes / bytesPerToken !== corpus.tokens
+    ? `mask ${mask.path} has ${mask.bytes / bytesPerToken} tokens, corpus has ${corpus.tokens}`
+    : null;
+  return problem &&
+    `${problem}; ${mask.path} and ${corpus.path} must come from one chat-corpus run, so ` +
+      `rebuild both together`;
+}
+
+/**
  * Tokenizer identity for a token file, written beside it as `<path>.id`.
  *
  * assertCorpusFitsVocab closes the case where a stale file holds ids the new
