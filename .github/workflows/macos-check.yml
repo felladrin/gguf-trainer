@@ -24,6 +24,12 @@ defaults:
   run:
     shell: bash
 
+# The commit to build and check. Empty: this branch's own commit. Set to a
+# release candidate's commit, the build is that exact tree (the workflow file
+# itself is read from this branch).
+env:
+  BUILD_REF: ""
+
 jobs:
   macos:
     runs-on: macos-15
@@ -34,6 +40,7 @@ jobs:
       # Pinned to the commits the repository's own workflows resolve these tags to.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.BUILD_REF || github.sha }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -46,7 +53,8 @@ jobs:
           [ -n "$version" ]
           echo "ASSET=GGUF-Trainer-v$version-macos-arm64" >> "$GITHUB_ENV"
           {
-            echo "commit: $(git rev-parse HEAD)"
+            echo "commit: $(git rev-parse HEAD) (tree $(git rev-parse 'HEAD^{tree}'))"
+            echo "workflow from: $GITHUB_SHA"
             echo "uname -m: $(uname -m)"
             sw_vers
             echo "chip: $(sysctl -n machdep.cpu.brand_string)"
