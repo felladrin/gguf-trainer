@@ -14,8 +14,8 @@ Phase A run (94.7M gemma3 base, hidden 640 × 12 layers, vocab 32768).
 | ---------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------- |
 | Warm-resume weights from a checkpoint                | `--resume=PATH.gguf` → `loadWeightsFromGGUF`, guarded by `configMatches`                     | ~314-320      |
 | Warm-resume optimizer (Muon momentum + Adam moments) | `<resume>.optstate` sidecar → `opt.importState`; absent ⇒ cold-start                         | ~351-359      |
-| Continue the step counter + LR schedule              | `--startStep=N` offsets into the WSD schedule                                                | ~246, 368     |
-| Train on a different corpus                          | positional `.tokens` arg + its sibling `<prefix>.tokenizer.json`                             | ~274-277      |
+| Continue the step counter + LR schedule              | `--start-step=N` offsets into the WSD schedule                                               | ~246, 368     |
+| Train on a different corpus                          | `--data <prefix>.tokens` + its sibling `<prefix>.tokenizer.json`                             | ~274-277      |
 | Mix a second stream during decay                     | `--inject`, `--inject-fraction`, `--inject-from-step` (MiniCPM / Xmodel-2 decay-phase trick) | ~1099-1111    |
 
 So "load the finished checkpoint, keep training on new tokens" is a launch command, not a code
@@ -28,7 +28,7 @@ change.
    `configMatches` guard (`vocabSize` among the checked keys) aborts a resume whose architecture
    doesn't match the checkpoint.
 2. **`tokenize` requires the frozen tokenizer explicitly**: pass `--tokenizer data/blend.tokenizer.json` (or place a `.tokenizer.json` at the output prefix). It no longer trains a fresh vocab.
-3. **The WSD schedule is anchored to `steps`; `--startStep` only offsets into it.** There is no
+3. **The WSD schedule is anchored to `steps`; `--start-step` only offsets into it.** There is no
    first-class "new LR cycle on new data" mode: you drive it via `steps` / `startStep` (see below).
 4. **No in-loop validation.** `eval_val.ts` / `eval_mc.ts` exist but are not wired into the training
    loop, so overfitting from heavy epoch repetition is not caught automatically. Watch it by hand on
