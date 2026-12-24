@@ -533,8 +533,12 @@ it drives its own window through the guides (Check my setup, a tiny model from s
 dry-run checks and a shape that cannot run, the model page and Chat, Cancel and Resume, the run
 page's section bar and a failed guide step, the Models page, a project's notes, a preset), clicking
 what a person clicks, in a temporary workspace, then quits and prints each step's result. It needs
-a GPU and a display. `packaged` runs the app in `build/stable-*`, or the app at the path passed
-after it.
+a GPU and a display. After a pass it removes its two temporary folders (the script's
+`gguf-trainer-selftest-run-*`, with the results, and the app's `gguf-trainer-selftest-*`, with its
+data and the workspace that holds every model it trained). After a failure, or a run it ends at its
+time limit, it keeps both and names them on its last lines (the app's only once the app has started
+the self-test, because its `start` entry carries that path). `packaged` runs the app in
+`build/stable-*`, or the app at the path passed after it.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
