@@ -5,6 +5,8 @@
 // and end that copy if it stays, but not a `tail` that only names its folder.
 // `selftest dev` on Linux gives the app a home inside its run folder, where the
 // window keeps its WebKit data, and leaves Electrobun's toolchain where it is.
+// An app whose window never opens is ended at the start limit, with SIGKILL
+// when it ignores SIGTERM, in either mode.
 //
 // The Windows CI build failed this check with "more than one .tar.zst": a
 // Windows build holds its installer, GGUF Trainer-Setup.tar.zst, at the top
@@ -217,7 +219,8 @@ try {
       const err = await errText;
       const results = out.match(/^results: (.*)$/m)?.[1];
       const left = results ? processesIn(path.dirname(results)) : [];
-      for (const pid of left) process.kill(pid, "SIGTERM");
+      // SIGKILL: what is left may ignore SIGTERM, as a hung app does.
+      for (const pid of left) process.kill(pid, "SIGKILL");
       const tailEnded = await Promise.race([
         tail?.exited.then(() => true) ?? true,
         Bun.sleep(500).then(() => false),
@@ -274,8 +277,22 @@ try {
     check(
       "an app whose window never opens is ended at the start limit, and the run says why",
       never.code === 1 && never.err.includes("window never opened within 3 s (DISPLAY is :42)") &&
-        never.ms < 30_000 && never.left.length === 0 && !never.tailEnded,
+        never.ms < 30_000 && never.left.length === 0 && !never.tailEnded &&
+        !never.err.includes("SIGKILL"),
       `exit ${never.code} after ${never.ms} ms, left [${never.left}]: ${never.err.trim()}`,
+    );
+
+    // A hung app ignores SIGTERM (Electrobun handles it on the thread that
+    // hangs): 10 s later it gets SIGKILL.
+    const deaf = await fakeRun("trap '' TERM\nwhile :; do sleep 1; done", {
+      start: false,
+      env: { GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" },
+    });
+    check(
+      "an app that ignores SIGTERM gets SIGKILL 10 s later, and nothing is left",
+      deaf.code === 1 && deaf.err.includes("window never opened") &&
+        deaf.err.includes("sending SIGKILL") && deaf.left.length === 0 && deaf.ms < 30_000,
+      `exit ${deaf.code} after ${deaf.ms} ms, left [${deaf.left}]: ${deaf.err.trim()}`,
     );
 
     // The limit is for the start only: a run that started keeps going past it.
@@ -291,21 +308,36 @@ try {
     );
   }
 
-  console.log("\n=== selftest dev, with a home in its run folder ===\n");
+  console.log("\n=== selftest dev, with a fake app ===\n");
   if (process.platform !== "linux") {
     console.log("  skipped: the run gets a home of its own on Linux only");
   } else {
-    // A copy of the script beside a fake app whose `bun run dev` reports the
-    // folders it was given: the script finds the app from its own folder.
-    const app = path.join(tmp, String(seq++), "app");
-    for (const f of ["scripts/selftest.ts", "scripts/check-bundle.ts", "src/shared/failures.ts"]) {
-      fs.mkdirSync(path.dirname(path.join(app, f)), { recursive: true });
-      fs.copyFileSync(path.join(import.meta.dir, "../app", f), path.join(app, f));
+    /** Run a copy of the script beside a fake app whose `bun run dev` runs
+     * `devScript`: the script finds the app from its own folder. */
+    function devRun(devScript: string, env: Record<string, string | undefined>) {
+      const app = path.join(tmp, String(seq++), "app");
+      for (
+        const f of ["scripts/selftest.ts", "scripts/check-bundle.ts", "src/shared/failures.ts"]
+      ) {
+        fs.mkdirSync(path.dirname(path.join(app, f)), { recursive: true });
+        fs.copyFileSync(path.join(import.meta.dir, "../app", f), path.join(app, f));
+      }
+      fs.writeFileSync(
+        path.join(app, "package.json"),
+        JSON.stringify({ scripts: { dev: "sh dev.sh" } }),
+      );
+      fs.writeFileSync(path.join(app, "dev.sh"), devScript);
+      const t0 = Date.now();
+      const run = Bun.spawnSync([process.execPath, path.join(app, "scripts/selftest.ts"), "dev"], {
+        env: { ...env, TMPDIR: tmp },
+        timeout: 90_000,
+      });
+      const out = run.stdout.toString();
+      const runDir = path.dirname(out.match(/^results: (.*)$/m)?.[1] ?? "");
+      return { code: run.exitCode, out, err: run.stderr.toString(), runDir, ms: Date.now() - t0 };
     }
-    fs.writeFileSync(
-      path.join(app, "package.json"),
-      JSON.stringify({ scripts: { dev: "sh dev.sh" } }),
-    );
+
+    // The fake app reports the folders it was given.
     const vars = [
       "HOME",
       "XDG_DATA_HOME",
@@ -314,28 +346,48 @@ try {
       "XDG_STATE_HOME",
       "HUTCH_HOME",
     ];
-    fs.writeFileSync(
-      path.join(app, "dev.sh"),
+    // With no HUTCH_HOME or DASH_HOME of its own, the toolchain is the one in ~/.hutch.
+    const { HUTCH_HOME: _hutch, DASH_HOME: _dash, ...outer } = Bun.env;
+    const homes = devRun(
       `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
         `echo "{\\"start\\":{${vars.map((v) => `\\"${v}\\":\\"$${v}\\"`).join(",")}}}" >> "$r"\n` +
         `echo '{"step":{"id":"a","name":"dev","pass":true,"evidence":"-"}}' >> "$r"\n` +
         `echo '{"done":true}' >> "$r"\n`,
+      outer,
     );
-    // With no HUTCH_HOME or DASH_HOME of its own, the toolchain is the one in ~/.hutch.
-    const { HUTCH_HOME: _hutch, DASH_HOME: _dash, ...outer } = Bun.env;
-    const run = Bun.spawnSync([process.execPath, path.join(app, "scripts/selftest.ts"), "dev"], {
-      env: { ...outer, TMPDIR: tmp },
-      timeout: 90_000,
-    });
-    const out = run.stdout.toString();
-    const runDir = path.dirname(out.match(/^results: (.*)$/m)?.[1] ?? "");
-    const start = JSON.parse(out.match(/^started: (.*)$/m)?.[1] ?? "{}");
+    const start = JSON.parse(homes.out.match(/^started: (.*)$/m)?.[1] ?? "{}");
     check(
       "HOME and the XDG folders are inside the run folder, and the toolchain stays in ~/.hutch",
-      run.exitCode === 0 &&
-        vars.slice(0, -1).every((v) => `${start[v]}`.startsWith(`${runDir}/`)) &&
+      homes.code === 0 &&
+        vars.slice(0, -1).every((v) => `${start[v]}`.startsWith(`${homes.runDir}/`)) &&
         start.HUTCH_HOME === path.join(os.homedir(), ".hutch"),
-      `exit ${run.exitCode}: ${JSON.stringify(start)}`,
+      `exit ${homes.code}: ${JSON.stringify(start)}`,
+    );
+
+    // A dev app that hangs before its window, as Electrobun's does on a display
+    // that never answers: it ignores SIGTERM and stays in the process group of
+    // `bun run dev`, while what started it (here the dev.sh shell) ends on
+    // SIGTERM, and `bun run dev` with it.
+    const hung = devRun(
+      `sh -c 'echo $$ > "$(dirname "$GGUF_TRAINER_APP_SELFTEST")/app.pid"; ` +
+        `trap "" TERM; while :; do sleep 1; done' &\nwait\n`,
+      { ...outer, GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" },
+    );
+    const pid = Number(fs.readFileSync(path.join(hung.runDir, "app.pid"), "utf8"));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+      alive = false;
+    }
+    if (alive) process.kill(pid, "SIGKILL");
+    check(
+      "a hung dev app that ignores SIGTERM is ended with SIGKILL",
+      hung.code === 1 && hung.err.includes("window never opened within 2 s") &&
+        hung.err.includes("sending SIGKILL") && !alive && hung.ms < 30_000,
+      `exit ${hung.code} after ${hung.ms} ms, app ${alive ? "still running" : "ended"}: ` +
+        hung.err.trim().replaceAll("\n", " | "),
     );
   }
 } finally {

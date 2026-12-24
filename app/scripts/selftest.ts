@@ -102,15 +102,36 @@ const launcherRuns = () => proc.exitCode === null && proc.signalCode === null;
 // process group: it is found by the folder its executables run from. The
 // launcher counts too, because until its exec it still runs this script's Bun.
 const running = () => launcherRuns() || (installs && processesIn(scratch).length > 0);
-function end() {
-  if (launcherRuns()) process.kill(-proc.pid, "SIGTERM");
-  if (!installs) return;
-  for (const pid of processesIn(scratch)) {
+/** Whether anything is left in the app's process group, its leader gone or not. */
+function groupRuns(): boolean {
+  try {
+    process.kill(-proc.pid, 0);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw e;
+  }
+}
+/** `signal` to the app's process group, and to what runs from the run folder. */
+function signalApp(signal: "SIGTERM" | "SIGKILL") {
+  for (const pid of [-proc.pid, ...(installs ? processesIn(scratch) : [])]) {
     try {
-      process.kill(pid, "SIGTERM");
+      process.kill(pid, signal);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
     }
+  }
+}
+// Electrobun's main process handles SIGTERM on the app's own threads, so an app
+// that hangs there (a window that never opened) outlives it: SIGKILL follows.
+async function end() {
+  signalApp("SIGTERM");
+  const left = () => groupRuns() || running();
+  const by = Date.now() + 10_000;
+  while (left() && Date.now() < by) await Bun.sleep(200);
+  if (left()) {
+    console.error("the app still ran 10 s after SIGTERM: sending SIGKILL");
+    signalApp("SIGKILL");
   }
 }
 
@@ -141,12 +162,12 @@ for (;;) {
     console.error(
       `the app's window never opened within ${startLimit / 1000} s${display}: ending it`,
     );
-    end();
+    await end();
     break;
   }
   if (Date.now() > deadline) {
     console.error("the app never finished the self-test: ending it");
-    end();
+    await end();
     break;
   }
   await Bun.sleep(500);
@@ -158,7 +179,7 @@ const quitBy = Date.now() + 60_000;
 while (running() && Date.now() < quitBy) await Bun.sleep(500);
 if (running()) {
   console.log("the app did not exit within a minute of finishing: ending it");
-  end();
+  await end();
 }
 
 const entries = read();
