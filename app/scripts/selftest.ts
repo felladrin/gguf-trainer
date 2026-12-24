@@ -18,7 +18,7 @@
 // starts the installed copy in a session of its own and exits, so the app is
 // whatever runs from that folder.
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import {
@@ -28,12 +28,22 @@ import {
   runFolders,
   scratchHome,
   stableBuild,
+  tryRemove,
 } from "./check-bundle.ts";
 
 const appDir = resolve(dirname(Bun.main), "..");
 const [mode, appArg] = Bun.argv.slice(2);
 if (mode !== "dev" && mode !== "packaged") {
   console.error("usage: bun scripts/selftest.ts dev | packaged [path/to/GGUF Trainer.app]");
+  process.exit(1);
+}
+/** How long the app's window gets to open, in ms (see the wait loop below). */
+const startLimit = Number(Bun.env.GGUF_TRAINER_APP_SELFTEST_START_MS ?? 5 * 60_000);
+if (!Number.isInteger(startLimit) || startLimit <= 0) {
+  console.error(
+    `GGUF_TRAINER_APP_SELFTEST_START_MS must be a whole number of ms above 0, ` +
+      `not "${Bun.env.GGUF_TRAINER_APP_SELFTEST_START_MS}"`,
+  );
   process.exit(1);
 }
 
@@ -102,20 +112,53 @@ const launcherRuns = () => proc.exitCode === null && proc.signalCode === null;
 // process group: it is found by the folder its executables run from. The
 // launcher counts too, because until its exec it still runs this script's Bun.
 const running = () => launcherRuns() || (installs && processesIn(scratch).length > 0);
-function end() {
-  if (launcherRuns()) process.kill(-proc.pid, "SIGTERM");
-  if (!installs) return;
-  for (const pid of processesIn(scratch)) {
+// The group's number stays the app's only while the group has a process in it:
+// once it is seen empty, Linux may give the number to another group, so the
+// group is never checked or signalled again.
+let groupGone = false;
+/** Whether anything is left in the app's process group, its leader gone or not. */
+function groupRuns(): boolean {
+  if (groupGone) return false;
+  try {
+    process.kill(-proc.pid, 0);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+    groupGone = true;
+    return false;
+  }
+}
+/** `signal` to the app's process group, and to what runs from the run folder. */
+function signalApp(signal: "SIGTERM" | "SIGKILL") {
+  const group = groupRuns() ? [-proc.pid] : [];
+  for (const pid of [...group, ...(installs ? processesIn(scratch) : [])]) {
     try {
-      process.kill(pid, "SIGTERM");
+      process.kill(pid, signal);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
     }
   }
 }
+// Electrobun's main process handles SIGTERM on the app's own threads, so an app
+// that hangs there (a window that never opened) outlives it: SIGKILL follows.
+async function end() {
+  signalApp("SIGTERM");
+  const left = () => groupRuns() || running();
+  const by = Date.now() + 10_000;
+  while (left() && Date.now() < by) await Bun.sleep(200);
+  if (left()) {
+    console.error("the app still ran 10 s after SIGTERM: sending SIGKILL");
+    signalApp("SIGKILL");
+  }
+}
 
-// The app has its own 30-minute limit; this one is the backstop for an app that
-// never started the self-test at all.
+// The app writes its start entry once its window has loaded. The window gets 5
+// minutes (GGUF_TRAINER_APP_SELFTEST_START_MS overrides it, in ms): a dev run
+// builds the app first, and the first one on a machine also downloads
+// Electrobun's toolchain. A window that never opens ends there: the app's own
+// 30-minute limit is a timer set after the window, in a process whose event loop
+// may have stopped. 35 minutes is the backstop for a run that started.
+const startBy = Date.now() + startLimit;
 const deadline = Date.now() + 35 * 60_000;
 let printed = 0;
 for (;;) {
@@ -129,9 +172,19 @@ for (;;) {
   printed = entries.length;
   if (entries.some((e) => e.done !== undefined)) break;
   if (!running()) break;
+  if (!entries.some((e) => e.start) && Date.now() > startBy) {
+    const display = process.platform === "linux"
+      ? ` (DISPLAY ${env.DISPLAY ? `is ${env.DISPLAY}` : "is not set"})`
+      : "";
+    console.error(
+      `the app's window never opened within ${startLimit / 1000} s${display}: ending it`,
+    );
+    await end();
+    break;
+  }
   if (Date.now() > deadline) {
     console.error("the app never finished the self-test: ending it");
-    end();
+    await end();
     break;
   }
   await Bun.sleep(500);
@@ -143,7 +196,7 @@ const quitBy = Date.now() + 60_000;
 while (running() && Date.now() < quitBy) await Bun.sleep(500);
 if (running()) {
   console.log("the app did not exit within a minute of finishing: ending it");
-  end();
+  await end();
 }
 // What end() stopped gets a moment to exit before its folder is removed.
 const goneBy = Date.now() + 10_000;
@@ -161,12 +214,14 @@ console.log(
 );
 // A pass leaves nothing behind: the app's workspace holds every model the
 // self-test trained, hundreds of MB. Otherwise both folders stay, because the
-// runs and logs in them explain the failure.
+// runs and logs in them explain the failure. A folder that cannot be removed
+// is kept and named with the error, and the pass stands.
 const folders = runFolders(scratch, entries.find((e) => e.start)?.start, tmpdir());
 if (passed && !running()) {
-  for (const f of folders) rmSync(f, { recursive: true, force: true });
-  console.log(`removed: ${folders.join(" ")}`);
+  const removed = folders.filter(tryRemove);
+  if (removed.length > 0) console.log(`removed: ${removed.join(" ")}`);
 } else {
-  for (const f of folders) console.log(`kept: ${f}`);
+  const why = passed ? " (the app still runs)" : "";
+  for (const f of folders) console.log(`kept: ${f}${why}`);
 }
 process.exit(passed ? 0 : 1);
