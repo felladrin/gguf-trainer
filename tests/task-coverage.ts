@@ -141,6 +141,27 @@ for (
   ok(re.test(workflow), `.github/workflows/test.yml has no step for ${what} (${re})`);
 }
 
+// The root check covers only the app files that need no Electrobun types; the
+// app's own check covers the rest. Its types come from the devkit Hutch projects
+// into app/.hutch, so on a clone that never built the app, tsc alone fails on the
+// missing tsconfig it extends (74 errors, #248).
+const appPkg = JSON.parse(fs.readFileSync(path.join(root, "app/package.json"), "utf8")) as {
+  scripts?: Record<string, unknown>;
+};
+const APP_CHECK = "electrobun prepare && tsc --noEmit -p .";
+ok(
+  appPkg.scripts?.check === APP_CHECK,
+  `app/package.json's \`check\` script is not \`${APP_CHECK}\`: without the prepare, it fails ` +
+    "on a fresh clone",
+);
+ok(
+  /working-directory: app\s+run:\s+bun run check\s*$[\s\S]*run:\s+bunx electrobun build/m.test(
+    workflow,
+  ),
+  ".github/workflows/test.yml does not run `bun run check` in app/ before the app build: after " +
+    "the build, the devkit is there already and the check cannot fail the way a fresh clone does",
+);
+
 console.log(
   `task-coverage: ${onDisk.length} test files, all run by \`bun run test\` with --no-install ✓`,
 );
