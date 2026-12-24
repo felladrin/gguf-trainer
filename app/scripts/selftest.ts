@@ -144,11 +144,17 @@ function signalApp(signal: "SIGTERM" | "SIGKILL") {
 async function end() {
   signalApp("SIGTERM");
   const left = () => groupRuns() || running();
-  const by = Date.now() + 10_000;
+  let by = Date.now() + 10_000;
   while (left() && Date.now() < by) await Bun.sleep(200);
   if (left()) {
     console.error("the app still ran 10 s after SIGTERM: sending SIGKILL");
     signalApp("SIGKILL");
+    // A killed process stays in its group as a zombie until its parent reaps it,
+    // and an orphan's parent is init or a subreaper, which may take a while: wait
+    // for that, so that nothing from the app is seen running once this exits.
+    by = Date.now() + 2_000;
+    while (left() && Date.now() < by) await Bun.sleep(50);
+    if (left()) console.error("the app still ran 2 s after SIGKILL");
   }
 }
 
