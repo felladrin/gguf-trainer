@@ -489,8 +489,12 @@ console.log("\n=== the failure table, matched against a failed run's log ===");
     "does not encode [...] atomically": [
       "base.tokenizer.json does not encode [<|im_start|>, <|im_end|>] atomically, which the ChatML template needs",
     ],
+    // maskMismatch's two forms (src/data/tokens.ts), as preview and finetune print them.
     "mask <path> has N tokens, corpus has M": [
-      "mask data/chat.mask has 1200 tokens, corpus has 1300",
+      "mask data/chat.mask has 1200 tokens, corpus has 1300; data/chat.mask and " +
+      "data/chat.tokens must come from one chat-corpus run, so rebuild both together",
+      "data/chat.mask is 2401 bytes, not a whole number of 2-byte tokens; data/chat.mask and " +
+      "data/chat.tokens must come from one chat-corpus run, so rebuild both together",
     ],
     "mask supervises nothing": [
       "mask supervises nothing: check the ChatML specials and the template",
