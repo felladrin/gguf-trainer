@@ -112,19 +112,26 @@ const launcherRuns = () => proc.exitCode === null && proc.signalCode === null;
 // process group: it is found by the folder its executables run from. The
 // launcher counts too, because until its exec it still runs this script's Bun.
 const running = () => launcherRuns() || (installs && processesIn(scratch).length > 0);
+// The group's number stays the app's only while the group has a process in it:
+// once it is seen empty, Linux may give the number to another group, so the
+// group is never checked or signalled again.
+let groupGone = false;
 /** Whether anything is left in the app's process group, its leader gone or not. */
 function groupRuns(): boolean {
+  if (groupGone) return false;
   try {
     process.kill(-proc.pid, 0);
     return true;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw e;
+    if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+    groupGone = true;
+    return false;
   }
 }
 /** `signal` to the app's process group, and to what runs from the run folder. */
 function signalApp(signal: "SIGTERM" | "SIGKILL") {
-  for (const pid of [-proc.pid, ...(installs ? processesIn(scratch) : [])]) {
+  const group = groupRuns() ? [-proc.pid] : [];
+  for (const pid of [...group, ...(installs ? processesIn(scratch) : [])]) {
     try {
       process.kill(pid, signal);
     } catch (e) {
