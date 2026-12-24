@@ -510,7 +510,7 @@ try {
     "an --inject file shorter than one window is refused before the GPU, the same way",
     injected.code === 1 &&
       injected.err.includes(
-        `--inject ${t16}: ${short16}; pass --seq-len 15 or less, or a larger corpus`,
+        `--inject ${t16}: ${short16}; pass --seq-len 15 or less, or a larger --inject file`,
       ) && !injected.out.includes("Device:"),
     `${injected.code}: ${injected.err.trim().split("\n").at(-1)}`,
   );
@@ -758,11 +758,11 @@ try {
     const dryInject = (file: string) => dry("--data", tokens, "--out", out, "--inject", file);
     const injectDry16 = dryInject(t16);
     check(
-      "--inject: fewer tokens than one window fail an inject check, in the data check's words",
+      "--inject: fewer tokens than one window fail an inject check, whose fix names the --inject file",
       injectDry16.code === 1 &&
         pf(injectDry16.out, "inject") ===
           `preflight inject: FAIL --inject ${t16}: ${short16}; ` +
-            "fix: pass --seq-len 15 or less, or a larger corpus",
+            "fix: pass --seq-len 15 or less, or a larger --inject file",
       `${injectDry16.code} ${pf(injectDry16.out, "inject")}`,
     );
     const injectDry17 = dryInject(t17);

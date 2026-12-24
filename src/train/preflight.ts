@@ -477,7 +477,7 @@ export async function preflight(p: PreflightInput): Promise<Check[]> {
     const { tokens, path } = p.inject;
     try {
       assertCorpusFitsVocab(tokens, cfg.vocabSize, path);
-      const short = windowShortfall(tokens.length, p.seqLen);
+      const short = windowShortfall(tokens.length, p.seqLen, "--inject file");
       add(
         short
           ? {

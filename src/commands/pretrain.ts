@@ -841,7 +841,7 @@ async function run(v: Values, mode: "pretrain" | "finetune") {
   // The dry run's data and inject checks, in the same words, before the GPU is requested.
   const short = windowShortfall(src.length, seqLen);
   if (short) die(`${srcPath}: ${short.detail}; ${short.fix}`);
-  const injectShort = injectSource && windowShortfall(injectSource.length, seqLen);
+  const injectShort = injectSource && windowShortfall(injectSource.length, seqLen, "--inject file");
   if (injectShort) die(`--inject ${injectPath}: ${injectShort.detail}; ${injectShort.fix}`);
   const gpu = await requireGPU("training");
   console.log("Device:");

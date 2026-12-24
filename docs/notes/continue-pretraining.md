@@ -10,13 +10,13 @@ Phase A run (94.7M gemma3 base, hidden 640 × 12 layers, vocab 32768).
 
 ## What the engine gives you
 
-| Capability                                           | Flag / mechanism                                                                  | `pretrain.ts` |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------- | ------------- |
-| Warm-resume weights from a checkpoint                | `--resume=PATH.gguf` → `loadWeightsFromGGUF`, guarded by `configMatches`          | ~314-320      |
-| Warm-resume optimizer (Muon momentum + Adam moments) | `<resume>.optstate` sidecar → `opt.importState`; absent ⇒ cold-start              | ~351-359      |
-| Continue the step counter + LR schedule              | `--startStep=N` offsets into the WSD schedule                                     | ~246, 368     |
-| Train on a different corpus                          | positional `.tokens` arg + its sibling `<prefix>.tokenizer.json`                  | ~274-277      |
-| Mix a second stream during decay                     | `--inject`, `--injectFrac`, `--injectFrom` (MiniCPM / Xmodel-2 decay-phase trick) | ~378-389      |
+| Capability                                           | Flag / mechanism                                                                             | `pretrain.ts` |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------- |
+| Warm-resume weights from a checkpoint                | `--resume=PATH.gguf` → `loadWeightsFromGGUF`, guarded by `configMatches`                     | ~314-320      |
+| Warm-resume optimizer (Muon momentum + Adam moments) | `<resume>.optstate` sidecar → `opt.importState`; absent ⇒ cold-start                         | ~351-359      |
+| Continue the step counter + LR schedule              | `--startStep=N` offsets into the WSD schedule                                                | ~246, 368     |
+| Train on a different corpus                          | positional `.tokens` arg + its sibling `<prefix>.tokenizer.json`                             | ~274-277      |
+| Mix a second stream during decay                     | `--inject`, `--inject-fraction`, `--inject-from-step` (MiniCPM / Xmodel-2 decay-phase trick) | ~1099-1111    |
 
 So "load the finished checkpoint, keep training on new tokens" is a launch command, not a code
 change.

@@ -675,9 +675,9 @@ against. A report from before that field matches no run, and the plan says to me
 exception is a corpus too small in bytes: a byte-level token holds at least one byte, so a part of
 b bytes tokenizes to at most b + 1 tokens, and a total under one training window (`--seq-len` + 1
 tokens: the inputs and their next-token targets) fails. A `.tokens` file under one window fails
-the data check too, and a `pretrain --inject` file under one window fails an `inject` check in the
-same words. The run counts the tokens and refuses each of them in the same words before it asks for
-the GPU. With
+the data check too, and a `pretrain --inject` file under one window fails an `inject` check, which
+names that file in its fix. The run counts the tokens and refuses each of them in the same words
+before it asks for the GPU. With
 `--json` the lines go to stderr and stdout gets one `{"type":"preflight","ok":...,"checks":[...]}`
 line, failing or not, each check as `{name, status, detail, fix?}`.
 
