@@ -287,13 +287,25 @@ try {
     }: ${last}`,
   );
 
-  // A mask of another length is refused as chat-corpus and finetune refuse it.
-  await writeTokenFile(join(dir, "sft.mask"), bits.slice(1), sftBpt);
+  // A mask of another size is refused in the words finetune uses (tests/preflight.ts).
+  const sftMask = join(dir, "sft.mask");
+  await writeTokenFile(sftMask, bits.slice(1), sftBpt);
   const short = await run(["preview", "--data", join(dir, "sft.tokens")]);
   ok(
     short.code === 1 &&
-      short.err.includes(`mask length ${bits.length - 1} != tokens ${bits.length}`),
+      short.err.includes(
+        `mask ${sftMask} has ${bits.length - 1} tokens, corpus has ${bits.length}`,
+      ),
     `a mask one token short must exit 1 naming both lengths: exit ${short.code} ${short.err}`,
+  );
+  await writeFile(sftMask, maskBytes.subarray(0, maskBytes.length - 1));
+  const odd = await run(["preview", "--data", join(dir, "sft.tokens")]);
+  ok(
+    odd.code === 1 &&
+      odd.err.includes(
+        `${sftMask} is ${maskBytes.length - 1} bytes, not a whole number of ${sftBpt}-byte tokens`,
+      ),
+    `a mask one byte short must exit 1 naming it and its size: exit ${odd.code} ${odd.err}`,
   );
 
   // 6. A .tokens file without its tokenizer, or with another one, is refused.
