@@ -569,8 +569,9 @@ the GPU shader caches, and the packaged app's install. `selftest dev` points `HU
 project files there). The packaged Linux launcher
 installs the app under `~/.local/share`, starts that copy in a session of its own and exits, so
 `selftest packaged` follows the processes that run from the temporary folder. The Windows build
-is built in CI, where its bundled engine runs, but has not been opened. macOS arm64 was verified
-with v3.1.0 on a GitHub-hosted `macos-15` runner (macOS 15.8.3, an Apple M1 virtual machine with
+is built in CI, where its bundled engine runs, but has not been opened. TODO (true only once the
+macos-check run at the release commit passes): macOS arm64 was verified with v3.1.0 on a
+GitHub-hosted `macos-15` runner (macOS 15.8.3, an Apple M1 virtual machine with
 a Metal adapter): `demo`, the suite with `GGUF_TRAINER_REQUIRE_GPU=1` (Homebrew's llama.cpp for the
 GRPO checks) and both self-test modes pass there. `electrobun build` signs only the launcher binary
 (the linker's ad-hoc signature, no sealed resources), which `codesign --verify` rejects and which
@@ -578,14 +579,19 @@ macOS calls damaged when it comes from a download. So the release's macOS app is
 the whole bundle, and its `.dmg` is made again from it, with the build's own volume name, file
 system and format:
 
-    codesign --force --deep --sign - "build/stable-macos-arm64/GGUF Trainer.app"
-    codesign --verify --deep --strict "build/stable-macos-arm64/GGUF Trainer.app"
-    mkdir dmg && ditto "build/stable-macos-arm64/GGUF Trainer.app" "dmg/GGUF Trainer.app"
-    ln -s /Applications dmg/Applications
-    hdiutil create -volname "GGUF Trainer" -srcfolder dmg -fs APFS -format ULFO \
+    app="build/stable-macos-arm64/GGUF Trainer.app"
+    codesign --force --deep --sign - "$app"
+    codesign --verify --deep --strict --verbose=2 "$app"
+    stage=$(mktemp -d)
+    ditto "$app" "$stage/GGUF Trainer.app"
+    ln -s /Applications "$stage/Applications"
+    hdiutil create -volname "GGUF Trainer" -srcfolder "$stage" -fs APFS -format ULFO -ov \
       GGUF-Trainer-v3.1.0-macos-arm64.dmg
 
-A download of that build opens with Open Anyway in System Settings > Privacy & Security.
+On the runner, `hdiutil create` failed once with `Resource busy` (one run in four); run it again
+when it does. A download of that build first says "Not Opened", and Apple's way past it is Open
+Anyway in System Settings > Privacy & Security
+([support.apple.com](https://support.apple.com/guide/mac-help/mh40616/15.0/mac/15.0)).
 When a job that ran at least a minute ends, whatever the outcome, the app shows a desktop notification
 (Electrobun's `Utils.showNotification`, which runs `notify-send` on Linux) with the command, the outcome
 and the file name of its `--out`. A failed job's notification adds the meaning of its row in "When
