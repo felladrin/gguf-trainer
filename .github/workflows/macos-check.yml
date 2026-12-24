@@ -28,6 +28,8 @@ jobs:
   macos:
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      APP_NAME: GGUF Trainer.app
     steps:
       # Pinned to the commits the repository's own workflows resolve these tags to.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,12 +42,16 @@ jobs:
       - name: The runner
         run: |
           mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/screens" "$RUNNER_TEMP/out"
+          version=$(sed -n 's/^ *version: "\(.*\)",$/\1/p' app/electrobun.config.ts)
+          [ -n "$version" ]
+          echo "ASSET=GGUF-Trainer-v$version-macos-arm64" >> "$GITHUB_ENV"
           {
             echo "commit: $(git rev-parse HEAD)"
             echo "uname -m: $(uname -m)"
             sw_vers
             echo "chip: $(sysctl -n machdep.cpu.brand_string)"
             echo "memory: $(sysctl -n hw.memsize) bytes"
+            echo "app version: $version"
             system_profiler SPDisplaysDataType
             echo "bun: $(bun --version) ($(bun -e 'console.log(process.platform, process.arch)'))"
             echo "spctl --status: $(spctl --status 2>&1)"
@@ -118,29 +124,63 @@ jobs:
         working-directory: app
         run: bun scripts/check-bundle.ts 2>&1 | tee "$RUNNER_TEMP/logs/check-bundle.log"
 
-      # The disk image is what a person downloads: it must hold the very app the
-      # packaged self-test runs. The build writes it beside the app, then moves
-      # it to artifacts/.
-      - name: The disk image holds the built app
+      # The build signs only its launcher binary, with the linker's ad-hoc
+      # signature ("Sealed Resources=none"), which `codesign --verify` rejects, and
+      # macOS calls a downloaded copy "damaged". An ad-hoc signature over the
+      # whole bundle passes it, and a download then gets Apple's usual "Not
+      # Opened" dialog, which Privacy & Security's Open Anyway gets past. Signed in
+      # place, so the packaged self-test runs this very app.
+      - name: Sign the app ad hoc over the whole bundle
+        id: resign
+        continue-on-error: true
+        working-directory: app/build/stable-macos-arm64
+        run: |
+          {
+            [ -d "$APP_NAME" ] || { echo "no $APP_NAME in build/stable-macos-arm64"; exit 1; }
+            echo "== as built"; codesign -dv "$APP_NAME" 2>&1 | grep -E "^(Identifier|Signature|Info.plist|Sealed Resources)"
+            echo "== codesign --force --deep --sign -"; codesign --force --deep --sign - "$APP_NAME"
+            echo "== signed"; codesign -dv --verbose=4 "$APP_NAME" 2>&1 | grep -E "^(Identifier|Format|CodeDirectory|Signature|Info.plist|TeamIdentifier|Sealed Resources)"
+            echo "== codesign --verify --deep --strict"; codesign --verify --deep --strict --verbose=2 "$APP_NAME"
+            echo "== spctl --assess"; spctl --assess --type execute -vv "$APP_NAME" 2>&1 || echo "spctl exit $? (an ad-hoc signature has no notarization)"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/resign.log"
+
+      # The download: a disk image of the signed app, with the volume name,
+      # file system, format and entries of the one the build made.
+      - name: The disk image of the signed app
         id: dmg
         continue-on-error: true
         working-directory: app
         run: |
           {
-            ls -1d build/stable-macos-arm64/*.app artifacts/*.dmg
-            if [ "$(ls -1d build/stable-macos-arm64/*.app | wc -l)" -ne 1 ] || [ "$(ls -1d artifacts/*.dmg | wc -l)" -ne 1 ]; then
-              echo "expected one .app in build/stable-macos-arm64 and one .dmg in artifacts"; exit 1
-            fi
-            app=$(ls -1d build/stable-macos-arm64/*.app); dmg=$(ls -1d artifacts/*.dmg)
-            shasum -a 256 "$dmg"
-            mnt="$RUNNER_TEMP/dmg-mount"
-            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
-            ls -la "$mnt"
+            orig=$(ls -1d artifacts/*.dmg)
+            [ "$(echo "$orig" | wc -l)" -eq 1 ] || { echo "expected one .dmg in artifacts: $orig"; exit 1; }
+            fmt=$(hdiutil imageinfo -plist "$orig" | plutil -extract Format raw -o - -)
+            m1="$RUNNER_TEMP/dmg-built"
+            hdiutil attach -nobrowse -readonly -mountpoint "$m1" "$orig" >/dev/null
+            vol=$(diskutil info -plist "$m1" | plutil -extract VolumeName raw -o - -)
+            fs=$(diskutil info -plist "$m1" | plutil -extract FilesystemType raw -o - - | tr '[:lower:]' '[:upper:]')
+            echo "== the build's disk image: $orig, format $fmt, file system $fs, volume \"$vol\""
+            ls -lA "$m1"
+            stage="$RUNNER_TEMP/dmg-stage"
+            mkdir -p "$stage"
+            ditto "build/stable-macos-arm64/$APP_NAME" "$stage/$APP_NAME"
+            ln -s /Applications "$stage/Applications"
+            diff <(ls -A "$m1") <(ls -A "$stage") || { echo "the staged entries differ from the build's disk image"; exit 1; }
+            hdiutil detach "$m1" >/dev/null
+            out="$RUNNER_TEMP/out/$ASSET.dmg"
+            echo "== hdiutil create -volname \"$vol\" -srcfolder <stage> -fs $fs -format $fmt -ov $ASSET.dmg"
+            hdiutil create -volname "$vol" -srcfolder "$stage" -fs "$fs" -format "$fmt" -ov "$out"
+            m2="$RUNNER_TEMP/dmg-signed"
+            hdiutil attach -nobrowse -readonly -mountpoint "$m2" "$out" >/dev/null
+            echo "== the new disk image: format $(hdiutil imageinfo -plist "$out" | plutil -extract Format raw -o - -), volume \"$(diskutil info -plist "$m2" | plutil -extract VolumeName raw -o - -)\""
+            ls -lA "$m2"
             status=0
-            diff -rq "$mnt/$(basename "$app")" "$app" || status=$?
-            hdiutil detach "$mnt"
-            if [ "$status" -ne 0 ]; then echo "the disk image's app differs from the build folder's"; exit "$status"; fi
-            echo "the disk image holds the same $(basename "$app") as the build folder"
+            diff -rq "$m2/$APP_NAME" "build/stable-macos-arm64/$APP_NAME" || status=$?
+            codesign --verify --deep --strict --verbose=2 "$m2/$APP_NAME" || status=$?
+            hdiutil detach "$m2" >/dev/null
+            [ "$status" -eq 0 ] || { echo "the disk image's app differs from the signed app, or its signature does not verify"; exit "$status"; }
+            shasum -a 256 "$out"
+            echo "the disk image holds the signed $APP_NAME, and its signature verifies"
           } 2>&1 | tee "$RUNNER_TEMP/logs/dmg.log"
 
       - name: bun run selftest packaged
@@ -154,91 +194,100 @@ jobs:
           trap 'kill $shooter 2>/dev/null || true' EXIT
           bun run selftest packaged 2>&1 | tee "$RUNNER_TEMP/logs/selftest-packaged.log"
 
-      # What a Mac makes of the signature, and of a downloaded copy: the browser
-      # marks a download with com.apple.quarantine, and Gatekeeper judges the app
-      # by it on the first open. Reported, not asserted.
-      # Run 1 hung in `open` on the quarantined copy, so every command here has a
-      # time limit, and `open` runs in the background while a screenshot records
-      # what it shows. The re-signed copy is not the shipped build: it shows what
-      # an ad-hoc signature over the whole bundle would change.
-      - name: Gatekeeper and the signature
+      # The first open of a download: the browser marks the .dmg with
+      # com.apple.quarantine, and the app dragged out of it carries the mark.
+      # `open` waits while Gatekeeper's dialog shows (it hung run 1), so it runs
+      # in the background, every command has a time limit, and screenshots
+      # record each screen. System Events clicks Open Anyway if this runner lets
+      # the shell drive the UI. Reported, not asserted.
+      - name: The first open of the downloaded app
         id: gatekeeper
         continue-on-error: true
         timeout-minutes: 10
-        working-directory: app
         run: |
           {
             limit() { perl -e '$t = shift; alarm $t; exec @ARGV or die "exec: $!\n"' "$@"; }
-            app="$PWD/$(ls -1d build/stable-macos-arm64/*.app)"
-            echo "== codesign -dv"; limit 60 codesign -dv --verbose=4 "$app" 2>&1 || echo "exit $?"
-            echo "== codesign --verify"; limit 60 codesign --verify --deep --strict --verbose=2 "$app" 2>&1 || echo "exit $?"
-            echo "== spctl --status"; limit 30 spctl --status 2>&1 || echo "exit $?"
-            echo "== spctl, as built"; limit 60 spctl -a -t exec -vv "$app" 2>&1 || echo "exit $?"
-            echo "== syspolicy_check distribution"; limit 120 syspolicy_check distribution "$app" 2>&1 || echo "exit $?"
-
-            # A download: the browser marks the .dmg, and the volume it mounts
-            # marks what is copied out of it.
-            dl="$RUNNER_TEMP/download"; mkdir -p "$dl"
-            cp artifacts/*.dmg "$dl/GGUF-Trainer.dmg"
-            xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$dl/GGUF-Trainer.dmg"
-            limit 60 hdiutil attach -nobrowse -readonly -mountpoint "$dl/mnt" "$dl/GGUF-Trainer.dmg" >/dev/null || echo "hdiutil attach exit $?"
+            shot() { screencapture -x "$RUNNER_TEMP/screens/first-open-$1.png" 2>&1 || echo "screencapture exit $?"; }
+            dl="$RUNNER_TEMP/download"
+            mkdir -p "$dl/Applications"
+            cp "$RUNNER_TEMP/out/$ASSET.dmg" "$dl/"
+            xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$dl/$ASSET.dmg"
+            limit 60 hdiutil attach -nobrowse -readonly -mountpoint "$dl/mnt" "$dl/$ASSET.dmg" >/dev/null
             echo "== the mounted download"; mount | grep "$dl/mnt" || true
-            echo "== xattr of the app on the mounted download"; xattr -l "$dl/mnt/$(basename "$app")" || true
+            ditto "$dl/mnt/$APP_NAME" "$dl/Applications/$APP_NAME"
             limit 60 hdiutil detach "$dl/mnt" >/dev/null || true
-
-            # first_open NAME APP: what Gatekeeper says, and what opening it shows.
-            first_open() {
-              local name=$1 a=$2
+            a="$dl/Applications/$APP_NAME"
+            echo "== quarantine on the copied app: [$(xattr -p com.apple.quarantine "$a" 2>/dev/null)]"
+            if ! xattr -p com.apple.quarantine "$a" >/dev/null 2>&1; then
+              echo "ditto did not carry the mark; setting it as Finder does"
               xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$a"
-              echo "== spctl, $name"; limit 60 spctl -a -t exec -vv "$a" 2>&1 || echo "exit $?"
-              echo "== open, $name"
-              open "$a" >"$RUNNER_TEMP/logs/open-$name.log" 2>&1 &
-              local opener=$!
-              sleep 15
-              screencapture -x "$RUNNER_TEMP/screens/first-open-$name.png" 2>&1 || echo "screencapture exit $?"
-              if kill -0 "$opener" 2>/dev/null; then
-                echo "open was still waiting after 15 s"
-                kill "$opener" 2>/dev/null || true
-              else
-                wait "$opener" && echo "open exit 0" || echo "open exit $?"
-              fi
-              cat "$RUNNER_TEMP/logs/open-$name.log"
-              echo "== what runs from GGUF Trainer.app"; pgrep -fl "GGUF Trainer.app" || echo "nothing"
-              pkill -f "GGUF Trainer.app/Contents/MacOS" || true
-              killall CoreServicesUIAgent 2>/dev/null || true
-              sleep 2
-            }
+            fi
+            echo "== spctl --assess"; limit 60 spctl --assess --type execute -vv "$a" 2>&1 || echo "exit $?"
 
-            mkdir -p "$RUNNER_TEMP/as-built" "$RUNNER_TEMP/re-signed"
-            ditto "$app" "$RUNNER_TEMP/as-built/$(basename "$app")"
-            first_open as-built "$RUNNER_TEMP/as-built/$(basename "$app")"
+            echo "== open"
+            open "$a" >"$RUNNER_TEMP/logs/open.log" 2>&1 &
+            opener=$!
+            sleep 15
+            shot 1-dialog
+            if kill -0 "$opener" 2>/dev/null; then echo "open was still waiting after 15 s"; else wait "$opener" && echo "open exit 0" || echo "open exit $?"; fi
+            echo "== killall CoreServicesUIAgent"; killall CoreServicesUIAgent 2>&1 || echo "exit $?"
+            sleep 2
 
-            r="$RUNNER_TEMP/re-signed/$(basename "$app")"
-            ditto "$app" "$r"
-            echo "== codesign --force --deep --sign - (a copy, not the shipped build)"
-            limit 120 codesign --force --deep --sign - "$r" 2>&1 || echo "exit $?"
-            limit 60 codesign -dv "$r" 2>&1 | grep -E "^(Identifier|Signature|Sealed Resources)" || true
-            limit 60 codesign --verify --deep --strict --verbose=2 "$r" 2>&1 || echo "exit $?"
-            first_open re-signed "$r"
+            echo "== System Settings > Privacy & Security"
+            open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Security" 2>&1 || echo "open settings exit $?"
+            sleep 8
+            shot 2-settings
+            cat > "$RUNNER_TEMP/open-anyway.applescript" <<'APPLESCRIPT'
+          tell application "System Events"
+            tell process "System Settings"
+              set frontmost to true
+              set found to {}
+              set target to missing value
+              repeat with e in (entire contents of front window)
+                try
+                  set r to role of e
+                  if r is "AXStaticText" then
+                    set v to value of e
+                    if v contains "GGUF" then set end of found to v
+                  else if r is "AXButton" then
+                    if name of e is "Open Anyway" then set target to e
+                  end if
+                end try
+              end repeat
+              if target is missing value then return "texts: " & (found as text) & " | no Open Anyway button"
+              try
+                perform action "AXScrollToVisible" of target
+              end try
+              delay 1
+              click target
+              return "texts: " & (found as text) & " | clicked Open Anyway"
+            end tell
+          end tell
+          APPLESCRIPT
+            echo "== Open Anyway"; limit 120 osascript "$RUNNER_TEMP/open-anyway.applescript" 2>&1 || echo "osascript exit $?"
+            sleep 5
+            shot 3-after-open-anyway
+            sleep 15
+            shot 4-later
+            if kill -0 "$opener" 2>/dev/null; then echo "open still waiting"; kill "$opener" 2>/dev/null || true; else wait "$opener" && echo "open exit 0" || echo "open exit $?"; fi
+            cat "$RUNNER_TEMP/logs/open.log"
+            echo "== what runs from $APP_NAME"; pgrep -fl "$APP_NAME" || echo "nothing"
+            pkill -f "$APP_NAME/Contents/MacOS" || true
+            pkill -x "System Settings" || true
           } 2>&1 | tee "$RUNNER_TEMP/logs/gatekeeper.log"
 
-      - name: Name the downloads
+      - name: Zip the signed app
         id: package
-        if: ${{ always() && steps.build.outcome == 'success' }}
-        working-directory: app
+        if: ${{ always() && steps.dmg.outcome == 'success' }}
+        working-directory: app/build/stable-macos-arm64
         run: |
-          version=$(sed -n 's/^ *version: "\(.*\)",$/\1/p' electrobun.config.ts)
-          [ -n "$version" ]
-          base="GGUF-Trainer-v$version-macos-arm64"
-          cp "$(ls -1d artifacts/*.dmg)" "$RUNNER_TEMP/out/$base.dmg"
-          ditto -c -k --keepParent "$(ls -1d build/stable-macos-arm64/*.app)" "$RUNNER_TEMP/out/$base.app.zip"
+          ditto -c -k --keepParent "$APP_NAME" "$RUNNER_TEMP/out/$ASSET.app.zip"
           (cd "$RUNNER_TEMP/out" && shasum -a 256 ./* && ls -l) 2>&1 | tee "$RUNNER_TEMP/logs/package.log"
-          echo "base=$base" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && steps.package.outcome == 'success' }}
         with:
-          name: ${{ steps.package.outputs.base }}-${{ github.sha }}
+          name: ${{ env.ASSET }}-${{ github.sha }}
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
 
@@ -262,6 +311,7 @@ jobs:
           R_SELFTEST_DEV: ${{ steps.selftest_dev.outcome }}
           R_BUILD: ${{ steps.build.outcome }}
           R_CHECK_BUNDLE: ${{ steps.check_bundle.outcome }}
+          R_RESIGN: ${{ steps.resign.outcome }}
           R_DMG: ${{ steps.dmg.outcome }}
           R_SELFTEST_PACKAGED: ${{ steps.selftest_packaged.outcome }}
           R_GATEKEEPER: ${{ steps.gatekeeper.outcome }}
@@ -273,7 +323,7 @@ jobs:
             echo "## macOS arm64 checks at ${GITHUB_SHA:0:7}"
             echo
             echo '```'
-            sed -n '1,6p' "$logs/runner.log" 2>/dev/null
+            sed -n '1,7p' "$logs/runner.log" 2>/dev/null
             echo '```'
             echo
             echo "| Check | Result | Last line of its log |"
@@ -291,9 +341,10 @@ jobs:
           app: bun run selftest dev|R_SELFTEST_DEV|selftest-dev.log
           app: bunx electrobun build --env=stable|R_BUILD|build.log
           app: bun scripts/check-bundle.ts|R_CHECK_BUNDLE|check-bundle.log
-          the disk image holds the built app|R_DMG|dmg.log
+          codesign --force --deep --sign -, then --verify|R_RESIGN|resign.log
+          the disk image of the signed app|R_DMG|dmg.log
           app: bun run selftest packaged|R_SELFTEST_PACKAGED|selftest-packaged.log
-          Gatekeeper (reported, not asserted)|R_GATEKEEPER|gatekeeper.log
+          first open of the download (reported, not asserted)|R_GATEKEEPER|gatekeeper.log
           EOF
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"
