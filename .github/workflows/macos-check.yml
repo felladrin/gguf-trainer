@@ -230,30 +230,75 @@ jobs:
             sleep 15
             shot 1-dialog
             if kill -0 "$opener" 2>/dev/null; then echo "open was still waiting after 15 s"; else wait "$opener" && echo "open exit 0" || echo "open exit $?"; fi
-            echo "== killall CoreServicesUIAgent"; killall CoreServicesUIAgent 2>&1 || echo "exit $?"
-            sleep 2
+
+            # Apple's flow starts with Done on that dialog: Open Anyway shows in
+            # Privacy & Security after it. Run 3 left the dialog up and found no
+            # Open Anyway button there.
+            cat > "$RUNNER_TEMP/click-button.applescript" <<'APPLESCRIPT'
+          on run argv
+            set wanted to item 1 of argv
+            set seen to ""
+            tell application "System Events"
+              repeat with p in (every process)
+                try
+                  repeat with w in (every window of p)
+                    try
+                      set seen to seen & (name of p as text) & ": " & (name of w as text) & "; "
+                      if exists (button wanted of w) then
+                        set pname to name of p as text
+                        click button wanted of w
+                        return "clicked " & wanted & " in " & pname
+                      end if
+                    end try
+                  end repeat
+                end try
+              end repeat
+            end tell
+            return "no " & wanted & " button; windows: " & seen
+          end run
+          APPLESCRIPT
+            echo "== Done"; limit 120 osascript "$RUNNER_TEMP/click-button.applescript" Done 2>&1 || echo "osascript exit $?"
+            sleep 3
+            shot 2-after-done
+            if kill -0 "$opener" 2>/dev/null; then echo "open still waiting after Done"; else wait "$opener" && echo "open exit 0" || echo "open exit $?"; fi
+            cat "$RUNNER_TEMP/logs/open.log"
 
             echo "== System Settings > Privacy & Security"
             open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Security" 2>&1 || echo "open settings exit $?"
             sleep 8
-            shot 2-settings
+            shot 3-settings
             cat > "$RUNNER_TEMP/open-anyway.applescript" <<'APPLESCRIPT'
           tell application "System Events"
             tell process "System Settings"
               set frontmost to true
               set found to {}
               set target to missing value
-              repeat with e in (entire contents of front window)
-                try
-                  set r to role of e
-                  if r is "AXStaticText" then
-                    set v to value of e
-                    if v contains "GGUF" then set end of found to v
-                  else if r is "AXButton" then
-                    if name of e is "Open Anyway" then set target to e
-                  end if
-                end try
+              repeat 6 times
+                set found to {}
+                repeat with e in (entire contents of front window)
+                  try
+                    set r to role of e
+                    if r is "AXStaticText" then
+                      set v to value of e
+                      if v contains "GGUF" then set end of found to v
+                    else if r is "AXButton" then
+                      set n to ""
+                      try
+                        set n to name of e
+                      end try
+                      if n is missing value or n is "" then
+                        try
+                          set n to description of e
+                        end try
+                      end if
+                      if n is "Open Anyway" then set target to e
+                    end if
+                  end try
+                end repeat
+                if target is not missing value then exit repeat
+                delay 2
               end repeat
+              set AppleScript's text item delimiters to " / "
               if target is missing value then return "texts: " & (found as text) & " | no Open Anyway button"
               try
                 perform action "AXScrollToVisible" of target
@@ -264,11 +309,11 @@ jobs:
             end tell
           end tell
           APPLESCRIPT
-            echo "== Open Anyway"; limit 120 osascript "$RUNNER_TEMP/open-anyway.applescript" 2>&1 || echo "osascript exit $?"
-            sleep 5
-            shot 3-after-open-anyway
+            echo "== Open Anyway"; limit 180 osascript "$RUNNER_TEMP/open-anyway.applescript" 2>&1 || echo "osascript exit $?"
+            sleep 4
+            shot 4-after-open-anyway
             sleep 15
-            shot 4-later
+            shot 5-later
             if kill -0 "$opener" 2>/dev/null; then echo "open still waiting"; kill "$opener" 2>/dev/null || true; else wait "$opener" && echo "open exit 0" || echo "open exit $?"; fi
             cat "$RUNNER_TEMP/logs/open.log"
             echo "== what runs from $APP_NAME"; pgrep -fl "$APP_NAME" || echo "nothing"
