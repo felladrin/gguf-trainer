@@ -315,7 +315,7 @@ console.log("one dry run at a time");
     children.push(c);
     return Promise.resolve(c);
   };
-  const hung = await within(latestOnly(spawnFake, 50)(["a"]));
+  const hung = await within(latestOnly(spawnFake, 50).request()(["a"]));
   const said = parsePreflight(hung ?? { code: null, stdout: "", stderr: "" });
   check(
     "a dry run that never ends is stopped at the limit",
@@ -327,10 +327,10 @@ console.log("one dry run at a time");
     JSON.stringify(said),
   );
 
-  const run = latestOnly(spawnFake, 60_000);
-  const older = run(["b"]);
+  const dry = latestOnly(spawnFake, 60_000);
+  const older = dry.request()(["b"]);
   await Bun.sleep(1);
-  const newer = run(["c"]);
+  const newer = dry.request()(["c"]);
   await Bun.sleep(1);
   const [b, c] = children.slice(1);
   check("a newer dry run ends the older one", b.killed && !c.killed);
@@ -343,8 +343,8 @@ console.log("one dry run at a time");
   );
 
   // No await between them: the first is still starting when the second comes.
-  const starting = run(["d"]);
-  const next = run(["e"]);
+  const starting = dry.request()(["d"]);
+  const next = dry.request()(["e"]);
   await Bun.sleep(1);
   const [d, e] = children.slice(3);
   check("one still starting when a newer one comes is ended too", d.killed && !e.killed);
@@ -407,6 +407,65 @@ console.log("a report the CLI cannot use");
   calls.length = 0;
   await dryRun(argsWith, "/r/log.out", cli(true));
   check("a report it can use runs once", calls.length === 1);
+}
+
+console.log("a request's second run, once a newer request came (#244)");
+{
+  const children: { args: string[]; child: FakeDryRun }[] = [];
+  const spawnFake = (args: string[]) => {
+    const child = new FakeDryRun();
+    children.push({ args, child });
+    return Promise.resolve(child);
+  };
+  const json = (checks: object[], ok: boolean) =>
+    `${JSON.stringify({ type: "preflight", ok, checks })}\n`;
+  const argsWith = (r: string | null) => ["pretrain", ...(r ? ["--bench-report", r] : [])];
+  const dry = latestOnly(spawnFake, 60_000);
+  const x = dryRun(argsWith, "/r/log.out", dry.request());
+  await Bun.sleep(1);
+  // X's first run ends with the report's FAIL, so X's second run is due, and Y
+  // starts before it.
+  children[0].child.end(
+    1,
+    json([{ name: "bench-report", status: "FAIL", detail: "cannot use /r/log.out" }], false),
+  );
+  const y = dryRun(argsWith, "/r/log.out", dry.request());
+  await Bun.sleep(1);
+  const ys = children.filter((c) => c !== children[0] && c.args.includes("--bench-report"));
+  check(
+    "the older request starts no second run",
+    children.length === 2 && ys.length === 1,
+    JSON.stringify(children.map((c) => c.args)),
+  );
+  check("the newer request's dry run is not ended", ys.length === 1 && !ys[0].child.killed);
+  ys[0]?.child.end(0, json([{ name: "memory", status: "PASS", detail: "fits" }], true));
+  const answer = await y;
+  check(
+    "the newer request answers with its checks",
+    "checks" in answer && answer.checks.some((c) => c.name === "memory"),
+    JSON.stringify(answer),
+  );
+  for (const c of children) c.child.end(null);
+  await x;
+
+  // What before-quit calls: a dry run is a child process, which outlives the app.
+  const quit = latestOnly(spawnFake, 60_000);
+  const running = quit.request()(["f"]);
+  await Bun.sleep(1);
+  const f = children[children.length - 1].child;
+  quit.stop();
+  check("quitting ends the dry run in progress", f.killed);
+  // No await between them: the dry run is still starting when the app quits.
+  const starting = quit.request()(["g"]);
+  quit.stop();
+  await Bun.sleep(1);
+  const g = children[children.length - 1].child;
+  check("and one still starting", g !== f && g.killed);
+  const within = <T>(p: Promise<T>) => Promise.race([p, Bun.sleep(2000).then(() => null)]);
+  check(
+    "and both answer at once",
+    (await within(running))?.code === null && (await within(starting))?.code === null,
+  );
 }
 
 console.log("end to end: the real CLI with a machine report, no GPU adapter");
