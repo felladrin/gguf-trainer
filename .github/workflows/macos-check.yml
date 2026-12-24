@@ -375,8 +375,13 @@ jobs:
                 return "";
               }
             };
+            const labelsOf = (el) =>
+              ["AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXHelp"].map((n) => attr(el, n)).filter((l) => l);
             let target = null;
             let found = [];
+            let row = "";
+            // Run 6 found the "was blocked" text but no element labelled Open
+            // Anyway, so the button beside that text counts too.
             const walk = (el, depth) => {
               if (depth > 40 || target) return;
               let kids = [];
@@ -385,28 +390,37 @@ jobs:
               } catch (e) {
                 return;
               }
-              for (const k of kids) {
-                const labels = ["AXTitle", "AXDescription", "AXValue"].map((n) => attr(k, n)).filter((l) => l);
-                if (labels.some((l) => l.includes("GGUF"))) found.push(labels.join(" "));
-                if (attr(k, "AXRole") === "AXButton" && labels.includes("Open Anyway")) {
-                  target = k;
+              const infos = kids.map((k) => ({ k, role: attr(k, "AXRole"), labels: labelsOf(k) }));
+              for (const i of infos) {
+                if (i.labels.some((l) => l.includes("GGUF"))) found.push(i.labels.join(" "));
+                if (i.labels.includes("Open Anyway")) {
+                  target = i.k;
                   return;
                 }
-                walk(k, depth + 1);
               }
+              if (infos.some((i) => i.labels.some((l) => l.includes("was blocked")))) {
+                row = infos.map((i) => i.role + "[" + i.labels.join("|") + "]").join(", ");
+                const button = infos.find((i) => i.role === "AXButton");
+                if (button) {
+                  target = button.k;
+                  return;
+                }
+              }
+              for (const i of infos) walk(i.k, depth + 1);
             };
-            for (let i = 0; i < 3 && !target; i++) {
+            for (let n = 0; n < 3 && !target; n++) {
               found = [];
               walk(p.windows[0], 0);
               if (!target) delay(2);
             }
-            if (!target) return "texts: " + found.join(" / ") + " | no Open Anyway button";
+            const seen = "texts: " + found.join(" / ") + " | row: " + row;
+            if (!target) return seen + " | no Open Anyway button";
             try {
               target.actions.byName("AXScrollToVisible").perform();
             } catch (e) {}
             delay(1);
             target.actions.byName("AXPress").perform();
-            return "texts: " + found.join(" / ") + " | clicked Open Anyway";
+            return seen + " | pressed " + attr(target, "AXRole") + "[" + labelsOf(target).join("|") + "]";
           }
           JXA
             echo "== Open Anyway"
