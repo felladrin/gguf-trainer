@@ -47,7 +47,7 @@ bun cli.ts pretrain --data data/your.tokens --out out/continued.gguf \
   --hidden 640 --layers 12 --steps 5000 --seq-len 2048 --batch 8
 ```
 
-The sample is about 43K tokens, so 5000 steps go over it about 1900 times. Stop it whenever you like with Ctrl+C: it finishes the current step and writes a checkpoint first.
+The sample is about 43K tokens, so 5000 steps go over it about 1900 times. It's also too small for the held-out score (1% of it is shorter than one 2048-token window), so `pretrain` prints `Baseline: cannot score` and trains on. Stop it whenever you like with Ctrl+C: it finishes the current step and writes a checkpoint first.
 
 ## Desktop app
 
