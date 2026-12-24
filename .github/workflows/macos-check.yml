@@ -18,10 +18,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# An explicit bash runs with pipefail, so `check | tee log` fails when the check
+# does. The default shell (`bash -e`) took tee's exit code.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   macos:
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 120
     steps:
       # Pinned to the commits the repository's own workflows resolve these tags to.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,27 +119,28 @@ jobs:
         run: bun scripts/check-bundle.ts 2>&1 | tee "$RUNNER_TEMP/logs/check-bundle.log"
 
       # The disk image is what a person downloads: it must hold the very app the
-      # packaged self-test runs.
+      # packaged self-test runs. The build writes it beside the app, then moves
+      # it to artifacts/.
       - name: The disk image holds the built app
         id: dmg
         continue-on-error: true
-        working-directory: app/build/stable-macos-arm64
+        working-directory: app
         run: |
           {
-            ls -1d *.app *.dmg
-            if [ "$(ls -1d *.app | wc -l)" -ne 1 ] || [ "$(ls -1d *.dmg | wc -l)" -ne 1 ]; then
-              echo "expected one .app and one .dmg"; exit 1
+            ls -1d build/stable-macos-arm64/*.app artifacts/*.dmg
+            if [ "$(ls -1d build/stable-macos-arm64/*.app | wc -l)" -ne 1 ] || [ "$(ls -1d artifacts/*.dmg | wc -l)" -ne 1 ]; then
+              echo "expected one .app in build/stable-macos-arm64 and one .dmg in artifacts"; exit 1
             fi
-            app=$(ls -1d *.app); dmg=$(ls -1d *.dmg)
+            app=$(ls -1d build/stable-macos-arm64/*.app); dmg=$(ls -1d artifacts/*.dmg)
             shasum -a 256 "$dmg"
             mnt="$RUNNER_TEMP/dmg-mount"
             hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
             ls -la "$mnt"
             status=0
-            diff -rq "$mnt/$app" "$app" || status=$?
+            diff -rq "$mnt/$(basename "$app")" "$app" || status=$?
             hdiutil detach "$mnt"
-            [ "$status" -eq 0 ] && echo "the disk image holds the same $app as the build folder"
-            exit "$status"
+            if [ "$status" -ne 0 ]; then echo "the disk image's app differs from the build folder's"; exit "$status"; fi
+            echo "the disk image holds the same $(basename "$app") as the build folder"
           } 2>&1 | tee "$RUNNER_TEMP/logs/dmg.log"
 
       - name: bun run selftest packaged
@@ -150,41 +157,81 @@ jobs:
       # What a Mac makes of the signature, and of a downloaded copy: the browser
       # marks a download with com.apple.quarantine, and Gatekeeper judges the app
       # by it on the first open. Reported, not asserted.
+      # Run 1 hung in `open` on the quarantined copy, so every command here has a
+      # time limit, and `open` runs in the background while a screenshot records
+      # what it shows. The re-signed copy is not the shipped build: it shows what
+      # an ad-hoc signature over the whole bundle would change.
       - name: Gatekeeper and the signature
         id: gatekeeper
         continue-on-error: true
-        working-directory: app/build/stable-macos-arm64
+        timeout-minutes: 10
+        working-directory: app
         run: |
           {
-            app="$PWD/$(ls -1d *.app)"
-            echo "== codesign -dv"; codesign -dv --verbose=4 "$app" 2>&1 || echo "exit $?"
-            echo "== codesign --verify"; codesign --verify --deep --strict --verbose=2 "$app" 2>&1 || echo "exit $?"
-            echo "== spctl --status"; spctl --status 2>&1 || echo "exit $?"
-            echo "== spctl, as built"; spctl -a -t exec -vv "$app" 2>&1 || echo "exit $?"
-            echo "== syspolicy_check distribution"; syspolicy_check distribution "$app" 2>&1 || echo "exit $?"
-            q="$RUNNER_TEMP/quarantined/$(basename "$app")"
-            mkdir -p "$(dirname "$q")"
-            ditto "$app" "$q"
-            xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$q"
-            echo "== xattr, the downloaded copy"; xattr -l "$q"
-            echo "== spctl, the downloaded copy"; spctl -a -t exec -vv "$q" 2>&1 || echo "exit $?"
-            echo "== open, the downloaded copy"; open "$q" 2>&1 || echo "exit $?"
-            sleep 12
-            screencapture -x "$RUNNER_TEMP/screens/gatekeeper-first-open.png" 2>&1 || echo "screencapture exit $?"
-            echo "== what runs from GGUF Trainer.app"; pgrep -fl "GGUF Trainer.app" || echo "nothing"
-            pkill -f "GGUF Trainer.app/Contents/MacOS" || true
+            limit() { perl -e '$t = shift; alarm $t; exec @ARGV or die "exec: $!\n"' "$@"; }
+            app="$PWD/$(ls -1d build/stable-macos-arm64/*.app)"
+            echo "== codesign -dv"; limit 60 codesign -dv --verbose=4 "$app" 2>&1 || echo "exit $?"
+            echo "== codesign --verify"; limit 60 codesign --verify --deep --strict --verbose=2 "$app" 2>&1 || echo "exit $?"
+            echo "== spctl --status"; limit 30 spctl --status 2>&1 || echo "exit $?"
+            echo "== spctl, as built"; limit 60 spctl -a -t exec -vv "$app" 2>&1 || echo "exit $?"
+            echo "== syspolicy_check distribution"; limit 120 syspolicy_check distribution "$app" 2>&1 || echo "exit $?"
+
+            # A download: the browser marks the .dmg, and the volume it mounts
+            # marks what is copied out of it.
+            dl="$RUNNER_TEMP/download"; mkdir -p "$dl"
+            cp artifacts/*.dmg "$dl/GGUF-Trainer.dmg"
+            xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$dl/GGUF-Trainer.dmg"
+            limit 60 hdiutil attach -nobrowse -readonly -mountpoint "$dl/mnt" "$dl/GGUF-Trainer.dmg" >/dev/null || echo "hdiutil attach exit $?"
+            echo "== the mounted download"; mount | grep "$dl/mnt" || true
+            echo "== xattr of the app on the mounted download"; xattr -l "$dl/mnt/$(basename "$app")" || true
+            limit 60 hdiutil detach "$dl/mnt" >/dev/null || true
+
+            # first_open NAME APP: what Gatekeeper says, and what opening it shows.
+            first_open() {
+              local name=$1 a=$2
+              xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$a"
+              echo "== spctl, $name"; limit 60 spctl -a -t exec -vv "$a" 2>&1 || echo "exit $?"
+              echo "== open, $name"
+              open "$a" >"$RUNNER_TEMP/logs/open-$name.log" 2>&1 &
+              local opener=$!
+              sleep 15
+              screencapture -x "$RUNNER_TEMP/screens/first-open-$name.png" 2>&1 || echo "screencapture exit $?"
+              if kill -0 "$opener" 2>/dev/null; then
+                echo "open was still waiting after 15 s"
+                kill "$opener" 2>/dev/null || true
+              else
+                wait "$opener" && echo "open exit 0" || echo "open exit $?"
+              fi
+              cat "$RUNNER_TEMP/logs/open-$name.log"
+              echo "== what runs from GGUF Trainer.app"; pgrep -fl "GGUF Trainer.app" || echo "nothing"
+              pkill -f "GGUF Trainer.app/Contents/MacOS" || true
+              killall CoreServicesUIAgent 2>/dev/null || true
+              sleep 2
+            }
+
+            mkdir -p "$RUNNER_TEMP/as-built" "$RUNNER_TEMP/re-signed"
+            ditto "$app" "$RUNNER_TEMP/as-built/$(basename "$app")"
+            first_open as-built "$RUNNER_TEMP/as-built/$(basename "$app")"
+
+            r="$RUNNER_TEMP/re-signed/$(basename "$app")"
+            ditto "$app" "$r"
+            echo "== codesign --force --deep --sign - (a copy, not the shipped build)"
+            limit 120 codesign --force --deep --sign - "$r" 2>&1 || echo "exit $?"
+            limit 60 codesign -dv "$r" 2>&1 | grep -E "^(Identifier|Signature|Sealed Resources)" || true
+            limit 60 codesign --verify --deep --strict --verbose=2 "$r" 2>&1 || echo "exit $?"
+            first_open re-signed "$r"
           } 2>&1 | tee "$RUNNER_TEMP/logs/gatekeeper.log"
 
       - name: Name the downloads
         id: package
         if: ${{ always() && steps.build.outcome == 'success' }}
-        working-directory: app/build/stable-macos-arm64
+        working-directory: app
         run: |
-          version=$(sed -n 's/^ *version: "\(.*\)",$/\1/p' ../../electrobun.config.ts)
+          version=$(sed -n 's/^ *version: "\(.*\)",$/\1/p' electrobun.config.ts)
           [ -n "$version" ]
           base="GGUF-Trainer-v$version-macos-arm64"
-          cp "$(ls -1d *.dmg)" "$RUNNER_TEMP/out/$base.dmg"
-          ditto -c -k --keepParent "$(ls -1d *.app)" "$RUNNER_TEMP/out/$base.app.zip"
+          cp "$(ls -1d artifacts/*.dmg)" "$RUNNER_TEMP/out/$base.dmg"
+          ditto -c -k --keepParent "$(ls -1d build/stable-macos-arm64/*.app)" "$RUNNER_TEMP/out/$base.app.zip"
           (cd "$RUNNER_TEMP/out" && shasum -a 256 ./* && ls -l) 2>&1 | tee "$RUNNER_TEMP/logs/package.log"
           echo "base=$base" >> "$GITHUB_OUTPUT"
 
