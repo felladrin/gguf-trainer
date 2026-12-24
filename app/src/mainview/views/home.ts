@@ -332,5 +332,3 @@ export function renderHome(main: HTMLElement): () => void {
   );
   return report.dispose;
 }
-
-export const deliberateTypeError: number = "not a number";
