@@ -3,8 +3,10 @@
 // `selftest packaged` also runs a fake app whose launcher installs it and exits,
 // as the real one does: the run must follow the installed copy, in its own home,
 // and end that copy if it stays, but not a `tail` that only names its folder.
-// `selftest dev` on Linux gives the app a home inside its run folder, where the
-// window keeps its WebKit data, and leaves Electrobun's toolchain where it is.
+// After a pass it removes its own folder and the app's; after a failure it
+// keeps both and names them. `selftest dev` on Linux gives the app a home inside
+// its run folder, where the window keeps its WebKit data, and leaves
+// Electrobun's toolchain where it is.
 //
 // The Windows CI build failed this check with "more than one .tar.zst": a
 // Windows build holds its installer, GGUF Trainer-Setup.tar.zst, at the top
@@ -21,6 +23,7 @@ import {
   launcherIn,
   pickArchive,
   processesIn,
+  runFolders,
   stableBuild,
   walk,
 } from "../app/scripts/check-bundle.ts";
@@ -148,6 +151,50 @@ try {
     check(name, typeof want === "string" ? got === want : want.test(got), got);
   }
 
+  // After a pass, the script removes its own folder and the app's, and only
+  // those: the app's is named by the start entry, and must be one it made.
+  console.log("\n=== the folders a passing run removes ===\n");
+  const t = path.join("/", "tmp");
+  const run = path.join(t, "gguf-trainer-selftest-run-abc");
+  const own = path.join(t, "gguf-trainer-selftest-xyz");
+  const start = (userData: unknown, workspace: unknown) => ({ userData, workspace, bun: "1" });
+  const folderCases: [string, Record<string, unknown> | undefined, string[]][] = [
+    [
+      "the start entry's folder, made by the app",
+      start(path.join(own, "userdata"), path.join(own, "workspace")),
+      [run, own],
+    ],
+    ["no start entry (the app never started): its own only", undefined, [run]],
+    [
+      "data and workspace in different folders: its own only",
+      start(path.join(own, "userdata"), path.join(t, "gguf-trainer-selftest-other", "workspace")),
+      [run],
+    ],
+    [
+      "a folder outside the temporary folder: its own only",
+      start(
+        "/home/me/gguf-trainer-selftest-a/userdata",
+        "/home/me/gguf-trainer-selftest-a/workspace",
+      ),
+      [run],
+    ],
+    [
+      "a folder the app did not make: its own only",
+      start(path.join(t, "Documents", "userdata"), path.join(t, "Documents", "workspace")),
+      [run],
+    ],
+    [
+      "the script's own folder named again: once",
+      start(path.join(run, "userdata"), path.join(run, "workspace")),
+      [run],
+    ],
+    ["paths that are not text: its own only", start(1, null), [run]],
+  ];
+  for (const [name, entry, want] of folderCases) {
+    const got = runFolders(run, entry, t);
+    check(name, JSON.stringify(got) === JSON.stringify(want), got.join(", "));
+  }
+
   console.log("\n=== selftest packaged, with an app that installs itself ===\n");
   if (process.platform !== "linux") {
     console.log("  skipped: only the Linux launcher installs the app");
@@ -169,10 +216,18 @@ try {
           `setsid "$d/sh" "$d/app" </dev/null >/dev/null 2>&1 &\n`,
         { mode: 0o755 },
       );
+      // Its data and workspace in a folder of its own, as selftestSetup makes them.
       fs.writeFileSync(
         path.join(app, "bin/app"),
-        `r="$GGUF_TRAINER_APP_SELFTEST"\necho "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\"}}" >> "$r"\nsleep 2\n${body}\n`,
+        `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
+          `b=$(mktemp -d "$TMPDIR/gguf-trainer-selftest-XXXXXX") && mkdir "$b/userdata" "$b/workspace"\n` +
+          `echo "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\",` +
+          `\\"userData\\":\\"$b/userdata\\",\\"workspace\\":\\"$b/workspace\\"}}" >> "$r"\n` +
+          `sleep 2\n${body}\n`,
       );
+      const selftestFolders = () =>
+        new Set(fs.readdirSync(tmp).filter((n) => n.startsWith("gguf-trainer-selftest-")));
+      const before = selftestFolders();
       const t0 = Date.now();
       const run = Bun.spawn([process.execPath, selftest, "packaged", app], {
         env: { ...Bun.env, TMPDIR: tmp },
@@ -203,7 +258,12 @@ try {
       ]);
       tail?.kill();
       const start = JSON.parse(out.match(/^started: (.*)$/m)?.[1] ?? "{}");
-      return { code: run.exitCode, out, ms: Date.now() - t0, left, start, tailEnded };
+      /** The run's folders still in the temporary folder: its own and the app's. */
+      const made = [...selftestFolders()].filter((n) => !before.has(n)).map((n) =>
+        path.join(tmp, n)
+      );
+      const last = out.trim().split("\n").slice(-2);
+      return { code: run.exitCode, out, ms: Date.now() - t0, left, start, tailEnded, made, last };
     }
 
     const done = await fakeRun(
@@ -222,6 +282,12 @@ try {
       JSON.stringify(done.start),
     );
     check("nothing from the run is left running", done.left.length === 0, `${done.left}`);
+    check(
+      "a pass removes the run's folder and the app's, and says so",
+      done.made.length === 0 &&
+        /^removed: \S+gguf-trainer-selftest-run-\S+ \S+$/.test(done.last[1]),
+      `left [${done.made}], last line: ${done.last[1]}`,
+    );
 
     const died = await fakeRun("exit 1");
     check(
@@ -229,6 +295,12 @@ try {
       died.code === 1 && died.out.includes("did not finish") && died.ms < 30_000 &&
         !died.tailEnded,
       `exit ${died.code} after ${died.ms} ms, tail ${died.tailEnded ? "ended" : "running"}`,
+    );
+    check(
+      "a failed run keeps both folders, and its last lines name them",
+      died.made.length === 2 &&
+        died.made.every((f) => died.last.includes(`kept: ${f}`)),
+      `kept [${died.made}], last lines: ${died.last.join(" | ")}`,
     );
 
     // A copy that finishes and never quits: the script waits its minute, then
@@ -240,8 +312,9 @@ try {
     check(
       "a copy that does not quit is ended, and only it",
       stays.code === 0 && stays.out.includes("did not exit within a minute") &&
-        stays.left.length === 0 && !stays.tailEnded,
-      `exit ${stays.code}, left [${stays.left}], tail ${stays.tailEnded ? "ended" : "running"}`,
+        stays.left.length === 0 && !stays.tailEnded && stays.made.length === 0,
+      `exit ${stays.code}, left [${stays.left}], tail ${stays.tailEnded ? "ended" : "running"}, ` +
+        `folders [${stays.made}]`,
     );
   }
 
