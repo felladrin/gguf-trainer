@@ -536,8 +536,8 @@ a GPU and a display. After a pass it removes its two temporary folders (the scri
 `gguf-trainer-selftest-run-*`, with the results, and the app's `gguf-trainer-selftest-*`, with its
 data and the workspace that holds every model it trained). After a failure, or a run it ends at its
 time limit, it keeps both and names them on its last lines (the app's only once the app has started
-the self-test, because its `start` entry carries that path). `packaged` runs the app in `build/stable-*`, or the app at the path passed
-after it.
+the self-test, because its `start` entry carries that path). `packaged` runs the app in
+`build/stable-*`, or the app at the path passed after it.
 
 A run page opens with a bar of the sections the run has (Overview, Loss, Checkpoints, Side by side,
 Log), which stays at the top while the page scrolls. A guide's failed step and Compare evals open
@@ -560,9 +560,14 @@ over 256 KB, or one that is not a regular file, is listed with why and never rea
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. The self-test passes on Linux for the dev app
-and the packaged build (under Xvfb). The packaged Linux launcher installs the app under
-`~/.local/share`, starts that copy in a session of its own and exits, so `selftest packaged` runs it
-with HOME in its temporary folder and follows the processes that run from there. The Windows build
+and the packaged build (under Xvfb). On Linux both modes run the app with HOME and the XDG folders in
+the self-test's temporary folder, so these stay out of the home: the window's WebKit data and cache
+(Electrobun puts them in `~/.local/share` and `~/.cache` under HOME, whatever the XDG folders say),
+the GPU shader caches, and the packaged app's install. `selftest dev` points `HUTCH_HOME` at the real
+`~/.hutch`, so Electrobun's toolchain is not downloaded again (the run writes only its lock and
+project files there). The packaged Linux launcher
+installs the app under `~/.local/share`, starts that copy in a session of its own and exits, so
+`selftest packaged` follows the processes that run from the temporary folder. The Windows build
 is built in CI, where its bundled engine runs, but has not been opened; macOS arm64 was last
 verified with v2.0.0.
 When a job that ran at least a minute ends, whatever the outcome, the app shows a desktop notification
