@@ -169,7 +169,15 @@ jobs:
             hdiutil detach "$m1" >/dev/null
             out="$RUNNER_TEMP/out/$ASSET.dmg"
             echo "== hdiutil create -volname \"$vol\" -srcfolder <stage> -fs $fs -format $fmt -ov $ASSET.dmg"
-            hdiutil create -volname "$vol" -srcfolder "$stage" -fs "$fs" -format "$fmt" -ov "$out"
+            # Run 4 failed here once with "hdiutil: create failed - Resource busy"
+            # right after the detach above; run 3 passed with the same commands.
+            n=1
+            until hdiutil create -volname "$vol" -srcfolder "$stage" -fs "$fs" -format "$fmt" -ov "$out"; do
+              [ "$n" -lt 5 ] || { echo "hdiutil create failed $n times"; exit 1; }
+              echo "hdiutil create failed (attempt $n of 5), trying again in 10 s"
+              n=$((n + 1))
+              sleep 10
+            done
             m2="$RUNNER_TEMP/dmg-signed"
             hdiutil attach -nobrowse -readonly -mountpoint "$m2" "$out" >/dev/null
             echo "== the new disk image: format $(hdiutil imageinfo -plist "$out" | plutil -extract Format raw -o - -), volume \"$(diskutil info -plist "$m2" | plutil -extract VolumeName raw -o - -)\""
