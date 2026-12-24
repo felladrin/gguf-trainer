@@ -7,8 +7,10 @@
 /data/
 /demo-out/
 /demo-out.run.json
-# Downloaded base checkpoints, converted on the way in.
+# Downloaded base checkpoints, converted on the way in, and the run manifest
+# that `fetch-model --out-dir base` writes beside the folder.
 /base/
+/base.run.json
 
 # Raw and pretokenized corpora: downloaded or derived, never source.
 /corpus/

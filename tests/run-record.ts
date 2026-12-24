@@ -206,6 +206,14 @@ try {
   const opt1 = new DataView(new ArrayBuffer(4 * (2 + 2 * 3 + 7))); // header + 3+2+2 f32
   [0x4f505431, 11, 1, 3, 1, 2, 1, 2].forEach((w, i) => opt1.setUint32(i * 4, w, true));
   fs.writeFileSync(`${opt1PairPath}.optstate`, new Uint8Array(opt1.buffer));
+  // #249: a downloaded model, as fetch-model gives Minueza-3-95M-Base: no run
+  // record in the GGUF, and a sidecar from before the step stamp.
+  const downloadedPath = path.join(dir, "downloaded.gguf");
+  fs.writeFileSync(
+    downloadedPath,
+    gemma3.exportGGUF(model, tok.export(), cfg, { quant: "f32" }).build(),
+  );
+  fs.writeFileSync(`${downloadedPath}.optstate`, new Uint8Array(opt1.buffer));
 
   console.log("\n=== case 1: absent record ===");
   {
@@ -219,11 +227,34 @@ try {
       lr: 0.01,
       auxLr: 0.003,
     });
-    check("case 1 is a new run with the predates line", v.kind === "new");
+    check("case 1 is a new run with the no-record line", v.kind === "new");
     eq(
       v.kind === "new" ? v.lines : [],
-      ["Run record: old.gguf predates the run record, so the schedule cannot be checked"],
+      [
+        "Run record: old.gguf has none, as expected for a downloaded model or an older file, " +
+        "so this run starts a new schedule",
+      ],
       "case 1 line is exact",
+    );
+    // #249: with a positive --start-step the run does not start a new schedule,
+    // so the line must not say it does.
+    const fromStep = decideRunVerdict({
+      file: "old.gguf",
+      mode: "pretrain",
+      record: null,
+      startStepGiven: true,
+      startStep: 500,
+      steps: 1000,
+      lr: 0.01,
+      auxLr: 0.003,
+    });
+    eq(
+      fromStep.kind === "new" ? fromStep.lines : [],
+      [
+        "Run record: old.gguf has none, as expected for a downloaded model or an older file, " +
+        "so this run continues from --start-step 500 without checking the schedule",
+      ],
+      "case 1 with --start-step 500 says it continues from that step",
     );
   }
 
@@ -554,8 +585,8 @@ try {
     checkOptStatePair("m.gguf", 20, undefined),
     {
       kind: "unchecked",
-      line: "Optimizer state: m.gguf.optstate predates the step stamp, " +
-        "so it cannot be matched to the checkpoint",
+      line: "Optimizer state: m.gguf.optstate has no step stamp, as expected for a downloaded " +
+        "model or an older file, so this run uses it without matching it to the checkpoint",
     },
     "an OPT1 sidecar cannot be checked, and says so",
   );
@@ -563,8 +594,8 @@ try {
     checkOptStatePair("m.gguf", undefined, 20),
     {
       kind: "unchecked",
-      line: "Optimizer state: m.gguf predates the step stamp, so it cannot be matched to " +
-        "m.gguf.optstate",
+      line: "Optimizer state: m.gguf has no step stamp, as expected for a downloaded model or " +
+        "an older file, so this run uses m.gguf.optstate without matching the two",
     },
     "a GGUF without a run record cannot be checked, and says so",
   );
@@ -849,12 +880,39 @@ try {
     );
     const old = pairArgs(opt1PairPath);
     check(
-      "an OPT1 sidecar prints the predates line and goes on",
+      "an OPT1 sidecar prints the no-stamp line and goes on",
       old.stdout.toString().includes(
-        `Optimizer state: ${opt1PairPath}.optstate predates the step stamp`,
+        `Optimizer state: ${opt1PairPath}.optstate has no step stamp`,
       ) && !old.stderr.toString().includes("is from step") &&
         old.stderr.toString().includes("missing.tokens"),
       `code=${old.exitCode} ${old.stdout.toString().trim()} | ${old.stderr.toString().trim()}`,
+    );
+    // #249: the quick start's pretrain on a downloaded model prints both lines,
+    // each saying it is expected and what the run does instead, then goes on.
+    const downloaded = cli(
+      "pretrain",
+      "--data",
+      "missing.tokens",
+      "--out",
+      "downloaded-out.gguf",
+      "--resume",
+      downloadedPath,
+      "--steps",
+      "40",
+    );
+    const downloadedOut = downloaded.stdout.toString();
+    check(
+      "a downloaded model prints both expected lines and goes on to the data",
+      downloadedOut.includes(
+        `Run record: ${downloadedPath} has none, as expected for a downloaded model or an ` +
+          "older file, so this run starts a new schedule\n",
+      ) &&
+        downloadedOut.includes(
+          `Optimizer state: ${downloadedPath}.optstate has no step stamp, as expected for a ` +
+            "downloaded model or an older file, so this run uses it without matching it to the " +
+            "checkpoint\n",
+        ) && downloaded.stderr.toString().includes("missing.tokens"),
+      `code=${downloaded.exitCode} ${downloadedOut.trim()} | ${downloaded.stderr.toString().trim()}`,
     );
   }
 } finally {

@@ -32,17 +32,22 @@ bun cli.ts demo     # trains a tiny model on the GPU, exports 3 GGUFs, verifies 
 bun cli.ts help     # every command
 ```
 
-To continue training a published model on your own text (`your.txt`):
+`bun install` ends with `Blocked 1 postinstall`, and that's expected. It's the `webgpu` package's script: on macOS it removes the quarantine flag (`com.apple.quarantine`) from `dawn.node` when the file has one, and on Linux and Windows it does nothing.
+
+To continue training a published model on your own text (`data/your.txt`):
 
 ```sh
 bun cli.ts fetch-model --repo Felladrin/Minueza-3-95M-Base --file Minueza-3-95M-Base.F32.gguf --out-dir base
 bun cli.ts inspect --model base/Minueza-3-95M-Base.F32.gguf
-bun cli.ts tokenize --text your.txt --tokenizer base/tokenizer.json --out your
-mkdir -p out
-bun cli.ts pretrain --data your.tokens --out out/continued.gguf \
+mkdir -p data out
+cat agents.md docs/*.md > data/your.txt   # a sample to try it with (this repo's docs), or put your own text there
+bun cli.ts tokenize --text data/your.txt --tokenizer base/tokenizer.json --out data/your
+bun cli.ts pretrain --data data/your.tokens --out out/continued.gguf \
   --resume base/Minueza-3-95M-Base.F32.gguf \
   --hidden 640 --layers 12 --steps 5000 --seq-len 2048 --batch 8
 ```
+
+The sample is about 43K tokens, so 5000 steps go over it about 1900 times. It's also too small for the held-out score (1% of it is shorter than one 2048-token window), so `pretrain` prints `Baseline: cannot score` and trains on. Stop it whenever you like with Ctrl+C: it finishes the current step and writes a checkpoint first.
 
 ## Desktop app
 

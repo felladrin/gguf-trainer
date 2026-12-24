@@ -95,8 +95,9 @@ The rest of the docs are consulted, not read. This is when each one earns openin
 - **Resume checks the run's record.** Every checkpoint and the final export write the run's
   schedule and provenance as `gguf_trainer.run.*` metadata, outside the llama.cpp keys
   (invariant 6). `--resume` reads it from the header before it asks for a GPU adapter:
-  - no record keys (an older file or a downloaded model): a new run, after one line saying the
-    record predates the run and the schedule cannot be checked;
+  - no record keys (an older file or a downloaded model): one line says the file has none, that
+    this is expected for such a file, and what the run does instead: a new run, or with
+    `--start-step` above 0 a continuation from that step that nothing checks;
   - a recorded mode different from the command: refused before the GPU adapter for a continuation
     or an unfinished resume. Explicit `--start-step 0`, or a finished run, starts a new run in the
     current mode instead, cold, and refuses `--no-cold-optimizer` because the other mode's sidecar
@@ -558,9 +559,14 @@ over 256 KB, or one that is not a regular file, is listed with why and never rea
 The app adds no engine code path. Every job is `bun --no-install cli.ts <command> <flags>` in a
 child process, so every invariant in this file applies to what it runs, and its guides follow the
 recipes above. It runs one job that needs the GPU at a time. The self-test passes on Linux for the dev app
-and the packaged build (under Xvfb). The packaged Linux launcher installs the app under
-`~/.local/share`, starts that copy in a session of its own and exits, so `selftest packaged` runs it
-with HOME in its temporary folder and follows the processes that run from there. The Windows build
+and the packaged build (under Xvfb). On Linux both modes run the app with HOME and the XDG folders in
+the self-test's temporary folder, so these stay out of the home: the window's WebKit data and cache
+(Electrobun puts them in `~/.local/share` and `~/.cache` under HOME, whatever the XDG folders say),
+the GPU shader caches, and the packaged app's install. `selftest dev` points `HUTCH_HOME` at the real
+`~/.hutch`, so Electrobun's toolchain is not downloaded again (the run writes only its lock and
+project files there). The packaged Linux launcher
+installs the app under `~/.local/share`, starts that copy in a session of its own and exits, so
+`selftest packaged` follows the processes that run from the temporary folder. The Windows build
 is built in CI, where its bundled engine runs, but has not been opened; macOS arm64 was last
 verified with v2.0.0.
 When a job that ran at least a minute ends, whatever the outcome, the app shows a desktop notification

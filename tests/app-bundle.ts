@@ -3,6 +3,8 @@
 // `selftest packaged` also runs a fake app whose launcher installs it and exits,
 // as the real one does: the run must follow the installed copy, in its own home,
 // and end that copy if it stays, but not a `tail` that only names its folder.
+// `selftest dev` on Linux gives the app a home inside its run folder, where the
+// window keeps its WebKit data, and leaves Electrobun's toolchain where it is.
 //
 // The Windows CI build failed this check with "more than one .tar.zst": a
 // Windows build holds its installer, GGUF Trainer-Setup.tar.zst, at the top
@@ -286,6 +288,54 @@ try {
       "a run that started keeps going past the start limit",
       slow.code === 0 && !slow.err.includes("never opened") && slow.ms > 5000,
       `exit ${slow.code} after ${slow.ms} ms`,
+    );
+  }
+
+  console.log("\n=== selftest dev, with a home in its run folder ===\n");
+  if (process.platform !== "linux") {
+    console.log("  skipped: the run gets a home of its own on Linux only");
+  } else {
+    // A copy of the script beside a fake app whose `bun run dev` reports the
+    // folders it was given: the script finds the app from its own folder.
+    const app = path.join(tmp, String(seq++), "app");
+    for (const f of ["scripts/selftest.ts", "scripts/check-bundle.ts", "src/shared/failures.ts"]) {
+      fs.mkdirSync(path.dirname(path.join(app, f)), { recursive: true });
+      fs.copyFileSync(path.join(import.meta.dir, "../app", f), path.join(app, f));
+    }
+    fs.writeFileSync(
+      path.join(app, "package.json"),
+      JSON.stringify({ scripts: { dev: "sh dev.sh" } }),
+    );
+    const vars = [
+      "HOME",
+      "XDG_DATA_HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_STATE_HOME",
+      "HUTCH_HOME",
+    ];
+    fs.writeFileSync(
+      path.join(app, "dev.sh"),
+      `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
+        `echo "{\\"start\\":{${vars.map((v) => `\\"${v}\\":\\"$${v}\\"`).join(",")}}}" >> "$r"\n` +
+        `echo '{"step":{"id":"a","name":"dev","pass":true,"evidence":"-"}}' >> "$r"\n` +
+        `echo '{"done":true}' >> "$r"\n`,
+    );
+    // With no HUTCH_HOME or DASH_HOME of its own, the toolchain is the one in ~/.hutch.
+    const { HUTCH_HOME: _hutch, DASH_HOME: _dash, ...outer } = Bun.env;
+    const run = Bun.spawnSync([process.execPath, path.join(app, "scripts/selftest.ts"), "dev"], {
+      env: { ...outer, TMPDIR: tmp },
+      timeout: 90_000,
+    });
+    const out = run.stdout.toString();
+    const runDir = path.dirname(out.match(/^results: (.*)$/m)?.[1] ?? "");
+    const start = JSON.parse(out.match(/^started: (.*)$/m)?.[1] ?? "{}");
+    check(
+      "HOME and the XDG folders are inside the run folder, and the toolchain stays in ~/.hutch",
+      run.exitCode === 0 &&
+        vars.slice(0, -1).every((v) => `${start[v]}`.startsWith(`${runDir}/`)) &&
+        start.HUTCH_HOME === path.join(os.homedir(), ".hutch"),
+      `exit ${run.exitCode}: ${JSON.stringify(start)}`,
     );
   }
 } finally {
