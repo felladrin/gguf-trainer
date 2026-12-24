@@ -515,11 +515,17 @@ cd app
 bun install                          # the app's own dev dependencies, Electrobun and its types
 bunx electrobun dev                  # builds the app and opens its window
 bunx electrobun build --env=stable   # the packaged app, in app/build/stable-<system>/
+bun run check                        # type-checks every app file
 ```
 
 Run `bun install` at the repository root first: the build copies the engine and its runtime packages
 into the app (`app/scripts/stage-engine.ts`). A dev build runs the checkout's `cli.ts`; the packaged
 app runs the copy inside its bundle.
+
+The root `bun run check` covers only the app files that need no Electrobun types. Those types come
+from the devkit Hutch projects into `app/.hutch/devkit`, not from `node_modules`, so the app's
+`bun run check` makes it first (`electrobun prepare`) and passes on a clone that never built the app.
+CI runs it on Linux and Windows, before the build.
 
 `bun run selftest dev` (or `packaged`) in `app/` opens the app with `GGUF_TRAINER_APP_SELFTEST` set:
 it drives its own window through the guides (Check my setup, a tiny model from scratch with its
