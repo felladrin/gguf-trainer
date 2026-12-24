@@ -215,10 +215,11 @@ try {
     const selftest = path.join(import.meta.dir, "../app/scripts/selftest.ts");
     /** Run `selftest packaged` on a fake Linux app whose installed copy writes
      * its start entry (unless `start` is false), then runs `body`, with a
-     * `tail -F` on the results file it prints for the whole run. */
+     * `tail -F` on the results file it prints for the whole run. With `deaf`,
+     * the copy ignores SIGTERM from its first line. */
     async function fakeRun(
       body: string,
-      opts: { start?: boolean; env?: Record<string, string> } = {},
+      opts: { start?: boolean; deaf?: boolean; env?: Record<string, string> } = {},
     ) {
       const app = path.join(tmp, String(seq++), "GGUFTrainer");
       fs.mkdirSync(path.join(app, "bin"), { recursive: true });
@@ -239,9 +240,12 @@ try {
         ? ""
         : `echo "{\\"start\\":{\\"home\\":\\"$HOME\\",\\"app\\":\\"$0\\",` +
           `\\"userData\\":\\"$b/userdata\\",\\"workspace\\":\\"$b/workspace\\"}}" >> "$r"\n`;
+      // A trap in `body` would come after the sleep below: a SIGTERM during the
+      // sleep would end the copy before it ignores the signal (CI hit that).
       fs.writeFileSync(
         path.join(app, "bin/app"),
-        `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
+        (opts.deaf ? `trap '' TERM\n` : "") +
+          `r="$GGUF_TRAINER_APP_SELFTEST"\n` +
           `b=$(mktemp -d "$TMPDIR/gguf-trainer-selftest-XXXXXX") && mkdir "$b/userdata" "$b/workspace"\n` +
           `${startEntry}sleep 2\n${body}\n`,
       );
@@ -387,8 +391,9 @@ try {
 
     // A hung app ignores SIGTERM (Electrobun handles it on the thread that
     // hangs): 10 s later it gets SIGKILL.
-    const deaf = await fakeRun("trap '' TERM\nwhile :; do sleep 1; done", {
+    const deaf = await fakeRun("while :; do sleep 1; done", {
       start: false,
+      deaf: true,
       env: { GGUF_TRAINER_APP_SELFTEST_START_MS: "2000" },
     });
     check(
