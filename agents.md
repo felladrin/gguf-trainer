@@ -512,7 +512,7 @@ bun cli.ts rerun --manifest docs/measurements/base.run.json --root .     # on an
 
 ```
 cd app
-bun install                          # the app's own dev dependencies, Electrobun and its types
+bun install                          # Electrobun's npm bootstrap and Bun's types
 bunx electrobun dev                  # builds the app and opens its window
 bunx electrobun build --env=stable   # the packaged app, in app/build/stable-<system>/
 bun run check                        # type-checks every app file
