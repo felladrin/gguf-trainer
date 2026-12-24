@@ -154,7 +154,7 @@ async function end() {
     // for that, so that nothing from the app is seen running once this exits.
     by = Date.now() + 2_000;
     while (left() && Date.now() < by) await Bun.sleep(50);
-    if (left()) console.error("the app still ran 2 s after SIGKILL");
+    if (left()) console.error("the app's process was still there 2 s after SIGKILL");
   }
 }
 
