@@ -588,8 +588,8 @@ system and format:
       GGUF-Trainer-v3.1.0-macos-arm64.dmg
 
 On the runner, `hdiutil create` failed once with `Resource busy` (one run in four); run it again
-when it does. A download of that build first says "Not Opened", and Apple's way past it is Open
-Anyway in System Settings > Privacy & Security
+when it does. A download of that build first says "Not Opened". Then System Settings > Privacy &
+Security says it "was blocked to protect your Mac" and offers Open Anyway, Apple's way past it
 ([support.apple.com](https://support.apple.com/guide/mac-help/mh40616/15.0/mac/15.0)).
 When a job that ran at least a minute ends, whatever the outcome, the app shows a desktop notification
 (Electrobun's `Utils.showNotification`, which runs `notify-send` on Linux) with the command, the outcome
