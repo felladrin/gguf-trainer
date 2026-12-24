@@ -22,7 +22,7 @@ import {
   statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseFailureTable } from "../src/shared/failures.ts";
 
 const appDir = resolve(import.meta.dir, "..");
@@ -71,11 +71,33 @@ export function scratchHome(home: string): Record<string, string> {
   };
 }
 
+/**
+ * The folders one self-test run made, to remove after a pass: the script's own
+ * `scratch`, and the app's, which holds the `start` entry's userData and
+ * workspace (selftestSetup makes it in the same temporary folder, `tmp`). A
+ * start entry that names anything else adds nothing, and with no start entry
+ * the app's folder is unknown.
+ */
+export function runFolders(
+  scratch: string,
+  start: Record<string, unknown> | undefined,
+  tmp: string,
+): string[] {
+  const { userData, workspace } = start ?? {};
+  if (typeof userData !== "string" || typeof workspace !== "string") return [scratch];
+  const app = dirname(userData);
+  const made = dirname(workspace) === app && dirname(app) === tmp &&
+    basename(app).startsWith("gguf-trainer-selftest-") && app !== scratch;
+  return made ? [scratch, app] : [scratch];
+}
+
 /** The running processes whose executable is inside `dir` (Linux): a launcher,
  * the installed app and its Bun. A process that only names `dir` in its
  * arguments, as a `tail -F` on the results file does, is not one of them. */
 export function processesIn(dir: string): number[] {
-  const root = `${realpathSync(dir)}/`;
+  // Resolved through its parent: a passing self-test removes `dir` itself, and
+  // a process still running from it shows its path with " (deleted)" after it.
+  const root = `${join(realpathSync(dirname(dir)), basename(dir))}/`;
   const pids: number[] = [];
   for (const entry of readdirSync("/proc")) {
     if (!/^\d+$/.test(entry)) continue;
