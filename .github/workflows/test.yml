@@ -94,6 +94,14 @@ jobs:
       - name: Install the app's dependencies
         working-directory: app
         run: bun install --frozen-lockfile
+      # Every app file: the root check covers only those that need no Electrobun
+      # types. The script makes Hutch's devkit first, which app/tsconfig.json
+      # extends, since Electrobun's types come from there and not from
+      # node_modules. Before the build, so that this runner, which never built the
+      # app, is the fresh clone the check must pass on.
+      - name: Type-check the app
+        working-directory: app
+        run: bun run check
       - name: Build the app
         working-directory: app
         run: bunx electrobun build --env=stable
